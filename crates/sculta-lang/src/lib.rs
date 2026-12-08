@@ -9,6 +9,7 @@ mod bare_expr;
 pub mod compact;
 mod pipe_expr;
 pub mod pipeline;
+mod repair;
 
 use sculta_core::{Observation, Scene, SceneError};
 use std::fmt;
@@ -111,6 +112,9 @@ pub fn eval_script_with_unit(
 }
 
 /// Typed variant of [`eval_script_with_unit`] using `Scene::with_transaction`.
+///
+/// When a Sculta-Pipe script fails, the error gains a verified `; fix: <corrected line>`
+/// (see `repair`). Scripts that evaluate today are unaffected: repair runs only on failure.
 pub fn eval_script_with_unit_typed(
     scene: &mut Scene,
     dialect: Dialect,
@@ -119,6 +123,39 @@ pub fn eval_script_with_unit_typed(
 ) -> Result<Observation, LangError> {
     // Ignore a single UTF-8 BOM at the start of either dialect.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    match eval_script_core(scene, dialect, src, unit) {
+        Err(LangError::Message(msg)) if dialect == Dialect::Pipe => {
+            // The failed transaction already rolled `scene` back to its pre-eval state.
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = Instant::now();
+            Err(LangError::Message(repair::annotate(src, msg, |patched| {
+                // Verification re-runs the script; heavy scripts keep the plain error.
+                #[cfg(not(target_arch = "wasm32"))]
+                if started.elapsed() > REPAIR_TIME_BUDGET {
+                    return Err("repair budget spent".to_string());
+                }
+                // Never follow a speculative correction into a filesystem read.
+                let mut scratch = scene.clone();
+                scratch.allow_fs_import = false;
+                eval_script_core(&mut scratch, dialect, patched, unit)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })))
+        }
+        other => other,
+    }
+}
+
+/// Wall-clock cap on verifying fixes for one failed eval.
+#[cfg(not(target_arch = "wasm32"))]
+const REPAIR_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn eval_script_core(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<sculta_core::Unit>,
+) -> Result<Observation, LangError> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = scene.invariants_map();
