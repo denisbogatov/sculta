@@ -342,6 +342,55 @@ pub fn bevel_edges_with_warning(
         return Err(format!("bevel: width must be finite and > 0 (got {width})"));
     }
     let (out, warning) = bevel_edges_unchecked(mesh, sel, width, segments, op_id)?;
+    validate_bevel(mesh, width, out, warning)
+}
+
+/// Bevel an exact set of undirected edges from the supplied mesh snapshot.
+/// This uses the general polyhedral path even on a prism. Vertex indices
+/// are local to the input mesh and must be rebound after topology changes.
+/// Return any clamp or fallback warning alongside the validated mesh.
+pub fn bevel_edge_pairs(
+    mesh: &PolyMesh,
+    pairs: &[(usize, usize)],
+    width: f64,
+    segments: usize,
+    op_id: u32,
+) -> Result<(PolyMesh, Option<String>), String> {
+    if !width.is_finite() || width <= 0.0 {
+        return Err(format!("bevel: width must be finite and > 0 (got {width})"));
+    }
+    if pairs.is_empty() || !(1..=8).contains(&segments) {
+        return Err("bevel: expected selected edges and 1..=8 segments".into());
+    }
+    let mut edges: Vec<_> = pairs.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+    edges.sort_unstable();
+    if edges.windows(2).any(|w| w[0] == w[1]) {
+        return Err("bevel: duplicate edge".into());
+    }
+    let adj = mesh.build_adjacency();
+    for &(a, b) in &edges {
+        if a == b
+            || b >= mesh.verts.len()
+            || !adj.edge_faces.contains_key(&(a, b))
+            || (mesh.verts[a] - mesh.verts[b]).len() < 1e-12
+        {
+            return Err(format!("bevel: invalid edge ({a}, {b})"));
+        }
+    }
+    drop(adj);
+    // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
+    // offset_meet_edge. Use the actual sine for a perpendicular offset.
+    // Degenerate legs and available room are handled by the shared solver.
+    let (out, warning) = bevel_selected(mesh, &edges, width, segments, op_id, 0.0, Vec::new())?;
+    validate_bevel(mesh, width, out, warning)
+}
+
+fn validate_bevel(
+    mesh: &PolyMesh,
+    width: f64,
+    out: PolyMesh,
+    warning: Option<String>,
+) -> Result<(PolyMesh, Option<String>), String> {
     // Never trade a closed solid for an open or non-manifold one. When the edges leave
     // almost no room (the width collapses to ~0), the chamfer can tear the surface instead.
     let before = crate::invariants::MeshInvariants::compute(mesh);
@@ -387,6 +436,14 @@ pub fn bevel_edges_with_warning(
     Ok((out, warning))
 }
 
+fn join_warnings(ws: Vec<String>) -> Option<String> {
+    if ws.is_empty() {
+        None
+    } else {
+        Some(ws.join("; "))
+    }
+}
+
 fn bevel_edges_unchecked(
     mesh: &PolyMesh,
     sel: &EdgeSelector,
@@ -409,14 +466,6 @@ fn bevel_edges_unchecked(
     if edges.is_empty() {
         return Err("bevel: edge selector matched 0 edges".into());
     }
-
-    let join_warnings = |ws: Vec<String>| -> Option<String> {
-        if ws.is_empty() {
-            None
-        } else {
-            Some(ws.join("; "))
-        }
-    };
 
     // Specialized exact path 1: Vertical edges of a Z-prism/box (with or without holes)
     if matches!(sel, EdgeSelector::Vertical) {
@@ -460,9 +509,21 @@ fn bevel_edges_unchecked(
         }
     }
 
-    // General path: chamfer/fillet arbitrary selected edges via vertex-split, rational conic rails & corner patches
+    // Preserve the conservative slide limit for semantic Pipe selectors.
+    bevel_selected(mesh, &edges, width, segments, op_id, 0.35, warnings)
+}
+
+fn bevel_selected(
+    mesh: &PolyMesh,
+    edges: &[(usize, usize)],
+    width: f64,
+    segments: usize,
+    op_id: u32,
+    min_sine: f64,
+    mut warnings: Vec<String>,
+) -> Result<(PolyMesh, Option<String>), String> {
     let (out, clamped_w, fell_back) =
-        bevel_general_polyhedron_multi(mesh, &edges, width, segments, op_id)?;
+        bevel_general_polyhedron_multi(mesh, edges, width, segments, op_id, min_sine)?;
     if fell_back {
         warnings.push(
             "bevel: multi-segment fillet pinched on tight junction; fell back to 1-segment chamfer"
@@ -1949,13 +2010,15 @@ fn bevel_general_polyhedron_multi(
     width: f64,
     segments: usize,
     op_id: u32,
+    min_sine: f64,
 ) -> Result<(PolyMesh, Option<f64>, bool), String> {
     if segments <= 1 {
-        let (out, clamped) = bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id)?;
+        let (out, clamped) =
+            bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, min_sine)?;
         return Ok((out, clamped, false));
     }
     if let Ok((cand, clamped)) =
-        bevel_general_polyhedron(mesh, selected_edges, width, segments, op_id)
+        bevel_general_polyhedron(mesh, selected_edges, width, segments, op_id, min_sine)
     {
         let inv = MeshInvariants::compute(&cand);
         if inv.watertight && inv.non_manifold_edges == 0 {
@@ -1971,7 +2034,8 @@ fn bevel_general_polyhedron_multi(
             }
         }
     }
-    let (fallback, clamped) = bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id)?;
+    let (fallback, clamped) =
+        bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, min_sine)?;
     Ok((fallback, clamped, true))
 }
 
@@ -1984,6 +2048,7 @@ fn bevel_general_polyhedron(
     width: f64,
     segments: usize,
     op_id: u32,
+    min_sine: f64,
 ) -> Result<(PolyMesh, Option<f64>), String> {
     let segments = segments.clamp(1, 8);
     let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
@@ -2160,8 +2225,8 @@ fn bevel_general_polyhedron(
             } else {
                 0.85
             };
-            let t_left = (width / sin_left.max(0.35)).min(frac_left * l_left);
-            let t_right = (width / sin_right.max(0.35)).min(frac_right * l_right);
+            let t_left = (width / sin_left.max(min_sine)).min(frac_left * l_left);
+            let t_right = (width / sin_right.max(min_sine)).min(frac_right * l_right);
             if t_left * sin_left < width - 1e-9 {
                 let eff = t_left * sin_left;
                 min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
