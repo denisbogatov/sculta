@@ -359,7 +359,7 @@ pub fn bevel_edge_pairs(
     bevel_edge_pairs_measured(mesh, pairs, width, BevelMeasure::Offset, segments, op_id)
 }
 
-/// How the supplied bevel distance is measured in a section normal to each edge.
+/// How the supplied bevel amount is measured on the original mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BevelMeasure {
     /// Perpendicular distance on each supporting face.
@@ -368,10 +368,65 @@ pub enum BevelMeasure {
     Width,
     /// Distance from the original edge to the chamfer plane.
     Depth,
+    /// Slide along each adjacent leg by a percentage of its length (0 < amount < 100).
+    Percent,
+    /// Slide along each adjacent leg by the same distance in mesh units.
+    Absolute,
+}
+
+// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
+// slide_dist, offset_meet_lines_percent_or_absolute and offset_on_edge_between.
+#[derive(Clone, Copy)]
+enum LegSlide {
+    Percent(f64),
+    Absolute(f64),
+}
+
+impl LegSlide {
+    fn distance(self, length: f64) -> Result<f64, String> {
+        let d = match self {
+            Self::Percent(fraction) => fraction * length,
+            Self::Absolute(distance) => distance,
+        };
+        if !d.is_finite() || d <= 1e-12 || d >= length {
+            return Err("bevel: slide must stay inside the adjacent leg".into());
+        }
+        Ok(d)
+    }
+
+    fn along(self, ray: Vec3) -> Result<Vec3, String> {
+        let length = ray.len();
+        Ok(ray * (self.distance(length)? / length))
+    }
+
+    // Work relative to the common corner. The two far legs need not
+    // be parallel to either of the legs at the corner.
+    fn meet(self, incoming: Vec3, outgoing: Vec3, before: Vec3, after: Vec3) -> Result<Vec3, String> {
+        let a = self.along(outgoing)?;
+        let b = self.along(incoming)?;
+        let u = incoming + self.along(before)? - a;
+        let v = outgoing + self.along(after)? - b;
+        let normal = u.cross(v);
+        let denom = normal.len_sq();
+        if denom <= 1e-18 * u.len_sq() * v.len_sq() {
+            return Err("bevel: parallel slide lines".into());
+        }
+        let t = (b - a).cross(v).dot(normal) / denom;
+        let s = (b - a).cross(u).dot(normal) / denom;
+        let x = a + u * t;
+        let y = b + v * s;
+        if !(0.0..1.0).contains(&t) || !(0.0..1.0).contains(&s)
+            || (x - y).len() > 1e-8 * incoming.len().max(outgoing.len())
+        {
+            return Err("bevel: slide lines do not meet inside the face".into());
+        }
+        Ok((x + y) * 0.5)
+    }
 }
 
 #[derive(Default)]
 struct BevelScale {
+    slide: Option<LegSlide>,
     min_sine: f64,
     ratios: HashMap<(usize, usize), f64>,
 }
@@ -383,7 +438,8 @@ impl BevelScale {
 }
 
 /// Like [`bevel_edge_pairs`], but derive a separate face offset per edge.
-/// Width and depth require two incident faces. As with the offset API,
+/// All non-offset modes require two incident faces. Leg slides use
+/// planar face intersections or a single intermediate spoke. As with the offset API,
 /// inspect the warning for local size clamps or a segment fallback.
 pub fn bevel_edge_pairs_measured(
     mesh: &PolyMesh,
@@ -406,6 +462,14 @@ pub fn bevel_edge_pairs_measured(
     }
     let adj = mesh.build_adjacency();
     let mut scale = BevelScale::default();
+    scale.slide = match measure {
+        BevelMeasure::Percent if width >= 100.0 => {
+            return Err("bevel: percentage must be below 100".into());
+        }
+        BevelMeasure::Percent => Some(LegSlide::Percent(width / 100.0)),
+        BevelMeasure::Absolute => Some(LegSlide::Absolute(width)),
+        _ => None,
+    };
     for &(a, b) in &edges {
         if a == b
             || b >= mesh.verts.len()
@@ -416,15 +480,18 @@ pub fn bevel_edge_pairs_measured(
         }
         if measure != BevelMeasure::Offset {
             let &[left, right] = adj.edge_faces[&(a, b)].as_slice() else {
-                return Err("bevel: width and depth require manifold edges".into());
+                return Err("bevel: measured bevels require manifold edges".into());
             };
+            if scale.slide.is_some() {
+                continue;
+            }
             // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
             // bevel_vert_construct. Face normals give the supplementary angle.
             let half = mesh.dihedral_angle(left, right) * 0.5;
             let divisor = match measure {
                 BevelMeasure::Width => 2.0 * half.cos(),
                 BevelMeasure::Depth => half.sin(),
-                BevelMeasure::Offset => unreachable!(),
+                _ => unreachable!(),
             };
             let ratio = if divisor < 1e-6 { 0.01 } else { divisor.recip() };
             if !(width * ratio).is_finite() || width * ratio <= 1e-7 {
@@ -2285,18 +2352,23 @@ fn bevel_general_polyhedron(
             } else {
                 0.85
             };
-            let ratio = scale.ratio(vi, w_sel);
-            let offset = width * ratio;
-            let t_left = (offset / sin_left.max(scale.min_sine)).min(frac_left * l_left);
-            let t_right = (offset / sin_right.max(scale.min_sine)).min(frac_right * l_right);
-            if t_left * sin_left < offset - 1e-9 {
-                let eff = t_left * sin_left / ratio;
-                min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
-            }
-            if t_right * sin_right < offset - 1e-9 {
-                let eff = t_right * sin_right / ratio;
-                min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
-            }
+            let (t_left, t_right) = if let Some(slide) = scale.slide {
+                (slide.distance(l_left)?, slide.distance(l_right)?)
+            } else {
+                let ratio = scale.ratio(vi, w_sel);
+                let offset = width * ratio;
+                let t_left = (offset / sin_left.max(scale.min_sine)).min(frac_left * l_left);
+                let t_right = (offset / sin_right.max(scale.min_sine)).min(frac_right * l_right);
+                if t_left * sin_left < offset - 1e-9 {
+                    let eff = t_left * sin_left / ratio;
+                    min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
+                }
+                if t_right * sin_right < offset - 1e-9 {
+                    let eff = t_right * sin_right / ratio;
+                    min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
+                }
+                (t_left, t_right)
+            };
             let vl = add_out_vert(p, u_left * t_left, face_normals[rec_left.0]);
             let vr = add_out_vert(p, u_right * t_right, face_normals[rec_right.0]);
             face_corner_map.insert((rec_left.0, vi), smallvec![vl]);
@@ -2370,7 +2442,23 @@ fn bevel_general_polyhedron(
             // offset_meet and offset_on_edge_between. Solve the two offset
             // line constraints in one face, or average the two distances
             // along the single unselected spoke between the selected edges.
-            let dir_scale = if !scale.ratios.is_empty() && sec_indices.len() == 1 {
+            let dir_scale = if let Some(slide) = scale.slide {
+                let displacement = match sec_indices.len() {
+                    1 => {
+                        let face = first_rec.0;
+                        let adjacent = |v: usize| {
+                            v_inc[v].iter().find(|r| r.0 == face)
+                                .ok_or("bevel: missing slide leg")
+                        };
+                        let before = mesh.verts[adjacent(w_in)?.1] - mesh.verts[w_in];
+                        let after = mesh.verts[adjacent(w_out)?.2] - mesh.verts[w_out];
+                        slide.meet(v_in, v_out, before, after)?
+                    }
+                    2 => slide.along(mesh.verts[first_rec.2] - p)?,
+                    _ => return Err("bevel: slide crosses multiple intermediate edges".into()),
+                };
+                displacement / width
+            } else if !scale.ratios.is_empty() && sec_indices.len() == 1 {
                 let m_in = u_in.cross(n_first).normalized();
                 let m_out = n_first.cross(u_out).normalized();
                 let sine = u_in.dot(m_out);
