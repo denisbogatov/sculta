@@ -11,6 +11,7 @@
 //! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
 
 pub mod analytic;
+pub mod bevel;
 pub mod boolean;
 #[doc(hidden)]
 pub mod bvh4;
