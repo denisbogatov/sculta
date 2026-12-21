@@ -111,3 +111,196 @@ fn space_chords(left: &mut [Point], n: usize, power: f64) {
         }
     }
 }
+
+// Reference: Blender Authors (GPL-2.0-or-later), bmesh_bevel.cc at the
+// revision above, make_cube_corner_adj_vmesh, cubic_subdiv, interp_vmesh
+// and bevel_build_rings. Reuse the kernel's Catmull-Clark implementation
+// for regular points. Only the boundary and extraordinary point differ.
+use crate::{math::Vec3, mesh::PolyMesh, ops::subsurf_catmull_clark};
+
+/// Unit three-way ADJ corner for equal offsets and a regular convex profile.
+/// The first 3*n points trace the X-Y, Y-Z and Z-X rails (end excluded).
+/// Reuse those indices when stitching to the strips. Odd counts produce a
+/// central triangle, even counts a shared point. No mesh attributes are inferred.
+pub fn tri_corner(segments: u16, shape: f32) -> Option<PolyMesh> {
+    let power = exponent(shape)?;
+    if !(2..=1000).contains(&segments) || power < 1. || !power.is_finite() {
+        return None;
+    }
+    let n = usize::from(segments);
+    let mut grid = Corner::new(2, shape)?;
+    let scale = if n > 2 && power > 1.5 { 1.4 } else { 1. };
+    grid.mesh.verts[6] = Vec3::new(1., 1., 1.) * (scale / 3_f64.sqrt());
+    while grid.n < n {
+        grid = grid.refine(shape)?;
+    }
+    if grid.n != n {
+        grid = grid.resample(n, shape)?;
+    }
+    for p in &mut grid.mesh.verts[3 * n..] {
+        let q = Vec3::new(p.x.max(0.), p.y.max(0.), p.z.max(0.));
+        let norm = (q.x.powf(power) + q.y.powf(power) + q.z.powf(power)).powf(1. / power);
+        if !norm.is_finite() || norm <= 0. {
+            return None;
+        }
+        *p = q / norm;
+    }
+    Some(grid.mesh)
+}
+
+struct Corner {
+    n: usize,
+    mesh: PolyMesh,
+}
+
+impl Corner {
+    fn new(n: usize, shape: f32) -> Option<Self> {
+        let samples = profile(n.try_into().ok()?, shape)?;
+        let mut mesh = PolyMesh::new();
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        for i in 0..3 {
+            for &(x, y) in &samples[..n] {
+                mesh.add_vert(axes[i] * y + axes[(i + 1) % 3] * x);
+            }
+        }
+        let h = n / 2;
+        let odd = n % 2;
+        mesh.verts
+            .resize(3 * n + 3 * h * (h + odd - 1) + 1 - odd, Vec3::ZERO);
+        let mut grid = Self { n, mesh };
+        for i in 0..3 {
+            for j in 0..h {
+                for k in 0..h + odd {
+                    let quad = [(j, k), (j, k + 1), (j + 1, k + 1), (j + 1, k)]
+                        .map(|(r, c)| grid.index(i, r, c));
+                    grid.mesh.add_face(quad, 0, None);
+                }
+            }
+        }
+        if odd == 1 {
+            let ids = [0, 1, 2].map(|i| grid.index(i, h, h));
+            grid.mesh
+                .add_face(smallvec::smallvec![ids[0], ids[1], ids[2]], 0, None);
+        }
+        Some(grid)
+    }
+
+    // A radial seam belongs to the preceding sector. Avoid duplicate
+    // positions at the seams, including the last column of an odd grid.
+    fn index(&self, i: usize, j: usize, k: usize) -> usize {
+        let n = self.n;
+        let h = n / 2;
+        if k > h {
+            return self.index((i + 1) % 3, n - k, j);
+        }
+        if j == 0 {
+            return i * n + k;
+        }
+        if k == 0 {
+            return (i + 2) % 3 * n + n - j;
+        }
+        if j == h && n % 2 == 0 {
+            if k == h {
+                return self.mesh.verts.len() - 1;
+            }
+            return self.index((i + 2) % 3, k, h);
+        }
+        3 * n + (i * (h + n % 2 - 1) + j - 1) * h + k - 1
+    }
+
+    fn refine(mut self, shape: f32) -> Option<Self> {
+        let n = self.n;
+        let mut next = Self::new(n * 2, shape)?;
+        let border = self.mesh.verts[..3 * n].to_vec();
+        for k in 0..3 * n {
+            if k % n != 0 {
+                self.mesh.verts[k] =
+                    border[k] - (border[k - 1] + border[(k + 1) % (3 * n)] - border[k] * 2.) / 6.;
+            }
+        }
+        let smooth = subsurf_catmull_clark(&self.mesh, 1, 0);
+        // Each old quad yields four children in face-corner order.
+        // Read old point, next midpoint, centroid, previous midpoint.
+        let h = n / 2;
+        for i in 0..3 {
+            for j in 0..h {
+                for k in 0..h {
+                    let face = (i * h + j) * h + k;
+                    for (c, (r, t)) in [(0, 0), (0, 1), (1, 1), (1, 0)].into_iter().enumerate() {
+                        let ids = &smooth.faces[face * 4 + c].verts;
+                        let row = j * 2 + r * 2;
+                        let col = k * 2 + t * 2;
+                        let points = [
+                            (row, col),
+                            if r == t {
+                                (row, k * 2 + 1)
+                            } else {
+                                (j * 2 + 1, col)
+                            },
+                            (j * 2 + 1, k * 2 + 1),
+                        ];
+                        for (v, (a, b)) in points.into_iter().enumerate() {
+                            let idx = next.index(i, a, b);
+                            if idx >= 6 * n {
+                                next.mesh.verts[idx] = smooth.verts[ids[v]];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut mid = Vec3::ZERO;
+        let mut face = Vec3::ZERO;
+        for i in 0..3 {
+            mid = mid + next.mesh.verts[next.index(i, n, n - 1)];
+            face = face + next.mesh.verts[next.index(i, n - 1, n - 1)];
+        }
+        let center = next.index(0, n, n);
+        next.mesh.verts[center] =
+            mid / 3. + (self.mesh.verts[self.index(0, h, h)] - face / 3.) * 0.065247584;
+        Some(next)
+    }
+
+    fn fractions(&self) -> Vec<f64> {
+        let mut lengths = vec![0.];
+        for pair in self.mesh.verts[..=self.n].windows(2) {
+            lengths.push(lengths.last().unwrap() + (pair[1] - pair[0]).len());
+        }
+        let total = lengths[self.n];
+        lengths.iter().map(|x| x / total).collect()
+    }
+
+    fn resample(self, n: usize, shape: f32) -> Option<Self> {
+        let mut out = Self::new(n, shape)?;
+        let source = self.fractions();
+        let h = n / 2;
+        // All three unit rails share the same symmetric arc-length map.
+        let spans: Vec<_> = out
+            .fractions()
+            .into_iter()
+            .take(h + 1)
+            .map(|t| {
+                let hi = source.partition_point(|&x| x < t).clamp(1, self.n / 2);
+                let weight = ((t - source[hi - 1]) / (source[hi] - source[hi - 1])).clamp(0., 1.);
+                (hi - 1, weight)
+            })
+            .collect();
+        for i in 0..3 {
+            for (j, &(r, v)) in spans.iter().enumerate().take(h + n % 2).skip(1) {
+                for (k, &(c, u)) in spans.iter().enumerate().skip(1) {
+                    let row = |a| {
+                        self.mesh.verts[self.index(i, a, c)]
+                            .lerp(self.mesh.verts[self.index(i, a, c + 1)], u)
+                    };
+                    let idx = out.index(i, j, k);
+                    out.mesh.verts[idx] = row(r).lerp(row(r + 1), v);
+                }
+            }
+        }
+        if n % 2 == 0 {
+            let idx = out.index(0, h, h);
+            out.mesh.verts[idx] = self.mesh.verts[self.index(0, self.n / 2, self.n / 2)];
+        }
+        Some(out)
+    }
+}
