@@ -356,6 +356,43 @@ pub fn bevel_edge_pairs(
     segments: usize,
     op_id: u32,
 ) -> Result<(PolyMesh, Option<String>), String> {
+    bevel_edge_pairs_measured(mesh, pairs, width, BevelMeasure::Offset, segments, op_id)
+}
+
+/// How the supplied bevel distance is measured in a section normal to each edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BevelMeasure {
+    /// Perpendicular distance on each supporting face.
+    Offset,
+    /// Distance between the two rails of a chamfer.
+    Width,
+    /// Distance from the original edge to the chamfer plane.
+    Depth,
+}
+
+#[derive(Default)]
+struct BevelScale {
+    min_sine: f64,
+    ratios: HashMap<(usize, usize), f64>,
+}
+
+impl BevelScale {
+    fn ratio(&self, a: usize, b: usize) -> f64 {
+        self.ratios.get(&edge_key(a, b)).copied().unwrap_or(1.0)
+    }
+}
+
+/// Like [`bevel_edge_pairs`], but derive a separate face offset per edge.
+/// Width and depth require two incident faces. As with the offset API,
+/// inspect the warning for local size clamps or a segment fallback.
+pub fn bevel_edge_pairs_measured(
+    mesh: &PolyMesh,
+    pairs: &[(usize, usize)],
+    width: f64,
+    measure: BevelMeasure,
+    segments: usize,
+    op_id: u32,
+) -> Result<(PolyMesh, Option<String>), String> {
     if !width.is_finite() || width <= 0.0 {
         return Err(format!("bevel: width must be finite and > 0 (got {width})"));
     }
@@ -368,6 +405,7 @@ pub fn bevel_edge_pairs(
         return Err("bevel: duplicate edge".into());
     }
     let adj = mesh.build_adjacency();
+    let mut scale = BevelScale::default();
     for &(a, b) in &edges {
         if a == b
             || b >= mesh.verts.len()
@@ -376,12 +414,30 @@ pub fn bevel_edge_pairs(
         {
             return Err(format!("bevel: invalid edge ({a}, {b})"));
         }
+        if measure != BevelMeasure::Offset {
+            let &[left, right] = adj.edge_faces[&(a, b)].as_slice() else {
+                return Err("bevel: width and depth require manifold edges".into());
+            };
+            // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
+            // bevel_vert_construct. Face normals give the supplementary angle.
+            let half = mesh.dihedral_angle(left, right) * 0.5;
+            let divisor = match measure {
+                BevelMeasure::Width => 2.0 * half.cos(),
+                BevelMeasure::Depth => half.sin(),
+                BevelMeasure::Offset => unreachable!(),
+            };
+            let ratio = if divisor < 1e-6 { 0.01 } else { divisor.recip() };
+            if !(width * ratio).is_finite() || width * ratio <= 1e-7 {
+                return Err("bevel: invalid derived face offset".into());
+            }
+            scale.ratios.insert((a, b), ratio);
+        }
     }
     drop(adj);
     // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
     // offset_meet_edge. Use the actual sine for a perpendicular offset.
     // Degenerate legs and available room are handled by the shared solver.
-    let (out, warning) = bevel_selected(mesh, &edges, width, segments, op_id, 0.0, Vec::new())?;
+    let (out, warning) = bevel_selected(mesh, &edges, width, segments, op_id, &scale, Vec::new())?;
     validate_bevel(mesh, width, out, warning)
 }
 
@@ -510,7 +566,11 @@ fn bevel_edges_unchecked(
     }
 
     // Preserve the conservative slide limit for semantic Pipe selectors.
-    bevel_selected(mesh, &edges, width, segments, op_id, 0.35, warnings)
+    let scale = BevelScale {
+        min_sine: 0.35,
+        ..Default::default()
+    };
+    bevel_selected(mesh, &edges, width, segments, op_id, &scale, warnings)
 }
 
 fn bevel_selected(
@@ -519,11 +579,11 @@ fn bevel_selected(
     width: f64,
     segments: usize,
     op_id: u32,
-    min_sine: f64,
+    scale: &BevelScale,
     mut warnings: Vec<String>,
 ) -> Result<(PolyMesh, Option<String>), String> {
     let (out, clamped_w, fell_back) =
-        bevel_general_polyhedron_multi(mesh, edges, width, segments, op_id, min_sine)?;
+        bevel_general_polyhedron_multi(mesh, edges, width, segments, op_id, scale)?;
     if fell_back {
         warnings.push(
             "bevel: multi-segment fillet pinched on tight junction; fell back to 1-segment chamfer"
@@ -2010,15 +2070,15 @@ fn bevel_general_polyhedron_multi(
     width: f64,
     segments: usize,
     op_id: u32,
-    min_sine: f64,
+    scale: &BevelScale,
 ) -> Result<(PolyMesh, Option<f64>, bool), String> {
     if segments <= 1 {
         let (out, clamped) =
-            bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, min_sine)?;
+            bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, scale)?;
         return Ok((out, clamped, false));
     }
     if let Ok((cand, clamped)) =
-        bevel_general_polyhedron(mesh, selected_edges, width, segments, op_id, min_sine)
+        bevel_general_polyhedron(mesh, selected_edges, width, segments, op_id, scale)
     {
         let inv = MeshInvariants::compute(&cand);
         if inv.watertight && inv.non_manifold_edges == 0 {
@@ -2035,7 +2095,7 @@ fn bevel_general_polyhedron_multi(
         }
     }
     let (fallback, clamped) =
-        bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, min_sine)?;
+        bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, scale)?;
     Ok((fallback, clamped, true))
 }
 
@@ -2048,7 +2108,7 @@ fn bevel_general_polyhedron(
     width: f64,
     segments: usize,
     op_id: u32,
-    min_sine: f64,
+    scale: &BevelScale,
 ) -> Result<(PolyMesh, Option<f64>), String> {
     let segments = segments.clamp(1, 8);
     let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
@@ -2225,14 +2285,16 @@ fn bevel_general_polyhedron(
             } else {
                 0.85
             };
-            let t_left = (width / sin_left.max(min_sine)).min(frac_left * l_left);
-            let t_right = (width / sin_right.max(min_sine)).min(frac_right * l_right);
-            if t_left * sin_left < width - 1e-9 {
-                let eff = t_left * sin_left;
+            let ratio = scale.ratio(vi, w_sel);
+            let offset = width * ratio;
+            let t_left = (offset / sin_left.max(scale.min_sine)).min(frac_left * l_left);
+            let t_right = (offset / sin_right.max(scale.min_sine)).min(frac_right * l_right);
+            if t_left * sin_left < offset - 1e-9 {
+                let eff = t_left * sin_left / ratio;
                 min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
             }
-            if t_right * sin_right < width - 1e-9 {
-                let eff = t_right * sin_right;
+            if t_right * sin_right < offset - 1e-9 {
+                let eff = t_right * sin_right / ratio;
                 min_clamped_w = Some(min_clamped_w.map_or(eff, |cur| cur.min(eff)));
             }
             let vl = add_out_vert(p, u_left * t_left, face_normals[rec_left.0]);
@@ -2302,7 +2364,35 @@ fn bevel_general_polyhedron(
                 .iter()
                 .all(|&idx| face_normals[fan[idx].0].dot(n_first) > 0.995);
 
-            let dir_scale = if all_coplanar {
+            let r_in = scale.ratio(vi, w_in);
+            let r_out = scale.ratio(vi, w_out);
+            // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
+            // offset_meet and offset_on_edge_between. Solve the two offset
+            // line constraints in one face, or average the two distances
+            // along the single unselected spoke between the selected edges.
+            let dir_scale = if !scale.ratios.is_empty() && sec_indices.len() == 1 {
+                let m_in = u_in.cross(n_first).normalized();
+                let m_out = n_first.cross(u_out).normalized();
+                let sine = u_in.dot(m_out);
+                if sine.abs() < 1e-9 {
+                    if (r_in - r_out).abs() > 1e-9 || m_in.dot(m_out) < 0.0 {
+                        return Err("bevel: incompatible parallel offset lines".into());
+                    }
+                    m_in * r_in
+                } else {
+                    m_in * r_in + u_in * ((r_out - r_in * m_in.dot(m_out)) / sine)
+                }
+            } else if !scale.ratios.is_empty() && sec_indices.len() == 2 {
+                let spoke = (mesh.verts[first_rec.2] - p).normalized();
+                let a = spoke.cross(u_in).len();
+                let b = spoke.cross(u_out).len();
+                if a.min(b) < 1e-9 {
+                    return Err("bevel: degenerate intermediate edge".into());
+                }
+                spoke * (0.5 * (r_in / a + r_out / b))
+            } else if !scale.ratios.is_empty() {
+                return Err("bevel: measured corner spans multiple intermediate edges".into());
+            } else if all_coplanar {
                 let n_s = sec_nrm;
                 let m_in = u_in.cross(n_s).normalized();
                 let m_out = n_s.cross(u_out).normalized();
