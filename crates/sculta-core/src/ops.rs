@@ -426,6 +426,7 @@ impl LegSlide {
 
 #[derive(Default)]
 struct BevelScale {
+    limited: bool,
     slide: Option<LegSlide>,
     min_sine: f64,
     ratios: HashMap<(usize, usize), f64>,
@@ -449,6 +450,22 @@ pub fn bevel_edge_pairs_measured(
     segments: usize,
     op_id: u32,
 ) -> Result<(PolyMesh, Option<String>), String> {
+    let (edges, scale) = prepare_bevel(mesh, pairs, width, measure, segments, false)?;
+    // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
+    // offset_meet_edge. Use the actual sine for a perpendicular offset.
+    // Degenerate legs and available room are handled by the shared solver.
+    let (out, warning) = bevel_selected(mesh, &edges, width, segments, op_id, &scale, Vec::new())?;
+    validate_bevel(mesh, width, out, warning)
+}
+
+fn prepare_bevel(
+    mesh: &PolyMesh,
+    pairs: &[(usize, usize)],
+    width: f64,
+    measure: BevelMeasure,
+    segments: usize,
+    limited: bool,
+) -> Result<(Vec<(usize, usize)>, BevelScale), String> {
     if !width.is_finite() || width <= 0.0 {
         return Err(format!("bevel: width must be finite and > 0 (got {width})"));
     }
@@ -462,6 +479,7 @@ pub fn bevel_edge_pairs_measured(
     }
     let adj = mesh.build_adjacency();
     let mut scale = BevelScale::default();
+    scale.limited = limited;
     scale.slide = match measure {
         BevelMeasure::Percent if width >= 100.0 => {
             return Err("bevel: percentage must be below 100".into());
@@ -478,11 +496,11 @@ pub fn bevel_edge_pairs_measured(
         {
             return Err(format!("bevel: invalid edge ({a}, {b})"));
         }
-        if measure != BevelMeasure::Offset {
+        if limited || measure != BevelMeasure::Offset {
             let &[left, right] = adj.edge_faces[&(a, b)].as_slice() else {
                 return Err("bevel: measured bevels require manifold edges".into());
             };
-            if scale.slide.is_some() {
+            if scale.slide.is_some() || measure == BevelMeasure::Offset {
                 continue;
             }
             // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
@@ -500,12 +518,149 @@ pub fn bevel_edge_pairs_measured(
             scale.ratios.insert((a, b), ratio);
         }
     }
-    drop(adj);
-    // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
-    // offset_meet_edge. Use the actual sine for a perpendicular offset.
-    // Degenerate legs and available room are handled by the shared solver.
-    let (out, warning) = bevel_selected(mesh, &edges, width, segments, op_id, &scale, Vec::new())?;
-    validate_bevel(mesh, width, out, warning)
+    Ok((edges, scale))
+}
+
+/// Distances in the requested measure (percentage points for Percent).
+#[derive(Clone, Copy, Debug)]
+pub struct BevelAmounts {
+    pub requested: f64,
+    /// First local contact, if one is predicted. This is not a global intersection test.
+    pub contact: Option<f64>,
+    /// Common amount used for every edge, including the requested clearance.
+    pub applied: f64,
+}
+
+// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
+// geometry_collide_offset and bevel_limit_offset. For each oriented
+// face edge B, project the motion of the corners A/B and B/C onto B.
+// Include unselected B: cuts from its opposite ends can meet there.
+fn bevel_contact(
+    mesh: &PolyMesh,
+    edges: &[(usize, usize)],
+    scale: &BevelScale,
+) -> Result<Option<f64>, String> {
+    let selected: HashSet<_> = edges.iter().copied().collect();
+    let mut limit = f64::INFINITY;
+    for face in &mesh.faces {
+        let ring = &face.verts;
+        let n = ring.len();
+        if n < 3 {
+            return Err("bevel: invalid contact face".into());
+        }
+        let at = |i: usize| mesh.verts[ring[i % n]];
+        let rate = |i: usize| {
+            let (a, b) = (ring[i % n], ring[(i + 1) % n]);
+            if selected.contains(&edge_key(a, b)) { scale.ratio(a, b) } else { 0.0 }
+        };
+        let angle = |i: usize| {
+            let a = at(i + n - 1) - at(i);
+            let b = at(i + 1) - at(i);
+            a.cross(b).len().atan2(a.dot(b))
+        };
+        for i in 0..n {
+            let ka = rate(i + n - 1);
+            let kb = rate(i);
+            let kc = rate(i + 1);
+            if ka == 0.0 && kb == 0.0 && kc == 0.0 {
+                continue;
+            }
+            let length = (at(i + 1) - at(i)).len();
+            if !length.is_finite() || length <= 1e-12 {
+                return Err("bevel: degenerate contact edge".into());
+            }
+            if let Some(slide) = scale.slide {
+                if ka > 0.0 && kc > 0.0 {
+                    limit = limit.min(match slide {
+                        LegSlide::Percent(_) => 50.0,
+                        LegSlide::Absolute(_) => length * 0.5,
+                    });
+                }
+                continue;
+            }
+            let project = |theta: f64, side: f64| {
+                let (s, c) = theta.sin_cos();
+                if s.abs() <= 1e-12 { 0.0 } else { (side + c * kb) / s }
+            };
+            let closing = project(angle(i), ka) + project(angle(i + 1), kc);
+            if closing > 0.0 {
+                limit = limit.min(length / closing);
+            }
+            if kb == 0.0 {
+                continue;
+            }
+            // Follow an uncut leg through collinear spans to its first turn.
+            for (side, mut v, step) in [(ka, i, n - 1), (kc, (i + 1) % n, 1)] {
+                if side != 0.0 {
+                    continue;
+                }
+                let mut turn = 0.0;
+                let mut slide = 0.0;
+                for _ in 0..n {
+                    turn += std::f64::consts::PI - angle(v);
+                    let next = (v + step) % n;
+                    slide += (at(next) - at(v)).len() * turn.sin();
+                    if turn >= 1e-4 {
+                        break;
+                    }
+                    v = next;
+                }
+                if slide > 0.0 {
+                    limit = limit.min(slide / kb);
+                }
+            }
+        }
+    }
+    Ok(limit.is_finite().then_some(limit))
+}
+
+/// Apply one shared size limit to a selection of manifold edges.
+/// `clearance` is a fraction of the contact amount in (0, 1). A positive
+/// gap avoids coincident rails and zero-area polygons at exact contact.
+/// Reject residual overlaps, local size changes and segment fallbacks.
+pub fn bevel_edge_pairs_clamped(
+    mesh: &PolyMesh,
+    pairs: &[(usize, usize)],
+    requested: f64,
+    measure: BevelMeasure,
+    segments: usize,
+    clearance: f64,
+    op_id: u32,
+) -> Result<(PolyMesh, BevelAmounts), String> {
+    if !(clearance > 0.0 && clearance < 1.0) {
+        return Err("bevel: expected a clearance fraction between zero and one".into());
+    }
+    let (edges, mut scale) = prepare_bevel(mesh, pairs, requested, measure, segments, true)?;
+    let contact = bevel_contact(mesh, &edges, &scale)?;
+    let applied = contact.map_or(requested, |d| requested.min(d * (1.0 - clearance)));
+    if applied <= 1e-7 {
+        return Err("bevel: insufficient clearance".into());
+    }
+    scale.slide = match scale.slide {
+        Some(LegSlide::Percent(_)) => Some(LegSlide::Percent(applied / 100.0)),
+        Some(LegSlide::Absolute(_)) => Some(LegSlide::Absolute(applied)),
+        None => None,
+    };
+    let (out, warning) = bevel_selected(mesh, &edges, applied, segments, op_id, &scale, Vec::new())?;
+    if let Some(reason) = warning {
+        return Err(reason);
+    }
+    let (out, _) = validate_bevel(mesh, applied, out, None)?;
+    let before = MeshInvariants::compute(mesh);
+    let after = MeshInvariants::compute(&out);
+    if after.degenerate_faces != 0
+        || (before.is_valid_solid() && !after.is_valid_solid())
+        || before.components != after.components
+        || before.euler != after.euler
+        || out.faces.iter().skip(mesh.faces.len()).filter(|face| face.has_tag("bevel")).count()
+            != edges.len() * segments
+    {
+        return Err("bevel: limited operation changed topology or lost strips".into());
+    }
+    if check_self_intersections(&out, SELF_INTERSECTION_BUDGET) != OverlapCheck::Clear {
+        return Err("bevel: could not prove separation after limiting".into());
+    }
+    Ok((out, BevelAmounts { requested, contact, applied }))
 }
 
 fn validate_bevel(
@@ -2342,12 +2497,16 @@ fn bevel_general_polyhedron(
                 }
                 continue;
             }
-            let frac_left = if affected_verts.contains(&w_left) {
+            let frac_left = if scale.limited {
+                1.0
+            } else if affected_verts.contains(&w_left) {
                 0.45
             } else {
                 0.85
             };
-            let frac_right = if affected_verts.contains(&w_right) {
+            let frac_right = if scale.limited {
+                1.0
+            } else if affected_verts.contains(&w_right) {
                 0.45
             } else {
                 0.85
@@ -2458,7 +2617,7 @@ fn bevel_general_polyhedron(
                     _ => return Err("bevel: slide crosses multiple intermediate edges".into()),
                 };
                 displacement / width
-            } else if !scale.ratios.is_empty() && sec_indices.len() == 1 {
+            } else if (scale.limited || !scale.ratios.is_empty()) && sec_indices.len() == 1 {
                 let m_in = u_in.cross(n_first).normalized();
                 let m_out = n_first.cross(u_out).normalized();
                 let sine = u_in.dot(m_out);
@@ -2470,7 +2629,7 @@ fn bevel_general_polyhedron(
                 } else {
                     m_in * r_in + u_in * ((r_out - r_in * m_in.dot(m_out)) / sine)
                 }
-            } else if !scale.ratios.is_empty() && sec_indices.len() == 2 {
+            } else if (scale.limited || !scale.ratios.is_empty()) && sec_indices.len() == 2 {
                 let spoke = (mesh.verts[first_rec.2] - p).normalized();
                 let a = spoke.cross(u_in).len();
                 let b = spoke.cross(u_out).len();
@@ -2478,7 +2637,7 @@ fn bevel_general_polyhedron(
                     return Err("bevel: degenerate intermediate edge".into());
                 }
                 spoke * (0.5 * (r_in / a + r_out / b))
-            } else if !scale.ratios.is_empty() {
+            } else if scale.limited || !scale.ratios.is_empty() {
                 return Err("bevel: measured corner spans multiple intermediate edges".into());
             } else if all_coplanar {
                 let n_s = sec_nrm;
@@ -2526,30 +2685,33 @@ fn bevel_general_polyhedron(
 
             // Clamp effective width so displacement never crosses adjacent edges in this sector
             let mut max_w = width;
-            // Bounding selected edges (only when moving toward them, e.g. 3-edge corners)
-            let p_in = dir_scale.dot(u_in);
-            if p_in > 1e-6 {
-                max_w = max_w.min(0.45 * l_in / p_in);
-            }
-            let p_out = dir_scale.dot(u_out);
-            if p_out > 1e-6 {
-                max_w = max_w.min(0.45 * l_out / p_out);
-            }
-            // Interior unselected spoke edges of the sector
-            for &idx in &sec_indices[..sec_indices.len().saturating_sub(1)] {
-                let wk = fan[idx].2;
-                let vk = mesh.verts[wk] - p;
-                let lk = vk.len();
-                if lk > 1e-12 {
-                    let uk = vk / lk;
-                    let pk = dir_scale.dot(uk);
-                    if pk > 1e-6 {
-                        let frac = if affected_verts.contains(&wk) {
-                            0.45
-                        } else {
-                            0.85
-                        };
-                        max_w = max_w.min(frac * lk / pk);
+            // The common contact limit replaces the legacy local safety fractions.
+            if !scale.limited {
+                // Bounding selected edges (only when moving toward them, e.g. 3-edge corners)
+                let p_in = dir_scale.dot(u_in);
+                if p_in > 1e-6 {
+                    max_w = max_w.min(0.45 * l_in / p_in);
+                }
+                let p_out = dir_scale.dot(u_out);
+                if p_out > 1e-6 {
+                    max_w = max_w.min(0.45 * l_out / p_out);
+                }
+                // Interior unselected spoke edges of the sector
+                for &idx in &sec_indices[..sec_indices.len().saturating_sub(1)] {
+                    let wk = fan[idx].2;
+                    let vk = mesh.verts[wk] - p;
+                    let lk = vk.len();
+                    if lk > 1e-12 {
+                        let uk = vk / lk;
+                        let pk = dir_scale.dot(uk);
+                        if pk > 1e-6 {
+                            let frac = if affected_verts.contains(&wk) {
+                                0.45
+                            } else {
+                                0.85
+                            };
+                            max_w = max_w.min(frac * lk / pk);
+                        }
                     }
                 }
             }
@@ -2595,7 +2757,7 @@ fn bevel_general_polyhedron(
             if orig_2a <= 1e-12 {
                 continue;
             }
-            let min_2a = 0.05 * orig_2a;
+            let min_2a = (if scale.limited { 1e-10 } else { 0.05 }) * orig_2a;
             for &ma in mas {
                 for &mb in mbs {
                     for &mc in mcs {
