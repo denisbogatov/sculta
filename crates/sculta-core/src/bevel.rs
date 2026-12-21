@@ -304,3 +304,109 @@ impl Corner {
         Some(out)
     }
 }
+
+/// Stitch an equal-offset unit grid to three oriented strip ends. Each rail
+/// includes both endpoints and follows the *patch* winding. The caller owns
+/// the temporary mesh, removes the old patch, and transfers corner attributes
+/// after stitching. The face order follows the input rails for stable binding.
+pub fn stitch_tri_corner(
+    mesh: &mut PolyMesh,
+    vertex: Vec3,
+    rails: &[Vec<usize>],
+    shape: f32,
+    op_id: u32,
+    material: u16,
+) -> Result<(), String> {
+    let [first, second, third] = rails else {
+        return Err("bevel: expected three rails".into());
+    };
+    let n = first.len().saturating_sub(1);
+    if !(2..=1000).contains(&n)
+        || rails
+            .iter()
+            .any(|r| r.len() != n + 1 || r.iter().any(|&v| v >= mesh.verts.len()))
+    {
+        return Err("bevel: invalid rail length or index".into());
+    }
+    let cycle = if first[n] == second[0] {
+        [first, second, third]
+    } else {
+        [first, third, second]
+    };
+    let mut ids = Vec::with_capacity(3 * n);
+    for (i, rail) in cycle.iter().enumerate() {
+        if rail[n] != cycle[(i + 1) % 3][0] {
+            return Err("bevel: disconnected rails".into());
+        }
+        ids.extend_from_slice(&rail[..n]);
+    }
+    if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
+        return Err("bevel: coincident rail indices".into());
+    }
+    let [a, b, c] = cycle.map(|r| mesh.verts[r[0]]);
+    let pivot = (a + b + c - vertex) * 0.5;
+    let [x, y, z] = [a, b, c].map(|p| p - pivot);
+    let volume = x.dot(y.cross(z));
+    if !volume.is_finite() || volume.abs() <= 1e-12 * x.len() * y.len() * z.len() {
+        return Err("bevel: singular corner basis".into());
+    }
+    let patch = tri_corner(n as u16, shape).ok_or("bevel: unsupported corner profile")?;
+    for (k, p) in patch.verts.iter().enumerate() {
+        let q = pivot + x * p.x + y * p.y + z * p.z;
+        if k >= 3 * n {
+            ids.push(mesh.add_vert(q));
+        } else if k % n != 0 {
+            mesh.verts[ids[k]] = q;
+        }
+    }
+    let side = (n / 2) * n.div_ceil(2);
+    let mut append = |face: &crate::mesh::Face| {
+        let verts: smallvec::SmallVec<[usize; 4]> = face.verts.iter().map(|&v| ids[v]).collect();
+        let id = mesh.add_face(verts, op_id, Some("bevel_corner"));
+        mesh.faces[id].mat_id = material;
+    };
+    for rail in rails {
+        let i = cycle.iter().position(|r| r[0] == rail[0]).unwrap();
+        for face in &patch.faces[i * side..(i + 1) * side] {
+            append(face);
+        }
+    }
+    if n % 2 == 1 {
+        append(&patch.faces[3 * side]);
+    }
+    Ok(())
+}
+
+/// The regular three-rail grid assumes three similarly oriented turns near
+/// a right angle. Reference: tri_corner_test in bmesh_bevel.cc (above).
+/// Callers must also verify all three edges are selected at equal offset.
+pub fn regular_tri_corner(mesh: &PolyMesh, vertex: usize) -> bool {
+    use std::f64::consts::FRAC_PI_4;
+    if vertex >= mesh.verts.len() {
+        return false;
+    }
+    let mut turns = Vec::with_capacity(3);
+    for (i, f) in mesh.faces.iter().enumerate() {
+        if let Some(k) = f.verts.iter().position(|&id| id == vertex) {
+            let neighbor = f.verts[(k + 1) % f.verts.len()];
+            let axis = (mesh.verts[neighbor] - mesh.verts[vertex]).normalized();
+            let prev = f.verts[(k + f.verts.len() - 1) % f.verts.len()];
+            turns.push((axis, mesh.face_normal(i), neighbor, prev));
+        }
+    }
+    if turns.len() != 3 {
+        return false;
+    }
+    let mut sum = 0.;
+    for &(axis, normal, next, _) in &turns {
+        let Some((_, other, _, _)) = turns.iter().find(|(_, _, _, prev)| *prev == next) else {
+            return false;
+        };
+        let angle = normal.cross(*other).dot(axis).atan2(normal.dot(*other));
+        if !(angle.abs() > FRAC_PI_4 && angle.abs() < 3. * FRAC_PI_4) {
+            return false;
+        }
+        sum += angle;
+    }
+    (sum.abs() - 6. * FRAC_PI_4).abs() <= FRAC_PI_4
+}
