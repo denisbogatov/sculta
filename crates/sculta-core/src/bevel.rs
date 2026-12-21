@@ -128,16 +128,17 @@ pub fn tri_corner(segments: u16, shape: f32) -> Option<PolyMesh> {
         return None;
     }
     let n = usize::from(segments);
-    let mut grid = Corner::new(2, shape)?;
+    let boundary = Boundary::new(n, shape, None)?;
+    let mut grid = Corner::new(2, &boundary)?;
     let scale = if n > 2 && power > 1.5 { 1.4 } else { 1. };
     grid.mesh.verts[6] = Vec3::new(1., 1., 1.) * (scale / 3_f64.sqrt());
     while grid.n < n {
-        grid = grid.refine(shape)?;
+        grid = grid.refine(&boundary)?;
     }
     if grid.n != n {
-        grid = grid.resample(n, shape)?;
+        grid = grid.resample(n, &boundary)?;
     }
-    for p in &mut grid.mesh.verts[3 * n..] {
+    for p in &mut grid.mesh.verts {
         let q = Vec3::new(p.x.max(0.), p.y.max(0.), p.z.max(0.));
         let norm = (q.x.powf(power) + q.y.powf(power) + q.z.powf(power)).powf(1. / power);
         if !norm.is_finite() || norm <= 0. {
@@ -148,21 +149,133 @@ pub fn tri_corner(segments: u16, shape: f32) -> Option<PolyMesh> {
     Some(grid.mesh)
 }
 
+// Blender Authors, GPL-2.0-or-later, bmesh_bevel.cc (revision above),
+// set_profile_spacing, project_to_edge, make_unit_square_map and adj_vmesh.
+// Intermediate grids subsample the same power-of-two profiles. This matters
+// for noncircular profiles, whose chord samples need not nest.
+struct Boundary {
+    samples: Vec<Point>,
+    target: usize,
+    shape: f32,
+    controls: Option<[(Vec3, Vec3); 3]>,
+}
+
+impl Boundary {
+    fn new(target: usize, shape: f32, controls: Option<[(Vec3, Vec3); 3]>) -> Option<Self> {
+        let count = target.next_power_of_two().max(4);
+        Some(Self {
+            samples: profile(count.try_into().ok()?, shape)?,
+            target,
+            shape,
+            controls,
+        })
+    }
+
+    fn points(&self, n: usize) -> Option<Vec<Vec3>> {
+        let m = self.samples.len() - 1;
+        let direct;
+        let (samples, stride) = if n == self.target && n != m {
+            direct = profile(n.try_into().ok()?, self.shape)?;
+            (&direct, 1)
+        } else {
+            (&self.samples, m / n)
+        };
+        let mut points = Vec::with_capacity(3 * n);
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        for i in 0..3 {
+            let next = (i + 1) % 3;
+            for k in 0..n {
+                let (x, y) = samples[k * stride];
+                points.push(if let Some(controls) = &self.controls {
+                    let (a, mid) = controls[i];
+                    let b = controls[next].0;
+                    if k == 0 {
+                        a
+                    } else {
+                        mid + (a - mid) * (1. - x) + (b - mid) * (1. - y)
+                    }
+                } else {
+                    axes[i] * y + axes[next] * x
+                });
+            }
+        }
+        Some(points)
+    }
+}
+
+// Blender's fitted control-cage coefficients from find_profile_fullness.
+fn fullness(n: usize, shape: f32) -> Option<f64> {
+    const CIRCLE: [f64; 11] = [
+        0., 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647,
+    ];
+    let power = exponent(shape)?;
+    if power < 1. || !power.is_finite() {
+        return None;
+    }
+    Some(if power == 1. {
+        0.
+    } else if power == 2. && n <= CIRCLE.len() {
+        CIRCLE[n - 1]
+    } else if n % 2 == 0 {
+        2.4506 * f64::from(shape) - 0.000003 * n as f64 - 0.6266
+    } else {
+        2.3635 * f64::from(shape) + 0.000152 * n as f64 - 0.6060
+    })
+}
+
+/// Build a three-sided ADJ patch in mesh space for a non-orthogonal junction.
+/// Each pair contains the start of a rail and the direction of the original
+/// edge it rounds. The next rail's start supplies its endpoint. Use cyclic
+/// order and the original corner as the common origin of the edge lines.
+pub fn adj_corner(
+    vertex: Vec3,
+    rails: [(Vec3, Vec3); 3],
+    segments: u16,
+    shape: f32,
+) -> Option<PolyMesh> {
+    if !(2..=1000).contains(&segments) || !vertex.is_finite() {
+        return None;
+    }
+    let n = usize::from(segments);
+    let factor = fullness(n, shape)?;
+    let mut controls = rails;
+    let mut center = Vec3::ZERO;
+    for (i, &(a, axis)) in rails.iter().enumerate() {
+        let chord = rails[(i + 1) % 3].0 - a;
+        let normal = axis.cross(chord);
+        if !normal.is_finite() || normal.len_sq() <= 1e-20 * axis.len_sq() * chord.len_sq() {
+            return None;
+        }
+        let t = (a - vertex).cross(chord).dot(normal) / normal.len_sq();
+        let mid = vertex + axis * t;
+        if !mid.is_finite() {
+            return None;
+        }
+        controls[i].1 = mid;
+        center = center + a / 3.;
+    }
+    let boundary = Boundary::new(n, shape, Some(controls))?;
+    let mut grid = Corner::new(2, &boundary)?;
+    grid.mesh.verts[6] = center.lerp(vertex, factor);
+    // Even the two-segment case takes one subdivision before resampling.
+    while grid.n < n.max(4) {
+        grid = grid.refine(&boundary)?;
+    }
+    if grid.n != n {
+        grid = grid.resample(n, &boundary)?;
+    }
+    Some(grid.mesh)
+}
+
 struct Corner {
     n: usize,
     mesh: PolyMesh,
 }
 
 impl Corner {
-    fn new(n: usize, shape: f32) -> Option<Self> {
-        let samples = profile(n.try_into().ok()?, shape)?;
+    fn new(n: usize, boundary: &Boundary) -> Option<Self> {
         let mut mesh = PolyMesh::new();
-        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-        for i in 0..3 {
-            for &(x, y) in &samples[..n] {
-                mesh.add_vert(axes[i] * y + axes[(i + 1) % 3] * x);
-            }
-        }
+        mesh.verts = boundary.points(n)?;
         let h = n / 2;
         let odd = n % 2;
         mesh.verts
@@ -199,18 +312,18 @@ impl Corner {
         if k == 0 {
             return (i + 2) % 3 * n + n - j;
         }
-        if j == h && n % 2 == 0 {
-            if k == h {
+        if j >= h && n % 2 == 0 {
+            if j == h && k == h {
                 return self.mesh.verts.len() - 1;
             }
-            return self.index((i + 2) % 3, k, h);
+            return self.index((i + 2) % 3, k, n - j);
         }
         3 * n + (i * (h + n % 2 - 1) + j - 1) * h + k - 1
     }
 
-    fn refine(mut self, shape: f32) -> Option<Self> {
+    fn refine(mut self, boundary: &Boundary) -> Option<Self> {
         let n = self.n;
-        let mut next = Self::new(n * 2, shape)?;
+        let mut next = Self::new(n * 2, boundary)?;
         let border = self.mesh.verts[..3 * n].to_vec();
         for k in 0..3 * n {
             if k % n != 0 {
@@ -261,41 +374,62 @@ impl Corner {
         Some(next)
     }
 
-    fn fractions(&self) -> Vec<f64> {
+    fn fractions(&self, side: usize, reverse: bool) -> Option<Vec<f64>> {
+        let point = |k: usize| {
+            self.mesh.verts[(side * self.n + if reverse { self.n - k } else { k }) % (3 * self.n)]
+        };
         let mut lengths = vec![0.];
-        for pair in self.mesh.verts[..=self.n].windows(2) {
-            lengths.push(lengths.last().unwrap() + (pair[1] - pair[0]).len());
+        for k in 1..=self.n {
+            let d = (point(k) - point(k - 1)).len();
+            if !d.is_finite() || d <= 0. {
+                return None;
+            }
+            lengths.push(lengths[k - 1] + d);
         }
         let total = lengths[self.n];
-        lengths.iter().map(|x| x / total).collect()
+        Some(lengths.iter().map(|x| x / total).collect())
     }
 
-    fn resample(self, n: usize, shape: f32) -> Option<Self> {
-        let mut out = Self::new(n, shape)?;
-        let source = self.fractions();
+    fn resample(self, n: usize, boundary: &Boundary) -> Option<Self> {
+        let mut out = Self::new(n, boundary)?;
         let h = n / 2;
-        // All three unit rails share the same symmetric arc-length map.
-        let spans: Vec<_> = out
-            .fractions()
-            .into_iter()
-            .take(h + 1)
-            .map(|t| {
-                let hi = source.partition_point(|&x| x < t).clamp(1, self.n / 2);
-                let weight = ((t - source[hi - 1]) / (source[hi] - source[hi - 1])).clamp(0., 1.);
-                (hi - 1, weight)
-            })
-            .collect();
+        // Interpolate independently along the incoming and outgoing rails.
+        // Equal chord lengths on the unit profile do not imply equal 3D lengths.
+        let spans = |side, reverse| -> Option<Vec<(usize, f64)>> {
+            let source = self.fractions(side, reverse)?;
+            let target = out.fractions(side, reverse)?;
+            let mut steps = Vec::with_capacity(h + 1);
+            for &t in target.iter().take(h + 1) {
+                let hi = source.partition_point(|&x| x < t).clamp(1, self.n);
+                let u = ((t - source[hi - 1]) / (source[hi] - source[hi - 1])).clamp(0., 1.);
+                steps.push((hi - 1, u));
+            }
+            Some(steps)
+        };
+        let mut values = Vec::new();
         for i in 0..3 {
-            for (j, &(r, v)) in spans.iter().enumerate().take(h + n % 2).skip(1) {
-                for (k, &(c, u)) in spans.iter().enumerate().skip(1) {
+            let rows = spans((i + 2) % 3, true)?;
+            let cols = spans(i, false)?;
+            for (j, &(r, v)) in rows.iter().enumerate().take(h + n % 2) {
+                for (k, &(c, u)) in cols.iter().enumerate() {
+                    if j == 0 && k == 0 {
+                        continue;
+                    }
+                    // Never address the unrepresented quadrant beyond both seams.
+                    if r >= self.n / 2 && c >= self.n / 2 {
+                        return None;
+                    }
                     let row = |a| {
                         self.mesh.verts[self.index(i, a, c)]
                             .lerp(self.mesh.verts[self.index(i, a, c + 1)], u)
                     };
                     let idx = out.index(i, j, k);
-                    out.mesh.verts[idx] = row(r).lerp(row(r + 1), v);
+                    values.push((idx, row(r).lerp(row(r + 1), v)));
                 }
             }
+        }
+        for (i, p) in values {
+            out.mesh.verts[i] = p;
         }
         if n % 2 == 0 {
             let idx = out.index(0, h, h);
@@ -313,6 +447,20 @@ pub fn stitch_tri_corner(
     mesh: &mut PolyMesh,
     vertex: Vec3,
     rails: &[Vec<usize>],
+    shape: f32,
+    op_id: u32,
+    material: u16,
+) -> Result<(), String> {
+    stitch_corner(mesh, vertex, rails, None, shape, op_id, material)
+}
+
+/// Pass one source edge direction per rail to use mesh-space ADJ for a
+/// general angle, or None for the regular superellipsoid corner.
+pub fn stitch_corner(
+    mesh: &mut PolyMesh,
+    vertex: Vec3,
+    rails: &[Vec<usize>],
+    directions: Option<[Vec3; 3]>,
     shape: f32,
     op_id: u32,
     material: u16,
@@ -350,9 +498,26 @@ pub fn stitch_tri_corner(
     if !volume.is_finite() || volume.abs() <= 1e-12 * x.len() * y.len() * z.len() {
         return Err("bevel: singular corner basis".into());
     }
-    let patch = tri_corner(n as u16, shape).ok_or("bevel: unsupported corner profile")?;
-    for (k, p) in patch.verts.iter().enumerate() {
-        let q = pivot + x * p.x + y * p.y + z * p.z;
+    let mut patch = if let Some(mut axes) = directions {
+        if first[n] != second[0] {
+            axes.swap(1, 2);
+        }
+        adj_corner(
+            vertex,
+            [(a, axes[0]), (b, axes[1]), (c, axes[2])],
+            n as u16,
+            shape,
+        )
+    } else {
+        tri_corner(n as u16, shape)
+    }
+    .ok_or("bevel: unsupported corner geometry or profile")?;
+    if directions.is_none() {
+        for p in &mut patch.verts {
+            *p = pivot + x * p.x + y * p.y + z * p.z;
+        }
+    }
+    for (k, &q) in patch.verts.iter().enumerate() {
         if k >= 3 * n {
             ids.push(mesh.add_vert(q));
         } else if k % n != 0 {
