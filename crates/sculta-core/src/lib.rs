@@ -36,6 +36,7 @@ pub mod math;
 pub mod mesh;
 pub mod ops;
 pub mod primitives;
+pub mod quad_refine;
 pub mod quad_ring;
 pub mod unsubdivide;
 pub mod bridge;

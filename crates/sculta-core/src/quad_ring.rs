@@ -35,6 +35,18 @@ fn strip<const N: usize>(layer: &[[f32; N]], start: usize, lo: f64, hi: f64) -> 
     vec![at(0, 1, lo), at(0, 1, hi), at(3, 2, hi), at(3, 2, lo)]
 }
 
+pub(crate) fn planar_convex_quad(input: &PolyMesh, id: usize) -> bool {
+    let q = &input.faces[id].verts;
+    let normal = input.face_normal(id);
+    let point = |k: usize| input.verts[q[k % 4]];
+    q.len() == 4
+        && (0..4).all(|k| {
+            let side = point(k + 1) - point(k);
+            let across = point(k + 2) - point(k);
+            side.cross(across).dot(normal) > 0.0 && side.dot(normal).abs() <= 1e-10 * side.len()
+        })
+}
+
 /// Subdivide a simple quad ring on a closed oriented solid. Each fraction
 /// runs from the first seed vertex toward the second, carried consistently
 /// across opposite edges. The fractions must increase strictly inside (0,1).
@@ -104,15 +116,8 @@ pub fn cut_quad_ring(
         {
             return Err("ring cut: incomplete or non-finite corner data".into());
         }
-        let normal = input.face_normal(id);
-        let point = |k: usize| input.verts[q[k % 4]];
-        for k in 0..4 {
-            let side = point(k + 1) - point(k);
-            let across = point(k + 2) - point(k);
-            if side.cross(across).dot(normal) <= 0.0 || side.dot(normal).abs() > 1e-10 * side.len()
-            {
-                return Err("ring cut: expected a planar convex quad".into());
-            }
+        if !planar_convex_quad(input, id) {
+            return Err("ring cut: expected a planar convex quad".into());
         }
         placement[id] = Some((lanes.len(), start));
         lanes.push(edge);
