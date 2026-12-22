@@ -2306,7 +2306,8 @@ impl PolyMesh {
         }
     }
 
-    /// Insert one shared midpoint per selected edge of a closed solid.
+    /// Insert one shared midpoint per selected edge of an oriented manifold.
+    /// A boundary edge inserts a corner in its sole incident face.
     /// New vertices follow all original vertices in selection order. Each
     /// incident face interpolates its own UVs and colors, retaining its
     /// lineage, tags, material and surface. Does not split the faces.
@@ -2325,8 +2326,13 @@ impl PolyMesh {
             return Err("bisect: invalid mesh or empty selection".into());
         }
         let before = crate::MeshInvariants::compute(self);
-        if !before.is_valid_solid() || before.degenerate_faces != 0 {
-            return Err("bisect: expected an oriented solid".into());
+        let oriented = if before.watertight {
+            before.is_valid_solid()
+        } else {
+            before.consistent_winding && before.non_manifold_verts == 0 && before.non_manifold_edges == 0
+        };
+        if !oriented || before.degenerate_faces != 0 {
+            return Err("bisect: expected an oriented manifold".into());
         }
         let mut out = self.clone();
         let mut split = HashMap::new();
@@ -2382,8 +2388,8 @@ impl PolyMesh {
                 }
             }
         }
-        if split.values().any(|&(_, count)| count != 2) {
-            return Err("bisect: expected two faces per selected edge".into());
+        if split.values().any(|&(_, count)| !(1..=2).contains(&count)) {
+            return Err("bisect: expected one or two faces per selected edge".into());
         }
         Ok(out)
     }
