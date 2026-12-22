@@ -1520,6 +1520,61 @@ impl PolyMesh {
         d.acos()
     }
 
+    /// Project one polygon toward its original plane, returning points in corner order.
+    /// The caller validates the affected surface before applying the result.
+    /// Factor is in [0, 1]. Distances up to 1e-5 mesh units are left unchanged.
+    ///
+    /// Single-face semantics from Blender Authors, GPL-2.0-or-later (fbe6228777e7),
+    /// bmo_planar_faces_exec and BM_face_calc_center_median_weighted.
+    pub fn planar_face_positions(&self, face: usize, factor: f64) -> Result<Vec<Vec3>, String> {
+        let ids = &self.faces.get(face).ok_or("missing face")?.verts;
+        let mut seen = std::collections::HashSet::new();
+        if ids.len() < 4
+            || !(0.0..=1.0).contains(&factor)
+            || ids
+                .iter()
+                .any(|&i| !seen.insert(i) || i >= self.verts.len() || !self.verts[i].is_finite())
+        {
+            return Err(
+                "expected a polygon with distinct valid vertices and factor in [0, 1]".into(),
+            );
+        }
+        let normal = self.face_normal(face);
+        if !normal.is_finite() || normal.len_sq() == 0.0 {
+            return Err("undefined face normal".into());
+        }
+        // Weight both endpoints of each edge by its length relative to the first point.
+        let origin = self.verts[ids[0]];
+        let mut sum = Vec3::ZERO;
+        let mut perimeter = 0.0;
+        for (i, &id) in ids.iter().enumerate() {
+            let a = self.verts[id];
+            let b = self.verts[ids[(i + 1) % ids.len()]];
+            let length = (b - a).len();
+            if length == 0.0 {
+                return Err("collapsed polygon edge".into());
+            }
+            sum += ((a - origin) + (b - origin)) * length;
+            perimeter += length;
+        }
+        let center = origin + sum / (2.0 * perimeter);
+        ids.iter()
+            .map(|&id| {
+                let p = self.verts[id];
+                let distance = (p - center).dot(normal);
+                let result = if distance.abs() <= 1e-5 {
+                    p
+                } else {
+                    p - normal * (distance * factor)
+                };
+                if !result.is_finite() || !distance.is_finite() {
+                    return Err("non-finite face projection".into());
+                }
+                Ok(result)
+            })
+            .collect()
+    }
+
     /// Snap selected opposite vertex pairs across a coordinate plane through the origin.
     ///
     /// Returns positions in selection order without editing the mesh. The threshold is
