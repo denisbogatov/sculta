@@ -1597,11 +1597,12 @@ impl<'a> VertexCapCharts<'a> {
 
     /// Sample a full edge-bevel ADJ fan before UV averaging. Supply source
     /// neighbors in emitted sector order, then all generated face loops in
-    /// append_grid order. Partial fans and collapsed inward grids need other
+    /// append_grid order. For one segment, pass one polygon and order the
+    /// neighbors by its directed sides. Partial fans and collapsed inward grids need other
     /// boundary data. The face donor is the first loop's source.
     ///
     /// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc:
-    /// bevel_build_rings, snap_edges_for_vmesh_vert, snap_edge_for_center_vmesh_vert.
+    /// bevel_build_poly, bevel_build_rings, snap_edges_for_vmesh_vert, snap_edge_for_center_vmesh_vert.
     pub fn junction_samples(
         &self,
         v: usize,
@@ -1610,7 +1611,7 @@ impl<'a> VertexCapCharts<'a> {
         grid: &[Vec<Vec3>],
     ) -> Result<Vec<VertexCapLayers>, String> {
         let sides = neighbors.len();
-        if !(2..=1000).contains(&n) || sides < 3 || self.sectors.get(v).map(Vec::len) != Some(sides)
+        if !(1..=1000).contains(&n) || sides < 3 || self.sectors.get(v).map(Vec::len) != Some(sides)
         {
             return Err("bevel: expected a full profile junction".into());
         }
@@ -1652,8 +1653,16 @@ impl<'a> VertexCapCharts<'a> {
         if i != 0 || cycle.len() != sides {
             return Err("bevel: disconnected junction".into());
         }
-        let boundary: Vec<_> = cycle.iter().map(|&j| grid[j * sector][0]).collect();
-        let center = if odd == 1 {
+        if n == 1 {
+            if !cycle.iter().copied().eq(0..sides) {
+                return Err("bevel: polygon spokes out of order".into());
+            }
+            if let Some(cap) = self.project(v, &grid[0])? {
+                return Ok(vec![cap]);
+            }
+        }
+        let center = if n > 1 && odd == 1 {
+            let boundary: Vec<_> = cycle.iter().map(|&j| grid[j * sector][0]).collect();
             self.project(v, &boundary)?.map(|s| s.face)
         } else {
             None
@@ -4253,7 +4262,7 @@ fn bevel_general_polyhedron(
     let mut out_disp: Vec<Vec3> = Vec::new();
     let mut out_sec_nrm: Vec<Vec3> = Vec::new();
     let mut linear_rails: HashSet<(usize, usize)> = HashSet::new();
-    let mut corner_polys: Vec<(SmallVec<[usize; 4]>, u16)> = Vec::new();
+    let mut corner_polys: Vec<(SmallVec<[usize; 4]>, u16, usize)> = Vec::new();
     let mut terminal_cuts = HashMap::new();
     let mut min_clamped_w: Option<f64> = None;
 
@@ -4456,7 +4465,7 @@ fn bevel_general_polyhedron(
                     face_corner_map.insert((fan[k].0, vi), smallvec![vm]);
                     k = (k + 1) % d;
                 }
-                corner_polys.push((smallvec![vl, vm, vr], mesh.faces[rec_left.0].mat_id));
+                corner_polys.push((smallvec![vl, vm, vr], mesh.faces[rec_left.0].mat_id, vi));
             }
             continue;
         }
@@ -4647,7 +4656,7 @@ fn bevel_general_polyhedron(
         if m >= 3 {
             // Reverse fan sector order so every corner polygon edge opposes its incident bevel quad.
             let poly: SmallVec<[usize; 4]> = sector_verts.into_iter().rev().collect();
-            corner_polys.push((poly, mesh.faces[fan[0].0].mat_id));
+            corner_polys.push((poly, mesh.faces[fan[0].0].mat_id, vi));
         }
     }
 
@@ -4722,7 +4731,7 @@ fn bevel_general_polyhedron(
     // allocation. A triangle uses one patch, larger fans use one per side.
     // Bound the resulting mesh by the core's existing file face budget.
     if segments > 8 {
-        let patches = corner_polys.iter().fold(0usize, |total, (ring, _)| {
+        let patches = corner_polys.iter().fold(0usize, |total, (ring, _, _)| {
             total.saturating_add(match ring.len() {
                 0..=2 => 0,
                 3 => 1,
@@ -4797,7 +4806,7 @@ fn bevel_general_polyhedron(
     let mut sorted_sel: Vec<(usize, usize)> = sel_set.iter().copied().collect();
     sorted_sel.sort_unstable();
     let mut strips_emitted = 0usize;
-    let charts = (scale.profile.is_some()
+    let charts = ((segments == 1 || scale.profile.is_some())
         && mesh.faces.iter().any(|f| f.mat_id != mesh.faces[0].mat_id))
         .then(|| VertexCapCharts::new(mesh))
         .transpose()?;
@@ -5025,11 +5034,21 @@ fn bevel_general_polyhedron(
         crate::bevel::stitch_inward_corners(&mut out, &inward)?;
         corner_polys.clear();
     }
-    for (poly, cmat) in corner_polys {
+    for (poly, mut cmat, v) in corner_polys {
         if poly.len() < 3 {
             continue;
         }
         if segments == 1 {
+            // The first sector supplies material unless a seam requires
+            // a single representative for the entire center polygon.
+            if let Some(charts) = &charts {
+                if poly.len() == v_inc[v].len() && charts.seams.contains(&v) {
+                    let cuts: Vec<_> = poly.iter().map(|&id| out.verts[id]).collect();
+                    if let Some(cap) = charts.project(v, &cuts)? {
+                        cmat = mesh.faces[cap.face].mat_id;
+                    }
+                }
+            }
             let cfi = out.add_face(poly, op_id, Some("bevel_corner"));
             out.faces[cfi].mat_id = cmat;
         } else if poly.len() == 3 {
