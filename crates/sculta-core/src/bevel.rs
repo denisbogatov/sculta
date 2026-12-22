@@ -157,11 +157,11 @@ struct Boundary {
     samples: Vec<Point>,
     target: usize,
     shape: f32,
-    controls: Option<[(Vec3, Vec3); 3]>,
+    controls: Option<Vec<(Vec3, Vec3)>>,
 }
 
 impl Boundary {
-    fn new(target: usize, shape: f32, controls: Option<[(Vec3, Vec3); 3]>) -> Option<Self> {
+    fn new(target: usize, shape: f32, controls: Option<Vec<(Vec3, Vec3)>>) -> Option<Self> {
         let count = target.next_power_of_two().max(4);
         Some(Self {
             samples: profile(count.try_into().ok()?, shape)?,
@@ -169,6 +169,10 @@ impl Boundary {
             shape,
             controls,
         })
+    }
+
+    fn sides(&self) -> usize {
+        self.controls.as_ref().map_or(3, Vec::len)
     }
 
     fn points(&self, n: usize) -> Option<Vec<Vec3>> {
@@ -180,10 +184,10 @@ impl Boundary {
         } else {
             (&self.samples, m / n)
         };
-        let mut points = Vec::with_capacity(3 * n);
+        let mut points = Vec::with_capacity(self.sides() * n);
         let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-        for i in 0..3 {
-            let next = (i + 1) % 3;
+        for i in 0..self.sides() {
+            let next = (i + 1) % self.sides();
             for k in 0..n {
                 let (x, y) = samples[k * stride];
                 points.push(if let Some(controls) = &self.controls {
@@ -254,9 +258,60 @@ pub fn adj_corner(
         controls[i].1 = mid;
         center = center + a / 3.;
     }
+    adj_grid(vertex, controls.to_vec(), center, factor, n, shape)
+}
+
+/// ADJ control cage for a vertex-only bevel. Each profile passes between two
+/// consecutive cuts and uses the original vertex as its middle control.
+/// The first cuts.len() * segments vertices are the cyclic boundary.
+pub fn vertex_corner(vertex: Vec3, cuts: &[Vec3], segments: u16, shape: f32) -> Option<PolyMesh> {
+    if cuts.len() < 3
+        || !(2..=1000).contains(&segments)
+        || !vertex.is_finite()
+        || cuts
+            .iter()
+            .any(|p| !p.is_finite() || (*p - vertex).len_sq() == 0.)
+    {
+        return None;
+    }
+    let n = usize::from(segments);
+    let factor = fullness(n, shape)?;
+    let center = cuts.iter().fold(Vec3::ZERO, |a, &p| a + p) / cuts.len() as f64;
+    let controls = cuts.iter().map(|&p| (p, vertex)).collect();
+    adj_grid(vertex, controls, center, factor, n, shape)
+}
+
+// Sabin's extraordinary vertex correction. Solve the cubic in sabin_gamma
+// on its positive branch rather than evaluating a difference of radicals.
+fn center_weight(sides: usize) -> f64 {
+    match sides {
+        3 => 0.065247584,
+        4 => 0.25,
+        5 => 0.401983447,
+        6 => 0.523423277,
+        _ => {
+            let k = (std::f64::consts::PI / sides as f64).cos();
+            let c = 4. * k * k - 3.;
+            let mut x = 1.;
+            for _ in 0..8 {
+                x -= (x * x * x + c * x - 2. * k) / (3. * x * x + c);
+            }
+            (k * x + 2. * k * k - 1.) / (x * x * (k * x + 1.))
+        }
+    }
+}
+
+fn adj_grid(
+    vertex: Vec3,
+    controls: Vec<(Vec3, Vec3)>,
+    center: Vec3,
+    factor: f64,
+    n: usize,
+    shape: f32,
+) -> Option<PolyMesh> {
     let boundary = Boundary::new(n, shape, Some(controls))?;
     let mut grid = Corner::new(2, &boundary)?;
-    grid.mesh.verts[6] = center.lerp(vertex, factor);
+    grid.mesh.verts[boundary.sides() * 2] = center.lerp(vertex, factor);
     // Even the two-segment case takes one subdivision before resampling.
     while grid.n < n.max(4) {
         grid = grid.refine(&boundary)?;
@@ -268,20 +323,22 @@ pub fn adj_corner(
 }
 
 struct Corner {
+    sides: usize,
     n: usize,
     mesh: PolyMesh,
 }
 
 impl Corner {
     fn new(n: usize, boundary: &Boundary) -> Option<Self> {
+        let sides = boundary.sides();
         let mut mesh = PolyMesh::new();
         mesh.verts = boundary.points(n)?;
         let h = n / 2;
         let odd = n % 2;
         mesh.verts
-            .resize(3 * n + 3 * h * (h + odd - 1) + 1 - odd, Vec3::ZERO);
-        let mut grid = Self { n, mesh };
-        for i in 0..3 {
+            .resize(sides * n + sides * h * (h + odd - 1) + 1 - odd, Vec3::ZERO);
+        let mut grid = Self { n, mesh, sides };
+        for i in 0..sides {
             for j in 0..h {
                 for k in 0..h + odd {
                     let quad = [(j, k), (j, k + 1), (j + 1, k + 1), (j + 1, k)]
@@ -291,9 +348,9 @@ impl Corner {
             }
         }
         if odd == 1 {
-            let ids = [0, 1, 2].map(|i| grid.index(i, h, h));
-            grid.mesh
-                .add_face(smallvec::smallvec![ids[0], ids[1], ids[2]], 0, None);
+            let ids: smallvec::SmallVec<[usize; 4]> =
+                (0..sides).map(|i| grid.index(i, h, h)).collect();
+            grid.mesh.add_face(ids, 0, None);
         }
         Some(grid)
     }
@@ -304,38 +361,38 @@ impl Corner {
         let n = self.n;
         let h = n / 2;
         if k > h {
-            return self.index((i + 1) % 3, n - k, j);
+            return self.index((i + 1) % self.sides, n - k, j);
         }
         if j == 0 {
             return i * n + k;
         }
         if k == 0 {
-            return (i + 2) % 3 * n + n - j;
+            return (i + self.sides - 1) % self.sides * n + n - j;
         }
         if j >= h && n % 2 == 0 {
             if j == h && k == h {
                 return self.mesh.verts.len() - 1;
             }
-            return self.index((i + 2) % 3, k, n - j);
+            return self.index((i + self.sides - 1) % self.sides, k, n - j);
         }
-        3 * n + (i * (h + n % 2 - 1) + j - 1) * h + k - 1
+        self.sides * n + (i * (h + n % 2 - 1) + j - 1) * h + k - 1
     }
 
     fn refine(mut self, boundary: &Boundary) -> Option<Self> {
         let n = self.n;
         let mut next = Self::new(n * 2, boundary)?;
-        let border = self.mesh.verts[..3 * n].to_vec();
-        for k in 0..3 * n {
+        let border = self.mesh.verts[..self.sides * n].to_vec();
+        for k in 0..self.sides * n {
             if k % n != 0 {
-                self.mesh.verts[k] =
-                    border[k] - (border[k - 1] + border[(k + 1) % (3 * n)] - border[k] * 2.) / 6.;
+                self.mesh.verts[k] = border[k]
+                    - (border[k - 1] + border[(k + 1) % (self.sides * n)] - border[k] * 2.) / 6.;
             }
         }
         let smooth = subsurf_catmull_clark(&self.mesh, 1, 0);
         // Each old quad yields four children in face-corner order.
         // Read old point, next midpoint, centroid, previous midpoint.
         let h = n / 2;
-        for i in 0..3 {
+        for i in 0..self.sides {
             for j in 0..h {
                 for k in 0..h {
                     let face = (i * h + j) * h + k;
@@ -354,7 +411,7 @@ impl Corner {
                         ];
                         for (v, (a, b)) in points.into_iter().enumerate() {
                             let idx = next.index(i, a, b);
-                            if idx >= 6 * n {
+                            if idx >= 2 * self.sides * n {
                                 next.mesh.verts[idx] = smooth.verts[ids[v]];
                             }
                         }
@@ -364,19 +421,21 @@ impl Corner {
         }
         let mut mid = Vec3::ZERO;
         let mut face = Vec3::ZERO;
-        for i in 0..3 {
+        for i in 0..self.sides {
             mid = mid + next.mesh.verts[next.index(i, n, n - 1)];
             face = face + next.mesh.verts[next.index(i, n - 1, n - 1)];
         }
         let center = next.index(0, n, n);
-        next.mesh.verts[center] =
-            mid / 3. + (self.mesh.verts[self.index(0, h, h)] - face / 3.) * 0.065247584;
+        next.mesh.verts[center] = mid / self.sides as f64
+            + (self.mesh.verts[self.index(0, h, h)] - face / self.sides as f64)
+                * center_weight(self.sides);
         Some(next)
     }
 
     fn fractions(&self, side: usize, reverse: bool) -> Option<Vec<f64>> {
         let point = |k: usize| {
-            self.mesh.verts[(side * self.n + if reverse { self.n - k } else { k }) % (3 * self.n)]
+            self.mesh.verts
+                [(side * self.n + if reverse { self.n - k } else { k }) % (self.sides * self.n)]
         };
         let mut lengths = vec![0.];
         for k in 1..=self.n {
@@ -407,8 +466,8 @@ impl Corner {
             Some(steps)
         };
         let mut values = Vec::new();
-        for i in 0..3 {
-            let rows = spans((i + 2) % 3, true)?;
+        for i in 0..self.sides {
+            let rows = spans((i + self.sides - 1) % self.sides, true)?;
             let cols = spans(i, false)?;
             for (j, &(r, v)) in rows.iter().enumerate().take(h + n % 2) {
                 for (k, &(c, u)) in cols.iter().enumerate() {

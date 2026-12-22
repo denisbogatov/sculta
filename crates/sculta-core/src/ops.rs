@@ -812,64 +812,72 @@ impl<'a> VertexCapCharts<'a> {
         candidates.dedup();
         let mut fallback = None;
         for (i, k) in candidates {
-            let face = &self.mesh.faces[i];
-            let normal = self.mesh.face_normal(i);
-            let origin = self.mesh.verts[v];
-            let q: Vec<_> = face
-                .verts
-                .iter()
-                .map(|&id| self.mesh.verts[id] - origin)
-                .collect();
-            let a = q[(k + 1) % q.len()];
-            let b = q[(k + q.len() - 1) % q.len()];
-            let x = a.normalized();
-            let y = normal.cross(x).normalized();
-            if y.len_sq() < 0.5 || b.len_sq() == 0.0 {
-                return Err("bevel: degenerate chart frame".into());
-            }
-            let plane = |p: Vec3| (p.dot(x), p.dot(y));
-            let polygon: Vec<_> = q.iter().copied().map(plane).collect();
-            let mut projected = Vec::with_capacity(cuts.len());
-            for &cut in cuts {
-                let p = cut - origin;
-                let xy = plane(p);
-                if point_in_poly_2d(xy, &polygon) {
-                    projected.push(xy);
-                } else {
-                    let closest = |d: Vec3| d * (d.dot(p) / d.len_sq()).clamp(0.0, 1.0);
-                    let u = closest(a);
-                    let w = closest(b);
-                    projected.push(plane(if (p - u).len_sq() < (p - w).len_sq() {
-                        u
-                    } else {
-                        w
-                    }));
-                }
-            }
-            let good = face.uvs.is_empty() || poly_area_2d(&projected).abs() >= 1e-4;
-            if !good && fallback.is_some() {
-                continue;
-            }
-            let mut layers = VertexCapLayers {
-                face: i,
-                uvs: Vec::new(),
-                colors: Vec::new(),
-            };
-            for p in projected {
-                let weights = cap_weights(&polygon, p)?;
-                if !face.uvs.is_empty() {
-                    layers.uvs.push(cap_sample(&face.uvs, &weights));
-                }
-                if !face.colors.is_empty() {
-                    layers.colors.push(cap_sample(&face.colors, &weights));
-                }
-            }
+            let (layers, good) = self.samples(i, k, cuts)?;
             if good {
                 return Ok(Some(layers));
             }
             fallback = Some(layers);
         }
         Ok(fallback)
+    }
+
+    fn samples(
+        &self,
+        i: usize,
+        k: usize,
+        cuts: &[Vec3],
+    ) -> Result<(VertexCapLayers, bool), String> {
+        let v = self.mesh.faces[i].verts[k];
+        let face = &self.mesh.faces[i];
+        let normal = self.mesh.face_normal(i);
+        let origin = self.mesh.verts[v];
+        let q: Vec<_> = face
+            .verts
+            .iter()
+            .map(|&id| self.mesh.verts[id] - origin)
+            .collect();
+        let a = q[(k + 1) % q.len()];
+        let b = q[(k + q.len() - 1) % q.len()];
+        let x = a.normalized();
+        let y = normal.cross(x).normalized();
+        if y.len_sq() < 0.5 || b.len_sq() == 0.0 {
+            return Err("bevel: degenerate chart frame".into());
+        }
+        let plane = |p: Vec3| (p.dot(x), p.dot(y));
+        let polygon: Vec<_> = q.iter().copied().map(plane).collect();
+        let mut projected = Vec::with_capacity(cuts.len());
+        for &cut in cuts {
+            let p = cut - origin;
+            let xy = plane(p);
+            if point_in_poly_2d(xy, &polygon) {
+                projected.push(xy);
+            } else {
+                let closest = |d: Vec3| d * (d.dot(p) / d.len_sq()).clamp(0.0, 1.0);
+                let u = closest(a);
+                let w = closest(b);
+                projected.push(plane(if (p - u).len_sq() < (p - w).len_sq() {
+                    u
+                } else {
+                    w
+                }));
+            }
+        }
+        let good = face.uvs.is_empty() || poly_area_2d(&projected).abs() >= 1e-4;
+        let mut layers = VertexCapLayers {
+            face: i,
+            uvs: Vec::new(),
+            colors: Vec::new(),
+        };
+        for p in projected {
+            let weights = cap_weights(&polygon, p)?;
+            if !face.uvs.is_empty() {
+                layers.uvs.push(cap_sample(&face.uvs, &weights));
+            }
+            if !face.colors.is_empty() {
+                layers.colors.push(cap_sample(&face.colors, &weights));
+            }
+        }
+        Ok((layers, good))
     }
 }
 
@@ -936,7 +944,47 @@ pub fn bevel_vertices(
     clearance: Option<f64>,
     op_id: u32,
 ) -> Result<(PolyMesh, BevelAmounts), String> {
+    let result =
+        bevel_vertices_profile(mesh, vertices, requested, measure, clearance, 1, 0.5, op_id)?;
+    Ok((result.mesh, result.amounts))
+}
+
+/// Provenance for one corner grid. Face indices form a contiguous range
+/// starting at first_face, with one original donor per generated polygon.
+#[derive(Debug)]
+pub struct VertexPatch {
+    pub vertex: usize,
+    pub first_face: usize,
+    pub donors: Vec<usize>,
+}
+
+/// Profiled mesh and its cap lineage in the caller's selection order.
+#[derive(Debug)]
+pub struct VertexBevel {
+    pub mesh: PolyMesh,
+    pub amounts: BevelAmounts,
+    pub patches: Vec<VertexPatch>,
+}
+
+/// Round selected vertices using a common size and an ADJ grid per fan.
+/// Trimmed faces stay first. Grids follow selection order, with sectors in
+/// boundary order and an extra center polygon for odd segment counts.
+/// The amount is measured on the incident edges before rounding.
+#[allow(clippy::too_many_arguments)]
+pub fn bevel_vertices_profile(
+    mesh: &PolyMesh,
+    vertices: &[usize],
+    requested: f64,
+    measure: BevelMeasure,
+    clearance: Option<f64>,
+    segments: u16,
+    shape: f32,
+    op_id: u32,
+) -> Result<VertexBevel, String> {
     use std::collections::BTreeMap;
+    if !(1..=1000).contains(&segments) || !(0.0..=1.0).contains(&shape) {
+        return Err("bevel: invalid vertex profile".into());
+    }
 
     if vertices.is_empty()
         || !requested.is_finite()
@@ -1062,11 +1110,18 @@ pub fn bevel_vertices(
         }
         out.faces[fi] = trim;
     }
-    let charts = mesh.faces.iter().any(|f| !f.uvs.is_empty() || !f.colors.is_empty())
+    let charts = mesh
+        .faces
+        .iter()
+        .any(|f| !f.uvs.is_empty() || !f.colors.is_empty())
         .then(|| VertexCapCharts::new(mesh))
         .transpose()?;
+    let mut rim = HashMap::new();
+    let mut patches = Vec::with_capacity(vertices.len());
     for &v in vertices {
+        let first_face = out.faces.len();
         let ring = &rings[&v];
+        let mut sectors = Vec::with_capacity(ring.len());
         let mut w = *ring.keys().min_by_key(|&&w| cuts[&(v, w)]).unwrap();
         let first = w;
         let mut loop_ids = SmallVec::<[usize; 4]>::new();
@@ -1079,6 +1134,7 @@ pub fn bevel_vertices(
             let j = (i + 1) % f.verts.len();
             let t = rates[&(v, w)] * applied;
             donor = donor.min(fi);
+            sectors.push((fi, i));
             loop_ids.push(cuts[&(v, w)]);
             if !f.uvs.is_empty() {
                 uv.push(interpolate(&f.uvs, i, j, t));
@@ -1098,6 +1154,29 @@ pub fn bevel_vertices(
         {
             return Err("bevel: disconnected fan or incomplete cap attributes".into());
         }
+        if segments > 1 {
+            let cuts: Vec<_> = loop_ids.iter().map(|&id| out.verts[id]).collect();
+            let patch = crate::bevel::vertex_corner(mesh.verts[v], &cuts, segments, shape)
+                .ok_or("bevel: unsupported vertex profile or singular fan")?;
+            let donors = append_vertex_patch(
+                mesh,
+                &mut out,
+                &patch,
+                v,
+                &loop_ids,
+                &sectors,
+                &mut rim,
+                charts.as_ref(),
+                usize::from(segments),
+                op_id,
+            )?;
+            patches.push(VertexPatch {
+                vertex: v,
+                first_face,
+                donors,
+            });
+            continue;
+        }
         if let Some(charts) = &charts {
             let cuts: Vec<_> = loop_ids.iter().map(|&id| out.verts[id]).collect();
             if let Some(chart) = charts.project(v, &cuts)? {
@@ -1110,6 +1189,14 @@ pub fn bevel_vertices(
         out.faces[cap].mat_id = mesh.faces[donor].mat_id;
         out.faces[cap].uvs = uv;
         out.faces[cap].colors = colors;
+        patches.push(VertexPatch {
+            vertex: v,
+            first_face,
+            donors: vec![donor],
+        });
+    }
+    if !rim.is_empty() {
+        insert_vertex_rails(&mut out, mesh.faces.len(), rim, charts.as_ref())?;
     }
     out.compact_unused_verts();
     let after = MeshInvariants::compute(&out);
@@ -1121,14 +1208,149 @@ pub fn bevel_vertices(
     {
         return Err("bevel: could not verify the vertex cuts".into());
     }
-    Ok((
-        out,
-        BevelAmounts {
+    Ok(VertexBevel {
+        mesh: out,
+        amounts: BevelAmounts {
             requested,
             contact: Some(contact),
             applied,
         },
-    ))
+        patches,
+    })
+}
+
+// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
+// adj_vmesh and build_center_ngon. Share the boundary
+// indices with the trimmed faces, including where both endpoints are cut.
+type VertexRails = HashMap<(usize, usize), (usize, usize, Vec<usize>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn append_vertex_patch(
+    source: &PolyMesh,
+    out: &mut PolyMesh,
+    patch: &PolyMesh,
+    vertex: usize,
+    anchors: &[usize],
+    sectors: &[(usize, usize)],
+    rim: &mut VertexRails,
+    charts: Option<&VertexCapCharts<'_>>,
+    n: usize,
+    op_id: u32,
+) -> Result<Vec<usize>, String> {
+    let mut donors = Vec::with_capacity(patch.faces.len());
+    let border = n * anchors.len();
+    let mut ids = Vec::with_capacity(patch.verts.len());
+    for (i, &p) in patch.verts.iter().enumerate() {
+        ids.push(if i < border && i % n == 0 {
+            anchors[i / n]
+        } else {
+            out.add_vert(p)
+        });
+    }
+    for (i, &(face, corner)) in sectors.iter().enumerate() {
+        let a = anchors[i];
+        let b = anchors[(i + 1) % anchors.len()];
+        let extra = ids[i * n + 1..(i + 1) * n].iter().rev().copied().collect();
+        if rim.insert((b, a), (face, corner, extra)).is_some() {
+            return Err("bevel: duplicate profile rail".into());
+        }
+    }
+    let per_sector = (n / 2) * n.div_ceil(2);
+    for (index, f) in patch.faces.iter().enumerate() {
+        let sector = index / per_sector;
+        let center = sector == sectors.len();
+        let (mut donor, corner) = sectors[sector % sectors.len()];
+        let verts: SmallVec<[usize; 4]> = f.verts.iter().map(|&i| ids[i]).collect();
+        let id = out.add_face(verts, op_id, Some("bevel_corner"));
+        if let Some(charts) = charts {
+            let mut points: Vec<_> = f.verts.iter().map(|&i| patch.verts[i]).collect();
+            let row = index % per_sector / n.div_ceil(2);
+            let col = index % per_sector % n.div_ceil(2);
+            if !center {
+                let snap = |p: Vec3, side: usize| {
+                    let origin = source.verts[vertex];
+                    let (face, k) = sectors[side % sectors.len()];
+                    let ring = &source.faces[face].verts;
+                    let ray = source.verts[ring[(k + 1) % ring.len()]] - origin;
+                    origin + ray * ((p - origin).dot(ray) / ray.len_sq()).clamp(0., 1.)
+                };
+                if row == col {
+                    points[0] = snap(points[0], sector);
+                    points[2] = snap(points[2], sector);
+                } else if col == n / 2 && row + 1 == n / 2 {
+                    points[2] = snap(points[2], sector + 1);
+                    points[3] = snap(points[3], sector);
+                }
+            }
+            let mut layers = charts.samples(donor, corner, &points)?.0;
+            if !center && row == col && !charts.seams.contains(&vertex) {
+                let (face, k) = sectors[(sector + sectors.len() - 1) % sectors.len()];
+                let sample = charts.samples(face, k, &[points[3]])?.0;
+                if !layers.uvs.is_empty() {
+                    layers.uvs[3] = sample.uvs[0];
+                }
+                if !layers.colors.is_empty() {
+                    layers.colors[3] = sample.colors[0];
+                }
+            }
+            if center {
+                if let Some(shared) = charts.project(vertex, &points)? {
+                    donor = shared.face;
+                    layers = shared;
+                } else {
+                    for (i, &p) in points.iter().enumerate() {
+                        let (face, k) = sectors[(i + sectors.len() - 1) % sectors.len()];
+                        let sample = charts.samples(face, k, &[p])?.0;
+                        if !layers.uvs.is_empty() {
+                            layers.uvs[i] = sample.uvs[0];
+                        }
+                        if !layers.colors.is_empty() {
+                            layers.colors[i] = sample.colors[0];
+                        }
+                    }
+                }
+            }
+            out.faces[id].uvs = layers.uvs;
+            out.faces[id].colors = layers.colors;
+        }
+        out.faces[id].mat_id = source.faces[donor].mat_id;
+        donors.push(donor);
+    }
+    Ok(donors)
+}
+
+fn insert_vertex_rails(
+    out: &mut PolyMesh,
+    count: usize,
+    mut rim: VertexRails,
+    charts: Option<&VertexCapCharts<'_>>,
+) -> Result<(), String> {
+    for (i, face) in out.faces[..count].iter_mut().enumerate() {
+        let q = std::mem::take(&mut face.verts);
+        let uv = std::mem::take(&mut face.uvs);
+        let colors = std::mem::take(&mut face.colors);
+        for (k, &a) in q.iter().enumerate() {
+            face.verts.push(a);
+            face.uvs.extend(uv.get(k).copied());
+            face.colors.extend(colors.get(k).copied());
+            if let Some((donor, corner, extra)) = rim.remove(&(a, q[(k + 1) % q.len()])) {
+                if i != donor {
+                    return Err("bevel: profile left its source face".into());
+                }
+                if let Some(charts) = charts {
+                    let points: Vec<_> = extra.iter().map(|&v| out.verts[v]).collect();
+                    let layers = charts.samples(i, corner, &points)?.0;
+                    face.uvs.extend(layers.uvs);
+                    face.colors.extend(layers.colors);
+                }
+                face.verts.extend(extra);
+            }
+        }
+    }
+    if !rim.is_empty() {
+        return Err("bevel: unbound profile rail".into());
+    }
+    Ok(())
 }
 
 fn validate_bevel(
