@@ -663,6 +663,204 @@ pub fn bevel_edge_pairs_clamped(
     Ok((out, BevelAmounts { requested, contact, applied }))
 }
 
+/// Single-segment vertex bevel on a closed solid. The original faces keep their
+/// order and lineage. One cap per selected vertex follows in selection order.
+/// Face corners interpolate independently across seams. Cap attributes come
+/// from the outgoing side of each cut, material from the first incident face.
+/// Supply a relative clearance in (0, 1) to limit the entire selection, or
+/// None to reject a cut that would reach an endpoint or another cut.
+pub fn bevel_vertices(
+    mesh: &PolyMesh,
+    vertices: &[usize],
+    requested: f64,
+    measure: BevelMeasure,
+    clearance: Option<f64>,
+    op_id: u32,
+) -> Result<(PolyMesh, BevelAmounts), String> {
+    use std::collections::BTreeMap;
+
+    if vertices.is_empty()
+        || !requested.is_finite()
+        || requested <= 0.0
+        || (measure == BevelMeasure::Percent && requested >= 100.0)
+        || clearance.is_some_and(|c| !(c > 0.0 && c < 1.0))
+    {
+        return Err("bevel: invalid vertex selection, amount or clearance".into());
+    }
+    let mut rings = BTreeMap::new();
+    for &v in vertices {
+        if v >= mesh.verts.len() || rings.insert(v, BTreeMap::new()).is_some() {
+            return Err("bevel: expected unique mesh vertices".into());
+        }
+    }
+    // A directed edge leaving v identifies one sector of its fan. Walking
+    // from outgoing to incoming runs opposite the boundary of each trim.
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        if n < 3
+            || (!f.uvs.is_empty() && f.uvs.len() != n)
+            || (!f.colors.is_empty() && f.colors.len() != n)
+        {
+            return Err("bevel: invalid face or corner count".into());
+        }
+        for (i, &v) in f.verts.iter().enumerate() {
+            if v >= mesh.verts.len() {
+                return Err("bevel: invalid face index".into());
+            }
+            if let Some(ring) = rings.get_mut(&v) {
+                let prev = f.verts[(i + n - 1) % n];
+                if ring.insert(f.verts[(i + 1) % n], (prev, fi, i)).is_some() {
+                    return Err("bevel: repeated directed edge".into());
+                }
+            }
+        }
+    }
+    let before = MeshInvariants::compute(mesh);
+    if !before.is_valid_solid() || before.degenerate_faces != 0 {
+        return Err("bevel: expected a closed nondegenerate solid".into());
+    }
+
+    // Blender Authors, GPL-2.0-or-later, bmesh_bevel.cc at fbe6228777e7:
+    // bevel_vert_construct and vertex_collide_offset. Store the fraction of
+    // a directed edge consumed by one unit of the requested measure.
+    let mut rates = HashMap::new();
+    let mut contact = f64::INFINITY;
+    for (&v, ring) in &rings {
+        if ring.len() < 3 {
+            return Err("bevel: expected at least three incident edges".into());
+        }
+        let ray = |w: usize| mesh.verts[w] - mesh.verts[v];
+        let axis = ring
+            .keys()
+            .fold(Vec3::ZERO, |a, &w| a + ray(w).normalized())
+            .normalized();
+        for &w in ring.keys() {
+            let leg = ray(w);
+            let dir = leg.normalized();
+            let factor = match measure {
+                BevelMeasure::Offset | BevelMeasure::Absolute => 1.0,
+                BevelMeasure::Percent => 100.0 / leg.len(),
+                BevelMeasure::Width => 2.0 * axis.cross(dir).len(),
+                BevelMeasure::Depth => axis.dot(dir).abs(),
+            };
+            let rate =
+                if factor < 1e-6 && matches!(measure, BevelMeasure::Width | BevelMeasure::Depth) {
+                    0.01 / leg.len()
+                } else {
+                    1.0 / (factor * leg.len())
+                };
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err("bevel: undefined vertex cut".into());
+            }
+            rates.insert((v, w), rate);
+            let both = rate + rates.get(&(w, v)).copied().unwrap_or(0.0);
+            contact = contact.min(1.0 / both);
+        }
+    }
+    let applied = clearance.map_or(requested, |c| requested.min(contact * (1.0 - c)));
+    if !contact.is_finite() || applied >= contact || applied <= 0.0 {
+        return Err("bevel: vertex cuts would meet".into());
+    }
+
+    fn interpolate<const N: usize>(data: &[[f32; N]], i: usize, j: usize, t: f64) -> [f32; N] {
+        std::array::from_fn(|k| {
+            (f64::from(data[i][k]) * (1.0 - t) + f64::from(data[j][k]) * t) as f32
+        })
+    }
+
+    let mut out = mesh.clone();
+    let mut cuts = HashMap::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if !f.verts.iter().any(|v| rings.contains_key(v)) {
+            continue;
+        }
+        let mut trim = f.clone();
+        trim.verts.clear();
+        trim.uvs.clear();
+        trim.colors.clear();
+        let n = f.verts.len();
+        for (i, &v) in f.verts.iter().enumerate() {
+            if !rings.contains_key(&v) {
+                trim.verts.push(v);
+                trim.uvs.extend(f.uvs.get(i).copied());
+                trim.colors.extend(f.colors.get(i).copied());
+                continue;
+            }
+            for j in [(i + n - 1) % n, (i + 1) % n] {
+                let w = f.verts[j];
+                let t = rates.get(&(v, w)).ok_or("bevel: incomplete fan")? * applied;
+                let id = cuts
+                    .entry((v, w))
+                    .or_insert_with(|| out.add_vert(mesh.verts[v].lerp(mesh.verts[w], t)));
+                trim.verts.push(*id);
+                if !f.uvs.is_empty() {
+                    trim.uvs.push(interpolate(&f.uvs, i, j, t));
+                }
+                if !f.colors.is_empty() {
+                    trim.colors.push(interpolate(&f.colors, i, j, t));
+                }
+            }
+        }
+        out.faces[fi] = trim;
+    }
+    for &v in vertices {
+        let ring = &rings[&v];
+        let mut w = *ring.keys().min_by_key(|&&w| cuts[&(v, w)]).unwrap();
+        let first = w;
+        let mut loop_ids = SmallVec::<[usize; 4]>::new();
+        let mut uv = Vec::new();
+        let mut colors = Vec::new();
+        let mut donor = usize::MAX;
+        for _ in 0..ring.len() {
+            let &(next, fi, i) = ring.get(&w).ok_or("bevel: open vertex fan")?;
+            let f = &mesh.faces[fi];
+            let j = (i + 1) % f.verts.len();
+            let t = rates[&(v, w)] * applied;
+            donor = donor.min(fi);
+            loop_ids.push(cuts[&(v, w)]);
+            if !f.uvs.is_empty() {
+                uv.push(interpolate(&f.uvs, i, j, t));
+            }
+            if !f.colors.is_empty() {
+                colors.push(interpolate(&f.colors, i, j, t));
+            }
+            w = next;
+            if w == first {
+                break;
+            }
+        }
+        if w != first
+            || loop_ids.len() != ring.len()
+            || (!uv.is_empty() && uv.len() != ring.len())
+            || (!colors.is_empty() && colors.len() != ring.len())
+        {
+            return Err("bevel: disconnected fan or incomplete cap attributes".into());
+        }
+        let cap = out.add_face(loop_ids, op_id, Some("bevel_corner"));
+        out.faces[cap].mat_id = mesh.faces[donor].mat_id;
+        out.faces[cap].uvs = uv;
+        out.faces[cap].colors = colors;
+    }
+    out.compact_unused_verts();
+    let after = MeshInvariants::compute(&out);
+    if !after.is_valid_solid()
+        || after.degenerate_faces != 0
+        || before.euler != after.euler
+        || before.components != after.components
+        || check_self_intersections(&out, SELF_INTERSECTION_BUDGET) != OverlapCheck::Clear
+    {
+        return Err("bevel: could not verify the vertex cuts".into());
+    }
+    Ok((
+        out,
+        BevelAmounts {
+            requested,
+            contact: Some(contact),
+            applied,
+        },
+    ))
+}
+
 fn validate_bevel(
     mesh: &PolyMesh,
     width: f64,
