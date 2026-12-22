@@ -2231,6 +2231,122 @@ impl PolyMesh {
         }
     }
 
+    /// Dissolve a short edge on a closed solid if one endpoint lies strictly
+    /// inside a straight span shared by two polygons. Keep the opposite endpoint,
+    /// face order, lineage and surviving corner data. Returns the new mesh and
+    /// old-to-new vertex indices (the removed point maps to its near neighbor).
+    /// Both sides must interpolate their own UVs and colors at the removed point.
+    /// This checks topology, not self-intersections.
+    ///
+    /// Strict length threshold references Blender Authors, bmo_dissolve.cc,
+    /// bmo_dissolve_degenerate_exec (fbe6228777e7, GPL-2.0-or-later).
+    pub fn dissolve_short_edge(
+        &self,
+        edge: [usize; 2],
+        distance: f64,
+    ) -> Result<(Self, Vec<usize>), String> {
+        use crate::quad_ring::interpolate;
+
+        let [a, b] = edge;
+        let n = self.verts.len();
+        if a == b
+            || a >= n
+            || b >= n
+            || distance <= 0.0
+            || !(distance * distance).is_normal()
+            || self.verts.iter().any(|v| !v.is_finite())
+            || !self.faces_have_distinct_verts(0)
+        {
+            return Err("dissolve: invalid mesh, edge or distance".into());
+        }
+        let mut uses = vec![0usize; n];
+        for face in &self.faces {
+            for &v in &face.verts {
+                *uses.get_mut(v).ok_or("dissolve: invalid vertex index")? += 1;
+            }
+        }
+        let (mid, near) = match (uses[a] == 2, uses[b] == 2) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return Err("dissolve: expected one two-face endpoint".into()),
+        };
+        let before = crate::MeshInvariants::compute(self);
+        if uses.contains(&0) || !before.is_valid_solid() || before.degenerate_faces != 0 {
+            return Err("dissolve: expected a closed solid without loose vertices".into());
+        }
+        let mut out = self.clone();
+        let mut span = None;
+        for face in &mut out.faces {
+            let Some(i) = face.verts.iter().position(|&v| v == mid) else {
+                continue;
+            };
+            let size = face.verts.len();
+            let prev = (i + size - 1) % size;
+            let next = (i + 1) % size;
+            let pair = (face.verts[prev], face.verts[next]);
+            if size < 4 || span.is_some_and(|p| p != (pair.1, pair.0)) {
+                return Err("dissolve: expected two opposite polygon spans".into());
+            }
+            span = Some(pair);
+            let (j, k) = if pair.0 == near {
+                (prev, next)
+            } else {
+                (next, prev)
+            };
+            if face.verts[j] != near {
+                return Err("dissolve: selected points do not share an edge".into());
+            }
+            let left = self.verts[mid] - self.verts[near];
+            let right = self.verts[face.verts[k]] - self.verts[mid];
+            let limit = distance * distance;
+            if left.cross(right).to_array() != [0.0; 3]
+                || left.dot(right) <= 0.0
+                || !left.len_sq().is_normal()
+                || !right.len_sq().is_normal()
+                || left.len_sq() >= limit
+                || right.len_sq() <= limit
+            {
+                return Err("dissolve: expected one short collinear segment".into());
+            }
+            let t = left.len_sq().sqrt() / (left.len_sq().sqrt() + right.len_sq().sqrt());
+            fn remove<const N: usize>(
+                data: &mut Vec<[f32; N]>,
+                size: usize,
+                i: usize,
+                j: usize,
+                k: usize,
+                t: f64,
+            ) -> Result<(), String> {
+                if !data.is_empty() {
+                    if data.len() != size
+                        || data.iter().flatten().any(|v| !v.is_finite())
+                        || data[i] != interpolate(data, j, k, t)
+                    {
+                        return Err("dissolve: cannot discard a distinct corner attribute".into());
+                    }
+                    data.remove(i);
+                }
+                Ok(())
+            }
+            remove(&mut face.uvs, size, i, j, k, t)?;
+            remove(&mut face.colors, size, i, j, k, t)?;
+            face.verts.remove(i);
+        }
+        let mut map = out
+            .compact_vertex_map()
+            .ok_or("dissolve: no point removed")?;
+        map[mid] = map[near];
+        let after = crate::MeshInvariants::compute(&out);
+        if !after.is_valid_solid()
+            || after.degenerate_faces != 0
+            || after.components != before.components
+            || after.euler != before.euler
+        {
+            return Err("dissolve: invalid surface topology".into());
+        }
+        Ok((out, map))
+    }
+
     /// Weld only selected vertices and return (mesh, old-to-new vertex indices).
     ///
     /// Uses the same distance groups as [Self::weld_and_clean] on the selection.
