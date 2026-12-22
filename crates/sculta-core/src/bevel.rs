@@ -329,14 +329,26 @@ pub fn adj_corner(
         return square_grid(n, &boundary, rails.map(|r| r.0), mids, vertex);
     }
     let factor = fullness(n, shape)?;
-    let mut controls = rails;
+    edge_grid(vertex, &rails, n, shape, factor)
+}
+
+// Blender adj_vmesh uses one profile control per sector, including at
+// extraordinary vertices. Keep the centroid in source mesh coordinates.
+fn edge_grid(
+    vertex: Vec3,
+    rails: &[(Vec3, Vec3)],
+    n: usize,
+    shape: f32,
+    factor: f64,
+) -> Option<PolyMesh> {
+    let mut controls = rails.to_vec();
     let mut center = Vec3::ZERO;
     for (i, &(a, axis)) in rails.iter().enumerate() {
-        let chord = rails[(i + 1) % 3].0 - a;
+        let chord = rails[(i + 1) % rails.len()].0 - a;
         controls[i].1 = on_axis(vertex, axis, a, chord)?;
-        center = center + a / 3.;
+        center = center + a / rails.len() as f64;
     }
-    adj_grid(vertex, controls.to_vec(), center, factor, n, shape)
+    adj_grid(vertex, controls, center, factor, n, shape)
 }
 
 /// ADJ control cage for a vertex-only bevel. Each profile passes between two
@@ -756,7 +768,6 @@ pub fn stitch_corner(
     }
     let (cycle, pivot) = corner_cycle(mesh, vertex, rails)?;
     let n = cycle[0].len() - 1;
-    let mut ids: Vec<_> = cycle.iter().flat_map(|r| r[..n].iter().copied()).collect();
     let [a, b, c] = cycle.map(|r| mesh.verts[r[0]]);
     let [x, y, z] = [a, b, c].map(|p| p - pivot);
     let mut patch = if let Some(mut axes) = directions {
@@ -778,8 +789,55 @@ pub fn stitch_corner(
             *p = pivot + x * p.x + y * p.y + z * p.z;
         }
     }
+    append_grid(mesh, &cycle, rails, patch, op_id, material);
+    Ok(())
+}
+
+// The caller supplies complete, internally generated rails in edge order.
+// Traverse in boundary order for subdivision, but emit faces in edge order.
+pub(crate) fn stitch_fan(
+    mesh: &mut PolyMesh,
+    vertex: Vec3,
+    rails: &[Vec<usize>],
+    axes: &[Vec3],
+    shape: f32,
+    op_id: u32,
+    material: u16,
+) -> Result<(), String> {
+    let n = rails[0].len() - 1;
+    let mut starts: std::collections::HashMap<_, _> =
+        rails.iter().enumerate().map(|(i, r)| (r[0], i)).collect();
+    let mut cycle = Vec::with_capacity(rails.len());
+    let mut controls = Vec::with_capacity(rails.len());
+    let mut v = rails[0][0];
+    for _ in rails {
+        let i = starts.remove(&v).ok_or("bevel: disconnected fan")?;
+        controls.push((mesh.verts[v], axes[i]));
+        cycle.push(&rails[i]);
+        v = rails[i][n];
+    }
+    if v != rails[0][0] {
+        return Err("bevel: open fan".into());
+    }
+    let patch = fullness(n, shape)
+        .and_then(|factor| edge_grid(vertex, &controls, n, shape, factor))
+        .ok_or("bevel: singular fan")?;
+    append_grid(mesh, &cycle, rails, patch, op_id, material);
+    Ok(())
+}
+
+fn append_grid(
+    mesh: &mut PolyMesh,
+    cycle: &[&Vec<usize>],
+    rails: &[Vec<usize>],
+    patch: PolyMesh,
+    op_id: u32,
+    material: u16,
+) {
+    let n = cycle[0].len() - 1;
+    let mut ids: Vec<_> = cycle.iter().flat_map(|r| r[..n].iter().copied()).collect();
     for (k, &q) in patch.verts.iter().enumerate() {
-        if k >= 3 * n {
+        if k >= cycle.len() * n {
             ids.push(mesh.add_vert(q));
         } else if k % n != 0 {
             mesh.verts[ids[k]] = q;
@@ -798,9 +856,8 @@ pub fn stitch_corner(
         }
     }
     if n % 2 == 1 {
-        append(&patch.faces[3 * side]);
+        append(&patch.faces[cycle.len() * side]);
     }
-    Ok(())
 }
 
 /// The regular three-rail grid assumes three similarly oriented turns near

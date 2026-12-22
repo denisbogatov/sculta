@@ -644,7 +644,8 @@ pub fn bevel_edge_pairs_clamped(
 
 /// Explicit superellipse profile on selected edge pairs, with optional common
 /// clearance. Returns an error instead of reducing the segment count. Requires
-/// three-face endpoints for segmented cuts. Transfer face-corner layers after
+/// three-face endpoints or fully selected larger fans with non-square profiles
+/// for segmented cuts. Transfer face-corner layers after
 /// construction. The original faces precede strips in sorted edge order, then
 /// junctions in source vertex order.
 #[allow(clippy::too_many_arguments)]
@@ -3714,8 +3715,8 @@ fn bevel_general_polyhedron(
                 let (rail_b, _, _) = rails.rail(b0, b1, &mut out.verts, &mut out_sec_nrm);
                 let s_cnt = rail_a.len().min(rail_b.len()).saturating_sub(1);
                 if scale.profile.is_some() {
-                    if s_cnt != segments || v_inc[a].len() != 3 || v_inc[b].len() != 3 {
-                        return Err("bevel: expected full strips at three-face endpoints".into());
+                    if s_cnt != segments {
+                        return Err("bevel: expected full strips".into());
                     }
                     // Store the reverse of each directed strip boundary.
                     profiles
@@ -3768,6 +3769,13 @@ fn bevel_general_polyhedron(
                 .map(|(_, w)| (mesh.verts[*w] - origin).normalized())
                 .collect();
             let paths: Vec<_> = ends.into_iter().map(|(r, _)| r).collect();
+            if v_inc[v].len() != 3 {
+                if paths.len() < 4 || paths.len() != v_inc[v].len() || shape == 0. || shape >= 0.95 {
+                    return Err("bevel: larger fans require all edges and a non-square profile".into());
+                }
+                crate::bevel::stitch_fan(&mut out, origin, &paths, &axes, shape, op_id, mat)?;
+                continue;
+            }
             if paths.len() == 3 {
                 let turns: Vec<_> = v_inc[v]
                     .iter()
