@@ -13,6 +13,7 @@
 pub mod analytic;
 pub mod bevel;
 pub mod boolean;
+pub mod boundary;
 pub mod box_grid;
 #[doc(hidden)]
 pub mod bvh4;
