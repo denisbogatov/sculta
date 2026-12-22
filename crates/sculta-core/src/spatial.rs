@@ -173,6 +173,76 @@ fn aabb_dist_sq(a: &Aabb, b: &Aabb) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
+/// Find a unit normal through a shared corner, positive on all rays of
+/// `first` and negative on all rays of `second`. Supply vectors relative to
+/// the corner (exclude the corner itself). The clearance is in model units.
+/// A witness separates the two convex hulls except at the corner. None is
+/// inconclusive, including for invalid input or exhausted search.
+pub fn corner_separator(first: &[Vec3], second: &[Vec3], clearance: f64) -> Option<Vec3> {
+    if first.is_empty() || second.is_empty() || !clearance.is_finite() || clearance < 0.0 {
+        return None;
+    }
+    let rays: Vec<_> = first
+        .iter()
+        .copied()
+        .chain(second.iter().map(|&v| -v))
+        .collect();
+    if rays
+        .iter()
+        .any(|v| !v.is_finite() || !v.len_sq().is_finite() || v.len() <= clearance)
+    {
+        return None;
+    }
+
+    // A strict separator exists when the origin lies outside the convex hull
+    // of the signed rays. Move its closest feature toward the worst support
+    // point. An exterior closest point in 3D needs at most three vertices.
+    let mut feature = vec![rays[0]];
+    let mut p = rays[0];
+    for _ in 0..64 {
+        if p.len_sq() < f64::MIN_POSITIVE {
+            return None;
+        }
+        let n = p / p.len();
+        if !n.is_finite() {
+            return None;
+        }
+        let &v = rays.iter().min_by(|a, b| a.dot(n).total_cmp(&b.dot(n)))?;
+        if v.dot(n) > clearance {
+            return Some(n);
+        }
+        let mut next = Vec::with_capacity(3);
+        let mut best = p.len_sq();
+        let mut consider = |q: Vec3, points: &[Vec3]| {
+            let d = q.len_sq();
+            if d < best {
+                best = d;
+                p = q;
+                next.clear();
+                next.extend_from_slice(points);
+            }
+        };
+        consider(v, &[v]);
+        for (i, &a) in feature.iter().enumerate() {
+            let edge = a - v;
+            let t = -v.dot(edge) / edge.len_sq();
+            if (0.0..1.0).contains(&t) {
+                consider(v + edge * t, &[v, a]);
+            }
+            for &b in &feature[..i] {
+                if edge.cross(b - v).len_sq() > 0.0 {
+                    consider(closest_pt_on_tri(Vec3::ZERO, v, a, b), &[v, a, b]);
+                }
+            }
+        }
+        if next.is_empty() || best == 0.0 {
+            return None;
+        }
+        feature = next;
+    }
+    None
+}
+
 /// Closest point on triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
 #[inline]
 pub(crate) fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
