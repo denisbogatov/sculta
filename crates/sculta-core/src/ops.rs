@@ -3760,7 +3760,7 @@ fn bevel_general_polyhedron(
         // fbe6228777e7d9afefcd61a413844e790ae75db7, tri_corner_test,
         // move_weld_profile_planes and make_unit_square_map.
         let mut inward = Vec::new();
-        let mut junctions = Vec::new();
+        let mut inward_paths = Vec::new();
         for (v, ends) in profiles {
             let origin = mesh.verts[v];
             let mat = mesh.faces[v_inc[v][0].0].mat_id;
@@ -3803,7 +3803,13 @@ fn bevel_general_polyhedron(
                 } else {
                     Some([axes[0], axes[1], axes[2]])
                 };
-                junctions.push((origin, paths, dirs, mat));
+                // Emit all ordinary fans in source vertex order. Only inward
+                // corners need a batch, since they remap shared indices.
+                if shape == 0. {
+                    inward_paths.push((origin, paths, mat));
+                } else {
+                    crate::bevel::stitch_corner(&mut out, origin, &paths, dirs, shape, op_id, mat)?;
+                }
                 continue;
             }
             if paths.len() > 2 || (paths.len() == 2 && !paths[0].iter().eq(paths[1].iter().rev())) {
@@ -3821,17 +3827,13 @@ fn bevel_general_polyhedron(
                 out.verts[rail[k]] = origin + a * (1. - x) + b * (1. - y);
             }
         }
-        for (origin, paths, dirs, mat) in &junctions {
-            if shape == 0. {
-                inward.push(crate::bevel::InwardCorner {
-                    vertex: *origin,
-                    rails: paths,
-                    op_id,
-                    material: *mat,
-                });
-            } else {
-                crate::bevel::stitch_corner(&mut out, *origin, paths, *dirs, shape, op_id, *mat)?;
-            }
+        for (origin, paths, mat) in &inward_paths {
+            inward.push(crate::bevel::InwardCorner {
+                vertex: *origin,
+                rails: paths,
+                op_id,
+                material: *mat,
+            });
         }
         crate::bevel::stitch_inward_corners(&mut out, &inward)?;
         corner_polys.clear();
