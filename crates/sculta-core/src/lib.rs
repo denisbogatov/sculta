@@ -35,6 +35,7 @@ pub mod mesh;
 pub mod ops;
 pub mod primitives;
 pub mod quad_ring;
+pub mod bridge;
 pub mod remesh;
 pub mod render;
 pub mod repair;
