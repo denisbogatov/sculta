@@ -565,6 +565,15 @@ pub fn edge_key(a: usize, b: usize) -> (usize, usize) {
     }
 }
 
+/// A quad with the original diagonal at corners 0 and 2. Each output
+/// corner maps to a (face index, local corner index) in the source mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriangleJoin {
+    pub faces: [usize; 2],
+    pub verts: [usize; 4],
+    pub corners: [(usize, usize); 4],
+}
+
 /// Adjacency index computed on demand for O(1) topological queries.
 #[derive(Debug, Clone)]
 pub struct EdgeAdjacency {
@@ -1508,6 +1517,111 @@ impl PolyMesh {
         let n1 = self.face_normal(f1);
         let d = n0.dot(n1).clamp(-1.0, 1.0);
         d.acos()
+    }
+
+    /// Plan disjoint triangle joins within a face selection. The threshold is
+    /// exclusive, in radians. A smaller dihedral wins, then a longer diagonal,
+    /// then the ordered vertex pair. No mesh or lineage is modified.
+    ///
+    /// Only manifold edges with opposite winding and compatible face data
+    /// qualify. A seam in either corner channel prevents the join. Consumers
+    /// with additional per-corner data can filter the returned plans.
+    /// This is a pairwise operation, not a general polygon simplifier.
+    pub fn planar_triangle_joins(
+        &self,
+        faces: &[usize],
+        angle_limit: f64,
+    ) -> Result<Vec<TriangleJoin>, String> {
+        if !(0.0..=std::f64::consts::PI).contains(&angle_limit) {
+            return Err("expected an angle in [0, pi] radians".into());
+        }
+        let mut selected = vec![false; self.faces.len()];
+        for &i in faces {
+            let f = self.faces.get(i).ok_or("unknown face index")?;
+            if selected[i] {
+                return Err("duplicate face index".into());
+            }
+            selected[i] = true;
+            if f.verts.len() != 3 {
+                continue;
+            }
+            if f.verts
+                .iter()
+                .any(|&v| !self.verts.get(v).is_some_and(|p| p.is_finite()))
+                || !matches!(f.uvs.len(), 0 | 3)
+                || !matches!(f.colors.len(), 0 | 3)
+                || !f.uvs.iter().flatten().all(|v| v.is_finite())
+                || !f.colors.iter().flatten().all(|v| v.is_finite())
+            {
+                return Err("invalid triangle positions or corner data".into());
+            }
+        }
+        let mut candidates = Vec::new();
+        for (edge, incident) in self.build_adjacency().edge_faces {
+            let &[i, j] = incident.as_slice() else {
+                continue;
+            };
+            if !selected[i] || !selected[j] || i == j {
+                continue;
+            }
+            let (a, b) = (&self.faces[i], &self.faces[j]);
+            if a.verts.len() != 3
+                || b.verts.len() != 3
+                || a.mat_id != b.mat_id
+                || a.tags != b.tags
+                || a.surface != b.surface
+                || a.uvs.len() != b.uvs.len()
+                || a.colors.len() != b.colors.len()
+            {
+                continue;
+            }
+            let Some((verts, indices)) = crate::import::merge_quad_tris(
+                &self.verts,
+                None,
+                [a.verts[0], a.verts[1], a.verts[2]],
+                [0, 1, 2],
+                [b.verts[0], b.verts[1], b.verts[2]],
+                [3, 4, 5],
+            ) else {
+                continue;
+            };
+            let seam = a.verts.iter().enumerate().any(|(s, v)| {
+                b.verts.iter().position(|w| w == v).is_some_and(|t| {
+                    a.uvs.get(s) != b.uvs.get(t) || a.colors.get(s) != b.colors.get(t)
+                })
+            });
+            let angle = self.dihedral_angle(i, j);
+            let length = (self.verts[edge.0] - self.verts[edge.1]).len_sq();
+            if seam || !angle.is_finite() || angle >= angle_limit || !length.is_finite() {
+                continue;
+            }
+            let corners = indices.map(|k| if k < 3 { (i, k) } else { (j, k - 3) });
+            candidates.push((
+                angle,
+                length,
+                edge,
+                TriangleJoin {
+                    faces: [i, j],
+                    verts,
+                    corners,
+                },
+            ));
+        }
+        candidates.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut joins = Vec::new();
+        for (_, _, _, join) in candidates {
+            let [i, j] = join.faces;
+            if selected[i] && selected[j] {
+                selected[i] = false;
+                selected[j] = false;
+                joins.push(join);
+            }
+        }
+        Ok(joins)
     }
 
     /// Triangulate a single face using fan (for convex) or ear-clipping (for concave n-gons).
