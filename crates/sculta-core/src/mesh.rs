@@ -2000,6 +2000,88 @@ impl PolyMesh {
         }
     }
 
+    /// Weld only selected vertices and return (mesh, old-to-new vertex indices).
+    ///
+    /// Uses the same distance groups as [Self::weld_and_clean] on the selection.
+    /// Each group keeps its lowest original index and position. Rejects groups
+    /// that would move any member farther than `tol`, loose vertices, collapsed
+    /// polygons and non-manifold results. No faces or corners are removed.
+    /// Faces with moved corners lose their analytic surface reference. This
+    /// checks connectivity, not self-intersections or suitability for export.
+    pub fn weld_selected(
+        &self,
+        selected: &[usize],
+        tol: f64,
+    ) -> Result<(Self, Vec<usize>), String> {
+        let n = self.verts.len();
+        if selected.len() < 2
+            || selected.len() > n
+            || selected.len() > u32::MAX as usize
+            || tol < 0.0
+            || !(tol * tol).is_finite()
+            || (tol > 0.0 && !(tol * tol).is_normal())
+        {
+            return Err("weld: invalid selection size or tolerance".into());
+        }
+        let mut ids = selected.to_vec();
+        ids.sort_unstable();
+        if ids[ids.len() - 1] >= n
+            || ids.windows(2).any(|w| w[0] == w[1])
+            || self.verts.iter().any(|v| !v.is_finite())
+        {
+            return Err("weld: invalid vertex or duplicate index".into());
+        }
+        let mut used = vec![false; n];
+        for v in self.faces.iter().flat_map(|f| &f.verts) {
+            *used.get_mut(*v).ok_or("weld: invalid face index")? = true;
+        }
+        if used.contains(&false) {
+            return Err("weld: loose vertex".into());
+        }
+        let points: Vec<_> = ids.iter().map(|&i| self.verts[i]).collect();
+        let groups = weld_remap(&points, tol);
+        let mut first = vec![usize::MAX; groups.verts.len()];
+        let mut roots: Vec<_> = (0..n).collect();
+        for (&i, group) in ids.iter().zip(groups.remap) {
+            let root = first[group].min(i);
+            first[group] = root;
+            let a = self.verts[i];
+            let b = self.verts[root];
+            if (tol == 0.0 && a != b) || (a - b).len_sq() > tol * tol {
+                return Err("weld: group exceeds survivor tolerance".into());
+            }
+            roots[i] = root;
+        }
+        let mut out = self.clone();
+        for face in &mut out.faces {
+            for v in &mut face.verts {
+                let root = roots[*v];
+                if self.verts[*v] != self.verts[root] {
+                    face.surface = None;
+                }
+                *v = root;
+            }
+        }
+        if !out.faces_have_distinct_verts(0) {
+            return Err("weld: collapsed or invalid polygon".into());
+        }
+        if let Some(compact) = out.compact_vertex_map() {
+            for root in &mut roots {
+                *root = compact[*root];
+            }
+            out.placement_count = 1;
+        }
+        let inv = crate::MeshInvariants::compute(&out);
+        if inv.non_manifold_edges != 0
+            || inv.non_manifold_verts != 0
+            || !inv.consistent_winding
+            || inv.degenerate_faces != 0
+        {
+            return Err("weld: invalid surface topology".into());
+        }
+        Ok((out, roots))
+    }
+
     /// Weld vertices within `tol` using a deterministic X-sorted sweep with a lazy Y/Z index,
     /// drop degenerate faces, and compact vertices.
     pub fn weld_and_clean(&mut self, tol: f64) {
@@ -2065,6 +2147,10 @@ impl PolyMesh {
     }
 
     pub fn compact_unused_verts(&mut self) {
+        self.compact_vertex_map();
+    }
+
+    fn compact_vertex_map(&mut self) -> Option<Vec<usize>> {
         let mut used = vec![false; self.verts.len()];
         for f in &self.faces {
             for &vi in &f.verts {
@@ -2074,7 +2160,7 @@ impl PolyMesh {
             }
         }
         if used.iter().all(|&u| u) {
-            return;
+            return None;
         }
         let mut remap = vec![usize::MAX; self.verts.len()];
         let mut new_verts = Vec::with_capacity(self.verts.len());
@@ -2090,6 +2176,7 @@ impl PolyMesh {
                 *vi = remap[*vi];
             }
         }
+        Some(remap)
     }
 
     /// Merge another mesh's geometry, materials, and analytic surfaces into self (disjoint append, no boolean).
