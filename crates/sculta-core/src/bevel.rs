@@ -813,12 +813,6 @@ pub fn regular_tri_corner(mesh: &PolyMesh, vertex: usize) -> bool {
 /// As in tri_corner_test, square profiles use a tighter angular tolerance.
 /// For even square grids use mesh-space ADJ directly, regardless of the turn.
 pub fn regular_tri_corner_profile(mesh: &PolyMesh, vertex: usize, shape: f32) -> bool {
-    use std::f64::consts::FRAC_PI_4;
-    let tolerance = match exponent(shape) {
-        None => return false,
-        Some(p) if p.is_infinite() => FRAC_PI_4 / 4.,
-        _ => FRAC_PI_4,
-    };
     if vertex >= mesh.verts.len() {
         return false;
     }
@@ -831,11 +825,21 @@ pub fn regular_tri_corner_profile(mesh: &PolyMesh, vertex: usize, shape: f32) ->
             turns.push((axis, mesh.face_normal(i), neighbor, prev));
         }
     }
+    regular_turns(&turns, shape)
+}
+
+pub(crate) fn regular_turns(turns: &[(Vec3, Vec3, usize, usize)], shape: f32) -> bool {
+    use std::f64::consts::FRAC_PI_4;
+    let tolerance = match exponent(shape) {
+        None => return false,
+        Some(p) if p.is_infinite() => FRAC_PI_4 / 4.,
+        _ => FRAC_PI_4,
+    };
     if turns.len() != 3 {
         return false;
     }
     let mut sum = 0.;
-    for &(axis, normal, next, _) in &turns {
+    for &(axis, normal, next, _) in turns {
         let Some((_, other, _, _)) = turns.iter().find(|(_, _, _, prev)| *prev == next) else {
             return false;
         };

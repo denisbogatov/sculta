@@ -428,6 +428,7 @@ impl LegSlide {
 
 #[derive(Default)]
 struct BevelScale {
+    profile: Option<f32>,
     limited: bool,
     slide: Option<LegSlide>,
     min_sine: f64,
@@ -629,12 +630,80 @@ pub fn bevel_edge_pairs_clamped(
     clearance: f64,
     op_id: u32,
 ) -> Result<(PolyMesh, BevelAmounts), String> {
-    if !(clearance > 0.0 && clearance < 1.0) {
+    bevel_explicit(
+        mesh,
+        pairs,
+        requested,
+        measure,
+        segments,
+        Some(clearance),
+        None,
+        op_id,
+    )
+}
+
+/// Explicit superellipse profile on selected edge pairs, with optional common
+/// clearance. Returns an error instead of reducing the segment count. Requires
+/// three-face endpoints for segmented cuts. Transfer face-corner layers after
+/// construction. The original faces precede strips in sorted edge order, then
+/// junctions in source vertex order.
+#[allow(clippy::too_many_arguments)]
+pub fn bevel_edge_pairs_profiled(
+    mesh: &PolyMesh,
+    pairs: &[(usize, usize)],
+    requested: f64,
+    measure: BevelMeasure,
+    segments: usize,
+    shape: f32,
+    clearance: Option<f64>,
+    op_id: u32,
+) -> Result<(PolyMesh, BevelAmounts), String> {
+    if crate::bevel::exponent(shape).is_none() {
+        return Err("bevel: expected a profile between zero and one".into());
+    }
+    bevel_explicit(
+        mesh,
+        pairs,
+        requested,
+        measure,
+        segments,
+        clearance,
+        Some(shape),
+        op_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bevel_explicit(
+    mesh: &PolyMesh,
+    pairs: &[(usize, usize)],
+    requested: f64,
+    measure: BevelMeasure,
+    segments: usize,
+    clearance: Option<f64>,
+    profile: Option<f32>,
+    op_id: u32,
+) -> Result<(PolyMesh, BevelAmounts), String> {
+    if clearance.is_some_and(|c| !(c > 0. && c < 1.)) {
         return Err("bevel: expected a clearance fraction between zero and one".into());
     }
-    let (edges, mut scale) = prepare_bevel(mesh, pairs, requested, measure, segments, true)?;
-    let contact = bevel_contact(mesh, &edges, &scale)?;
-    let applied = contact.map_or(requested, |d| requested.min(d * (1.0 - clearance)));
+    let (edges, mut scale) = prepare_bevel(
+        mesh,
+        pairs,
+        requested,
+        measure,
+        segments,
+        clearance.is_some(),
+    )?;
+    scale.profile = profile.filter(|_| segments > 1);
+    let contact = if clearance.is_some() {
+        bevel_contact(mesh, &edges, &scale)?
+    } else {
+        None
+    };
+    let applied = contact
+        .zip(clearance)
+        .map_or(requested, |(d, c)| requested.min(d * (1. - c)));
     if applied <= 1e-7 {
         return Err("bevel: insufficient clearance".into());
     }
@@ -643,7 +712,8 @@ pub fn bevel_edge_pairs_clamped(
         Some(LegSlide::Absolute(_)) => Some(LegSlide::Absolute(applied)),
         None => None,
     };
-    let (out, warning) = bevel_selected(mesh, &edges, applied, segments, op_id, &scale, Vec::new())?;
+    let (out, warning) =
+        bevel_selected(mesh, &edges, applied, segments, op_id, &scale, Vec::new())?;
     if let Some(reason) = warning {
         return Err(reason);
     }
@@ -654,7 +724,12 @@ pub fn bevel_edge_pairs_clamped(
         || (before.is_valid_solid() && !after.is_valid_solid())
         || before.components != after.components
         || before.euler != after.euler
-        || out.faces.iter().skip(mesh.faces.len()).filter(|face| face.has_tag("bevel")).count()
+        || out
+            .faces
+            .iter()
+            .skip(mesh.faces.len())
+            .filter(|face| face.has_tag("bevel"))
+            .count()
             != edges.len() * segments
     {
         return Err("bevel: limited operation changed topology or lost strips".into());
@@ -662,7 +737,14 @@ pub fn bevel_edge_pairs_clamped(
     if check_self_intersections(&out, SELF_INTERSECTION_BUDGET) != OverlapCheck::Clear {
         return Err("bevel: could not prove separation after limiting".into());
     }
-    Ok((out, BevelAmounts { requested, contact, applied }))
+    Ok((
+        out,
+        BevelAmounts {
+            requested,
+            contact,
+            applied,
+        },
+    ))
 }
 
 /// Source chart chosen for a vertex bevel cap crossing a corner-layer seam.
@@ -1496,8 +1578,12 @@ fn bevel_selected(
     scale: &BevelScale,
     mut warnings: Vec<String>,
 ) -> Result<(PolyMesh, Option<String>), String> {
-    let (out, clamped_w, fell_back) =
-        bevel_general_polyhedron_multi(mesh, edges, width, segments, op_id, scale)?;
+    let (out, clamped_w, fell_back) = if scale.profile.is_some() {
+        let (out, limit) = bevel_general_polyhedron(mesh, edges, width, segments, op_id, scale)?;
+        (out, limit, false)
+    } else {
+        bevel_general_polyhedron_multi(mesh, edges, width, segments, op_id, scale)?
+    };
     if fell_back {
         warnings.push(
             "bevel: multi-segment fillet pinched on tight junction; fell back to 1-segment chamfer"
@@ -2833,6 +2919,7 @@ fn eval_conic_arc(p0: Vec3, p1: Vec3, ctrl: Vec3, weight: f64, t: f64) -> Vec3 {
 struct FilletRails {
     cache: HashMap<(usize, usize), (Vec<usize>, Vec3, f64)>,
     linear_rails: HashSet<(usize, usize)>,
+    profiled: bool,
     segments: usize,
     op_id: u32,
 }
@@ -2855,7 +2942,7 @@ impl FilletRails {
         }
         let key = edge_key(u0, u1);
         let (lo, hi) = key;
-        let is_linear = self.linear_rails.contains(&key);
+        let is_linear = self.profiled || self.linear_rails.contains(&key);
         let segments = self.segments;
         let entry = self.cache.entry(key).or_insert_with(|| {
             let p_lo = verts[lo];
@@ -3513,7 +3600,11 @@ fn bevel_general_polyhedron(
             .faces
             .len()
             .saturating_add(selected_edges.len().saturating_mul(segments))
-            .saturating_add(patches.saturating_mul(segments * segments));
+            .saturating_add(patches.saturating_mul(match scale.profile {
+                Some(0.) => segments % 2,
+                Some(_) => 3 * (segments / 2) * segments.div_ceil(2) + segments % 2,
+                None => segments * segments,
+            }));
         if faces > crate::formats::MAX_IMPORT_FACES {
             return Err(format!(
                 "bevel: requested resolution exceeds face budget ({faces} faces)"
@@ -3527,6 +3618,7 @@ fn bevel_general_polyhedron(
     let mut rails = FilletRails {
         cache: HashMap::new(),
         linear_rails,
+        profiled: scale.profile.is_some(),
         segments,
         op_id,
     };
@@ -3569,6 +3661,7 @@ fn bevel_general_polyhedron(
     let mut sorted_sel: Vec<(usize, usize)> = sel_set.iter().copied().collect();
     sorted_sel.sort_unstable();
     let mut strips_emitted = 0usize;
+    let mut profiles = std::collections::BTreeMap::<usize, Vec<(Vec<usize>, usize)>>::new();
     for (u, v) in sorted_sel {
         let Some(inc_faces) = adj.edge_faces.get(&(u, v)) else {
             continue;
@@ -3620,6 +3713,17 @@ fn bevel_general_polyhedron(
                 let (rail_a, _, _) = rails.rail(a0, a1, &mut out.verts, &mut out_sec_nrm);
                 let (rail_b, _, _) = rails.rail(b0, b1, &mut out.verts, &mut out_sec_nrm);
                 let s_cnt = rail_a.len().min(rail_b.len()).saturating_sub(1);
+                if scale.profile.is_some() {
+                    if s_cnt != segments || v_inc[a].len() != 3 || v_inc[b].len() != 3 {
+                        return Err("bevel: expected full strips at three-face endpoints".into());
+                    }
+                    // Store the reverse of each directed strip boundary.
+                    profiles
+                        .entry(a)
+                        .or_default()
+                        .push((rail_a.iter().rev().copied().collect(), b));
+                    profiles.entry(b).or_default().push((rail_b.clone(), a));
+                }
                 for s in 0..s_cnt {
                     let mut quad: SmallVec<[usize; 4]> = SmallVec::new();
                     for x in [rail_a[s], rail_a[s + 1], rail_b[s + 1], rail_b[s]] {
@@ -3648,6 +3752,82 @@ fn bevel_general_polyhedron(
     }
 
     // 3. Emit vertex corner polygons / smooth rational-conic patches at >= 3-selected-edge junctions
+    if let Some(shape) = scale.profile {
+        let samples =
+            crate::bevel::profile(segments as u16, shape).ok_or("bevel: invalid profile")?;
+        // Blender Authors (GPL-2.0-or-later), bmesh_bevel.cc at
+        // fbe6228777e7d9afefcd61a413844e790ae75db7, tri_corner_test,
+        // move_weld_profile_planes and make_unit_square_map.
+        let mut inward = Vec::new();
+        let mut junctions = Vec::new();
+        for (v, ends) in profiles {
+            let origin = mesh.verts[v];
+            let mat = mesh.faces[v_inc[v][0].0].mat_id;
+            let axes: Vec<_> = ends
+                .iter()
+                .map(|(_, w)| (mesh.verts[*w] - origin).normalized())
+                .collect();
+            let paths: Vec<_> = ends.into_iter().map(|(r, _)| r).collect();
+            if paths.len() == 3 {
+                let turns: Vec<_> = v_inc[v]
+                    .iter()
+                    .map(|&(fi, prev, next)| {
+                        (
+                            (mesh.verts[next] - origin).normalized(),
+                            face_normals[fi],
+                            next,
+                            prev,
+                        )
+                    })
+                    .collect();
+                let offset = (out.verts[paths[0][0]] - origin).cross(axes[0]).len();
+                let equal = paths.iter().zip(&axes).all(|(path, &axis)| {
+                    [path[0], path[segments]].iter().all(|&id| {
+                        ((out.verts[id] - origin).cross(axis).len() - offset).abs() <= 1e-6
+                    })
+                });
+                let unit = equal && crate::bevel::regular_turns(&turns, shape);
+                if shape == 0. && !unit {
+                    return Err("bevel: inward square requires a regular three-way join".into());
+                }
+                let dirs = if unit && !(shape >= 0.95 && segments % 2 == 0) {
+                    None
+                } else {
+                    Some([axes[0], axes[1], axes[2]])
+                };
+                junctions.push((origin, paths, dirs, mat));
+                continue;
+            }
+            if paths.len() > 2 || (paths.len() == 2 && !paths[0].iter().eq(paths[1].iter().rev())) {
+                return Err("bevel: incompatible strip ends".into());
+            }
+            let rail = &paths[0];
+            let a = out.verts[rail[0]] - origin;
+            let b = out.verts[rail[segments]] - origin;
+            let normal = a.cross(b).normalized();
+            if !normal.is_finite() || axes.iter().any(|axis| normal.dot(*axis).abs() < 1e-6) {
+                return Err("bevel: singular terminal plane".into());
+            }
+            for k in 1..segments {
+                let (x, y) = samples[k];
+                out.verts[rail[k]] = origin + a * (1. - x) + b * (1. - y);
+            }
+        }
+        for (origin, paths, dirs, mat) in &junctions {
+            if shape == 0. {
+                inward.push(crate::bevel::InwardCorner {
+                    vertex: *origin,
+                    rails: paths,
+                    op_id,
+                    material: *mat,
+                });
+            } else {
+                crate::bevel::stitch_corner(&mut out, *origin, paths, *dirs, shape, op_id, *mat)?;
+            }
+        }
+        crate::bevel::stitch_inward_corners(&mut out, &inward)?;
+        corner_polys.clear();
+    }
     for (poly, cmat) in corner_polys {
         if poly.len() < 3 {
             continue;
