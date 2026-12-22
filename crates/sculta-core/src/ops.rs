@@ -408,13 +408,7 @@ impl LegSlide {
         let b = self.along(incoming)?;
         let u = incoming + self.along(before)? - a;
         let v = outgoing + self.along(after)? - b;
-        let normal = u.cross(v);
-        let denom = normal.len_sq();
-        if denom <= 1e-18 * u.len_sq() * v.len_sq() {
-            return Err("bevel: parallel slide lines".into());
-        }
-        let t = (b - a).cross(v).dot(normal) / denom;
-        let s = (b - a).cross(u).dot(normal) / denom;
+        let (t, s) = bevel_line_parameters(a, u, b, v).ok_or("bevel: parallel slide lines")?;
         let x = a + u * t;
         let y = b + v * s;
         if !(0.0..1.0).contains(&t) || !(0.0..1.0).contains(&s)
@@ -424,6 +418,59 @@ impl LegSlide {
         }
         Ok((x + y) * 0.5)
     }
+}
+
+// Parameters of the closest pair on two infinite lines.
+fn bevel_line_parameters(a: Vec3, u: Vec3, b: Vec3, v: Vec3) -> Option<(f64, f64)> {
+    let normal = u.cross(v);
+    let denom = normal.len_sq();
+    if denom <= 1e-18 * u.len_sq() * v.len_sq() {
+        return None;
+    }
+    let param = |axis| (b - a).cross(axis).dot(normal) / denom;
+    Some((param(v), param(u)))
+}
+
+// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
+// offset_meet and point_between_edges. Walk the sector in CCW order.
+// Use the midpoint of the closest offset-line points, then project it
+// onto the first support plane whose wedge contains that projection.
+fn bevel_sector_meet(
+    incoming: Vec3,
+    outgoing: Vec3,
+    offsets: (f64, f64),
+    sector: &[(Vec3, Vec3, Vec3)],
+) -> Result<Vec3, String> {
+    let eps = 2.0_f64.to_radians();
+    if sector.is_empty() || sector.iter().any(|&(prev, next, n)| {
+        !n.is_finite() || n.len_sq() < 0.5 || prev.cross(next).len_sq() <= 1e-18 * prev.len_sq() * next.len_sq()
+    }) {
+        return Err("bevel: invalid support plane".into());
+    }
+    if incoming.dot(outgoing).abs() >= eps.cos() {
+        return Err("bevel: near-parallel sector".into());
+    }
+    let a = incoming.cross(sector[0].2).normalized() * offsets.0;
+    let b = sector[sector.len() - 1].2.cross(outgoing).normalized() * offsets.1;
+    let (t, s) = bevel_line_parameters(a, incoming, b, outgoing)
+        .ok_or("bevel: parallel sector lines")?;
+    let mid = (a + incoming * t + b + outgoing * s) * 0.5;
+    for &(prev, next, normal) in sector.iter().rev() {
+        let projected = mid - normal * normal.dot(mid);
+        let angle = |ray: Vec3| {
+            let cross = next.cross(ray);
+            let theta = cross.len().atan2(next.dot(ray));
+            if cross.dot(normal) < 0. {
+                std::f64::consts::TAU - theta
+            } else {
+                theta
+            }
+        };
+        if angle(projected) < angle(prev) + eps {
+            return Ok(projected);
+        }
+    }
+    Ok(mid)
 }
 
 #[derive(Default)]
@@ -643,9 +690,10 @@ pub fn bevel_edge_pairs_clamped(
 }
 
 /// Explicit superellipse profile on selected edge pairs, with optional common
-/// clearance. Returns an error instead of reducing the segment count. Requires
-/// a single terminal edge or at most one intervening spoke between successive
-/// selected edges. Higher-valence ADJ grids require non-square profiles.
+/// clearance. Returns an error instead of reducing the segment count.
+/// Multiple intervening spokes require non-coplanar neighboring faces,
+/// non-parallel offset lines and an offset, width or depth measurement.
+/// Higher-valence ADJ grids require non-square profiles.
 /// Transfer face-corner layers after construction. The original faces precede
 /// strips in sorted edge order, then junctions in source vertex order.
 #[allow(clippy::too_many_arguments)]
@@ -3451,6 +3499,15 @@ fn bevel_general_polyhedron(
                     return Err("bevel: degenerate intermediate edge".into());
                 }
                 spoke * (0.5 * (r_in / a + r_out / b))
+            } else if measured && scale.profile.is_some() {
+                let sector: Vec<_> = sec_indices.iter().map(|&idx| {
+                    let (fi, prev, next) = fan[idx];
+                    (mesh.verts[prev] - p, mesh.verts[next] - p, face_normals[fi])
+                }).collect();
+                if sector.windows(2).any(|p| p[0].2.dot(p[1].2).abs() >= 1. - 1e-4) {
+                    return Err("bevel: coplanar intermediate spokes".into());
+                }
+                bevel_sector_meet(u_in, u_out, (r_in, r_out), &sector)?
             } else if measured {
                 return Err("bevel: measured corner spans multiple intermediate edges".into());
             } else if all_coplanar {
