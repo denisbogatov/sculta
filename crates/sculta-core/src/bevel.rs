@@ -133,20 +133,9 @@ pub fn tri_corner(segments: u16, shape: f32) -> Option<PolyMesh> {
         // Blender Authors, make_cube_corner_square. The unit cube uses
         // uniform sector spacing even on odd grids, where the final chord
         // differs from that of a standalone square profile.
-        let mut grid = Corner::new(n, &boundary)?;
         let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-        let step = 2. / n as f64;
-        for (i, &axis) in axes.iter().enumerate() {
-            let across = axes[(i + 1) % 3] * step;
-            let down = axes[(i + 2) % 3] * step;
-            for row in 0..=n / 2 {
-                for col in 0..=n / 2 {
-                    let id = grid.index(i, row, col);
-                    grid.mesh.verts[id] = axis + across * col as f64 + down * row as f64;
-                }
-            }
-        }
-        return Some(grid.mesh);
+        let mids = [Vec3::X + Vec3::Y, Vec3::Y + Vec3::Z, Vec3::Z + Vec3::X];
+        return square_grid(n, &boundary, axes, mids, Vec3::new(1., 1., 1.));
     }
     let mut grid = Corner::new(2, &boundary)?;
     // Blender Authors, make_cube_corner_adj_vmesh (revision above).
@@ -254,10 +243,46 @@ fn fullness(n: usize, shape: f32) -> Option<f64> {
     })
 }
 
+// Blender Authors, square_out_adj_vmesh. On planar sectors the
+// intersections of the two sets of interpolated lines are bilinear.
+fn square_grid(
+    n: usize,
+    boundary: &Boundary,
+    starts: [Vec3; 3],
+    mids: [Vec3; 3],
+    center: Vec3,
+) -> Option<PolyMesh> {
+    let mut grid = Corner::new(n, boundary)?;
+    for (i, &start) in starts.iter().enumerate() {
+        let prev = mids[(i + 2) % 3];
+        for row in 0..=n / 2 {
+            let v = (2 * row) as f64 / n as f64;
+            let a = start.lerp(prev, v);
+            let b = mids[i].lerp(center, v);
+            for col in 0..=n / 2 {
+                let id = grid.index(i, row, col);
+                grid.mesh.verts[id] = a.lerp(b, (2 * col) as f64 / n as f64);
+            }
+        }
+    }
+    Some(grid.mesh)
+}
+
+fn on_axis(vertex: Vec3, axis: Vec3, a: Vec3, chord: Vec3) -> Option<Vec3> {
+    let normal = axis.cross(chord);
+    if !normal.is_finite() || normal.len_sq() <= 1e-20 * axis.len_sq() * chord.len_sq() {
+        return None;
+    }
+    let t = (a - vertex).cross(chord).dot(normal) / normal.len_sq();
+    let mid = vertex + axis * t;
+    mid.is_finite().then_some(mid)
+}
+
 /// Build a three-sided ADJ patch in mesh space for a non-orthogonal junction.
 /// Each pair contains the start of a rail and the direction of the original
 /// edge it rounds. The next rail's start supplies its endpoint. Use cyclic
 /// order and the original corner as the common origin of the edge lines.
+/// Outward square joins require even counts and planar support sectors.
 pub fn adj_corner(
     vertex: Vec3,
     rails: [(Vec3, Vec3); 3],
@@ -268,21 +293,38 @@ pub fn adj_corner(
         return None;
     }
     let n = usize::from(segments);
+    if exponent(shape)?.is_infinite() {
+        let [x, y, z] = rails.map(|r| r.1);
+        let volume = x.dot(y.cross(z));
+        if n % 2 != 0 || !volume.is_finite() || volume.abs() <= 1e-12 * x.len() * y.len() * z.len()
+        {
+            return None;
+        }
+        let mut mids = [Vec3::ZERO; 3];
+        for (i, &(a, axis)) in rails.iter().enumerate() {
+            let prev = rails[(i + 2) % 3].1;
+            let (b, next) = rails[(i + 1) % 3];
+            let u = on_axis(vertex, axis, a, prev)? - vertex;
+            let v = on_axis(vertex, axis, b, next)? - vertex;
+            // Each support lies in the face between two incident axes.
+            // Both projections must point down the same half-edge.
+            if u.dot(v) <= 0.
+                || (a - vertex).dot(axis.cross(prev)).abs()
+                    > 1e-8 * (a - vertex).len() * axis.cross(prev).len()
+            {
+                return None;
+            }
+            mids[i] = vertex + if u.len_sq() <= v.len_sq() { u } else { v };
+        }
+        let boundary = Boundary::new(n, shape, None)?;
+        return square_grid(n, &boundary, rails.map(|r| r.0), mids, vertex);
+    }
     let factor = fullness(n, shape)?;
     let mut controls = rails;
     let mut center = Vec3::ZERO;
     for (i, &(a, axis)) in rails.iter().enumerate() {
         let chord = rails[(i + 1) % 3].0 - a;
-        let normal = axis.cross(chord);
-        if !normal.is_finite() || normal.len_sq() <= 1e-20 * axis.len_sq() * chord.len_sq() {
-            return None;
-        }
-        let t = (a - vertex).cross(chord).dot(normal) / normal.len_sq();
-        let mid = vertex + axis * t;
-        if !mid.is_finite() {
-            return None;
-        }
-        controls[i].1 = mid;
+        controls[i].1 = on_axis(vertex, axis, a, chord)?;
         center = center + a / 3.;
     }
     adj_grid(vertex, controls.to_vec(), center, factor, n, shape)
@@ -632,7 +674,18 @@ pub fn stitch_corner(
 /// a right angle. Reference: tri_corner_test in bmesh_bevel.cc (above).
 /// Callers must also verify all three edges are selected at equal offset.
 pub fn regular_tri_corner(mesh: &PolyMesh, vertex: usize) -> bool {
+    regular_tri_corner_profile(mesh, vertex, 0.5)
+}
+
+/// As in tri_corner_test, square profiles use a tighter angular tolerance.
+/// For even square grids use mesh-space ADJ directly, regardless of the turn.
+pub fn regular_tri_corner_profile(mesh: &PolyMesh, vertex: usize, shape: f32) -> bool {
     use std::f64::consts::FRAC_PI_4;
+    let tolerance = match exponent(shape) {
+        None | Some(0.) => return false,
+        Some(p) if p.is_infinite() => FRAC_PI_4 / 4.,
+        _ => FRAC_PI_4,
+    };
     if vertex >= mesh.verts.len() {
         return false;
     }
@@ -659,5 +712,5 @@ pub fn regular_tri_corner(mesh: &PolyMesh, vertex: usize) -> bool {
         }
         sum += angle;
     }
-    (sum.abs() - 6. * FRAC_PI_4).abs() <= FRAC_PI_4
+    (sum.abs() - 6. * FRAC_PI_4).abs() <= tolerance
 }
