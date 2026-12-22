@@ -2198,11 +2198,7 @@ pub fn bevel_vertices_profile(
         return Err("bevel: vertex cuts would meet".into());
     }
 
-    fn interpolate<const N: usize>(data: &[[f32; N]], i: usize, j: usize, t: f64) -> [f32; N] {
-        std::array::from_fn(|k| {
-            (f64::from(data[i][k]) * (1.0 - t) + f64::from(data[j][k]) * t) as f32
-        })
-    }
+    use crate::quad_ring::interpolate;
 
     let mut out = mesh.clone();
     let mut cuts = HashMap::new();
