@@ -960,6 +960,39 @@ impl<'a> VertexCapCharts<'a> {
         k: usize,
         cuts: &[Vec3],
     ) -> Result<(VertexCapLayers, bool), String> {
+        self.face_samples(i, k, cuts, true)
+    }
+
+    /// Interpolate loops of a rebuilt face from its known source polygon.
+    /// Unlike vertex caps, trims can cross the source plane at a shared
+    /// sector cut. Project onto that plane without snapping to a boundary.
+    /// Returns per-face samples before any welding across UV islands.
+    // Blender Authors (GPL-2.0-or-later), fbe6228777e7: bev_rebuild_polygon,
+    // bev_create_ngon and BM_loop_interp_from_face.
+    pub fn trim_samples(&self, face: usize, cuts: &[Vec3]) -> Result<VertexCapLayers, String> {
+        if face >= self.mesh.faces.len() || cuts.iter().any(|p| !p.is_finite()) {
+            return Err("bevel: invalid trim samples".into());
+        }
+        let (layers, _) = self.face_samples(face, 0, cuts, false)?;
+        if layers
+            .uvs
+            .iter()
+            .flatten()
+            .chain(layers.colors.iter().flatten())
+            .any(|x| !x.is_finite())
+        {
+            return Err("bevel: nonfinite trim layers".into());
+        }
+        Ok(layers)
+    }
+
+    fn face_samples(
+        &self,
+        i: usize,
+        k: usize,
+        cuts: &[Vec3],
+        snap: bool,
+    ) -> Result<(VertexCapLayers, bool), String> {
         let v = self.mesh.faces[i].verts[k];
         let face = &self.mesh.faces[i];
         let normal = self.mesh.face_normal(i);
@@ -982,7 +1015,7 @@ impl<'a> VertexCapCharts<'a> {
         for &cut in cuts {
             let p = cut - origin;
             let xy = plane(p);
-            if point_in_poly_2d(xy, &polygon) {
+            if !snap || point_in_poly_2d(xy, &polygon) {
                 projected.push(xy);
             } else {
                 let closest = |d: Vec3| d * (d.dot(p) / d.len_sq()).clamp(0.0, 1.0);
