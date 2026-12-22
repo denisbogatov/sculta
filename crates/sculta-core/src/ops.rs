@@ -3996,6 +3996,25 @@ fn bevel_general_polyhedron(
     out.weld_and_clean(weld_eps);
     out.ensure_outward_winding();
 
+    // A sector spanning several unselected spokes can move a shared cut
+    // off the original side planes. Refit those faces below after welding.
+    for face in &mut out.faces {
+        let Some(reference) = face.surface else {
+            continue;
+        };
+        let Some(plane @ AnalyticSurface::Plane { .. }) = out.surfaces.get(reference.id as usize)
+        else {
+            continue;
+        };
+        if face
+            .verts
+            .iter()
+            .any(|&v| plane.signed_distance(out.verts[v]).abs() > weld_eps)
+        {
+            face.surface = None;
+        }
+    }
+
     // Tag newly created planar chamfer & corner faces with exact `AnalyticSurface::Plane` so
     // general polyhedron chamfers (e.g. `box | bevel("all", w)`) lift cleanly to analytic STEP.
     let planarity_tol = (out.aabb().size().len() * 1e-5).max(1e-7);
