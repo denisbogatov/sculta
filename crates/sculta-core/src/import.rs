@@ -803,7 +803,7 @@ fn parse_glb_sculta_surfaces(
         .collect()
 }
 
-fn merge_glb_quad_tris(
+pub(crate) fn merge_quad_tris(
     verts: &[Vec3],
     local_uvs: Option<&[[f32; 2]]>,
     t0: [usize; 3],
@@ -2523,7 +2523,7 @@ fn read_gltf_document(
                         let s1 = tri_surfs.get(partner).copied().flatten();
                         if s0 == s1 {
                             if let Some((t1, c1)) = raw_tris[partner] {
-                                if let Some((qv, qc)) = merge_glb_quad_tris(
+                                if let Some((qv, qc)) = merge_quad_tris(
                                     &out.verts,
                                     local_uvs.as_deref(),
                                     t0,

@@ -5140,9 +5140,83 @@ pub struct BooleanCorner {
     pub weights: [f64; 3],
 }
 
+// The solver operates on triangles. Restore an untouched base quad only when
+// its entire oriented boundary survived, with exactly two sibling triangles.
+fn restore_base_quads(out: &mut PolyMesh, base: &PolyMesh) {
+    let mut groups = vec![SmallVec::<[usize; 2]>::new(); base.faces.len()];
+    for (i, face) in out.faces.iter().enumerate() {
+        let id = (face.lineage as usize).wrapping_sub(1);
+        if id >= groups.len() || base.faces[id].verts.len() != 4 {
+            continue;
+        }
+        groups[id].push(i);
+    }
+    let mut removed = vec![false; out.faces.len()];
+    for (id, group) in groups.into_iter().enumerate() {
+        let &[i, j] = group.as_slice() else { continue };
+        let (a, b) = (&out.faces[i], &out.faces[j]);
+        if a.verts.len() != 3
+            || b.verts.len() != 3
+            || a.tags != b.tags
+            || a.op_id != b.op_id
+            || a.mat_id != b.mat_id
+            || a.surface != b.surface
+            || !a.colors.is_empty()
+            || !b.colors.is_empty()
+        {
+            continue;
+        }
+        let Some((mut ring, _)) = crate::import::merge_quad_tris(
+            &out.verts,
+            None,
+            [a.verts[0], a.verts[1], a.verts[2]],
+            [0, 1, 2],
+            [b.verts[0], b.verts[1], b.verts[2]],
+            [3, 4, 5],
+        ) else {
+            continue;
+        };
+        let src = &base.faces[id].verts;
+        let Some(start) = ring
+            .iter()
+            .position(|&v| out.verts[v] == base.verts[src[0]])
+        else {
+            continue;
+        };
+        // Before rotation, 0--2 is the solver diagonal. A different diagonal
+        // is safe only for a planar quad, never across a fold.
+        let [p, q, r, s] = ring.map(|v| out.verts[v]);
+        ring.rotate_left(start);
+        if !ring
+            .iter()
+            .zip(src)
+            .all(|(&v, &w)| out.verts[v] == base.verts[w])
+        {
+            continue;
+        }
+        if (q - p).cross(r - p).dot(s - p) != 0.0 {
+            let triangles = base.triangulate_face_corners(id);
+            if !triangles
+                .iter()
+                .all(|t| t.contains(&start) && t.contains(&((start + 2) % 4)))
+            {
+                continue;
+            }
+        }
+        out.faces[i].verts = SmallVec::from_slice(&ring);
+        removed[j] = true;
+    }
+    let mut index = 0;
+    out.faces.retain(|_| {
+        index += 1;
+        !removed[index - 1]
+    });
+}
+
 /// Like [`boolean_op_with_uvs`], also visiting each source triangle and
 /// its weights in output face and loop order. Accumulate in temporary
-/// storage and discard it if a later corner fails validation.
+/// storage and discard it if a later corner fails validation. Unchanged
+/// base quads can survive as single faces when the solver split them in two.
 pub fn boolean_op_with_corner_map(
     a: &PolyMesh,
     b: &PolyMesh,
@@ -5167,6 +5241,7 @@ pub fn boolean_op_with_corner_map(
     if !nudges.is_empty() {
         return Err("boolean: exact source mapping requires an unperturbed tool".into());
     }
+    restore_base_quads(&mut out, a);
     let tolerances = [a, b].map(|mesh| (1e-6 * mesh.aabb().size().len().max(1e-9)).powi(2));
     let mut sources = Vec::with_capacity(out.faces.len());
     let mut triangles = std::collections::HashMap::new();
