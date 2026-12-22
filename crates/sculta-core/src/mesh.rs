@@ -1804,6 +1804,72 @@ impl PolyMesh {
             .collect()
     }
 
+    /// Replace the shared edge of two compatible triangles by the opposite
+    /// diagonal. Uses the same exclusive dihedral limit (radians) and seam
+    /// rules as [Self::planar_triangle_joins]. The input stays unchanged.
+    ///
+    /// The returned rim gives the original corner addresses. The two face
+    /// slots retain their lineage and take rim corners [0,1,3] and [1,2,3].
+    /// Both UV triangles must keep their orientation. This local operation
+    /// does not test intersections with distant geometry.
+    ///
+    /// Edge selection and existing-diagonal rejection reference Blender
+    /// Authors, bmo_rotate_edges.cc (fbe6228777e7, GPL-2.0-or-later).
+    pub fn rotate_triangle_edge(
+        &self,
+        edge: [usize; 2],
+        angle_limit: f64,
+    ) -> Result<(Self, TriangleJoin), String> {
+        let adjacency = self.build_adjacency();
+        let key = edge_key(edge[0], edge[1]);
+        let incident = adjacency
+            .edge_faces
+            .get(&key)
+            .ok_or("rotation: unknown edge")?;
+        if incident.len() != 2 || incident[0] == incident[1] {
+            return Err("rotation: expected two incident triangles".into());
+        }
+        let plan = self
+            .triangle_joins_with_adjacency(incident, angle_limit, &adjacency)?
+            .pop()
+            .ok_or("rotation: incompatible triangles or corner seam")?;
+        let [a, d, b, c] = plan.verts;
+        if edge_key(a, b) != key || adjacency.edge_faces.contains_key(&edge_key(c, d)) {
+            return Err("rotation: invalid or existing opposite diagonal".into());
+        }
+        if !self.faces[plan.faces[0]].uvs.is_empty() {
+            let uv = plan
+                .corners
+                .map(|(i, k)| self.faces[i].uvs[k].map(f64::from));
+            let mut sign = 0.0;
+            for i in 0..4 {
+                let [x, y] = uv[i];
+                let [u, v] = uv[(i + 1) % 4];
+                let [s, t] = uv[(i + 2) % 4];
+                let cross = (u - x) * (t - y) - (v - y) * (s - x);
+                if cross == 0.0 || sign * cross < 0.0 {
+                    return Err("rotation: folded or degenerate UV chart".into());
+                }
+                sign = cross;
+            }
+        }
+        let mut out = self.clone();
+        for (face, indices) in plan.faces.into_iter().zip([[0, 1, 3], [1, 2, 3]]) {
+            let row = &mut out.faces[face];
+            for (k, r) in indices.into_iter().enumerate() {
+                let (i, j) = plan.corners[r];
+                row.verts[k] = plan.verts[r];
+                if !row.uvs.is_empty() {
+                    row.uvs[k] = self.faces[i].uvs[j];
+                }
+                if !row.colors.is_empty() {
+                    row.colors[k] = self.faces[i].colors[j];
+                }
+            }
+        }
+        Ok((out, plan))
+    }
+
     /// Plan disjoint triangle joins within a face selection. The threshold is
     /// exclusive, in radians. A smaller dihedral wins, then a longer diagonal,
     /// then the ordered vertex pair. No mesh or lineage is modified.
@@ -1816,6 +1882,15 @@ impl PolyMesh {
         &self,
         faces: &[usize],
         angle_limit: f64,
+    ) -> Result<Vec<TriangleJoin>, String> {
+        self.triangle_joins_with_adjacency(faces, angle_limit, &self.build_adjacency())
+    }
+
+    fn triangle_joins_with_adjacency(
+        &self,
+        faces: &[usize],
+        angle_limit: f64,
+        adjacency: &EdgeAdjacency,
     ) -> Result<Vec<TriangleJoin>, String> {
         if !(0.0..=std::f64::consts::PI).contains(&angle_limit) {
             return Err("expected an angle in [0, pi] radians".into());
@@ -1842,7 +1917,7 @@ impl PolyMesh {
             }
         }
         let mut candidates = Vec::new();
-        for (edge, incident) in self.build_adjacency().edge_faces {
+        for (&edge, incident) in &adjacency.edge_faces {
             let &[i, j] = incident.as_slice() else {
                 continue;
             };
