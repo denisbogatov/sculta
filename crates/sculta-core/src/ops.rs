@@ -1483,6 +1483,48 @@ impl<'a> VertexCapCharts<'a> {
         })
     }
 
+    /// Mark each selected strip that needs independent face samples. A weld
+    /// shares its rail with the next strip, so propagate the decision across
+    /// the selected component, never across an unselected edge. This does
+    /// not change which edges are actual seams or how their centers sample.
+    pub fn strip_layer_mask(&self, edges: &[(usize, usize)]) -> Result<Vec<bool>, String> {
+        let mut incident = HashMap::<usize, Vec<usize>>::new();
+        let mut seen = HashSet::new();
+        let mut marked = vec![false; edges.len()];
+        let mut pending = Vec::new();
+        for (index, &(a, b)) in edges.iter().enumerate() {
+            if !seen.insert(edge_key(a, b)) {
+                return Err("bevel: duplicate strip".into());
+            }
+            let strip = self.edge_strip(a, b, 1)?;
+            let material = self.mesh.faces[strip.faces[0]].mat_id;
+            for v in [a, b] {
+                let local = incident.entry(v).or_default();
+                if local.is_empty()
+                    && (self.seams.contains(&v)
+                        || self.sectors[v]
+                            .iter()
+                            .any(|&(i, _)| self.mesh.faces[i].mat_id != material))
+                {
+                    pending.push(v);
+                }
+                local.push(index);
+            }
+        }
+        while let Some(v) = pending.pop() {
+            if let Some(indices) = incident.remove(&v) {
+                for index in indices {
+                    if !marked[index] {
+                        marked[index] = true;
+                        let (a, b) = edges[index];
+                        pending.push(if v == a { b } else { a });
+                    }
+                }
+            }
+        }
+        Ok(marked)
+    }
+
     /// Sample a complete run in bevel_edge_pairs_profiled order, before
     /// averaging UVs at shared vertices. Quad corners 0 and 3 face the
     /// preceding segment. Corners 1 and 2 face the following segment.
