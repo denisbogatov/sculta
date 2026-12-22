@@ -683,10 +683,15 @@ fn compute_group_tangents(
     out
 }
 
-/// Build per-material-group compacted, unconditionally welded triangle primitives with
+/// Build per-material-group triangle primitives with configurable corner sharing and
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
-fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
+fn pack_glb_primitives(
+    mesh: &PolyMesh,
+    yup: bool,
+    scale: f64,
+    preserve_corners: bool,
+) -> Vec<PackedGlbPrim> {
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
@@ -953,12 +958,19 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     None => [0, 0],
                 };
                 let col_key = col_opt.unwrap_or([0, 0, 0, 0]);
-                let key = (
+                // Source loops stay distinct even if their attributes coincide
+                // after quantization. Triangles within a face may reuse a loop.
+                let location = if preserve_corners {
+                    [fi as i64, ci as i64, 0]
+                } else {
                     [
                         (p[0] as f64 * pos_quant).round() as i64,
                         (p[1] as f64 * pos_quant).round() as i64,
                         (p[2] as f64 * pos_quant).round() as i64,
-                    ],
+                    ]
+                };
+                let key = (
+                    location,
                     [
                         (n[0] as f64 * 1e4).round() as i64,
                         (n[1] as f64 * 1e4).round() as i64,
@@ -1184,7 +1196,7 @@ pub(crate) fn write_named_glb_bytes(
 ) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
     let scale = unit.meters_per_unit();
-    let prims = pack_glb_primitives(mesh, yup, scale);
+    let prims = pack_glb_primitives(mesh, yup, scale, false);
     if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
@@ -1561,6 +1573,16 @@ pub(crate) fn write_grouped_scene_glb(
     opts: crate::instancing::GlbSceneOptions,
     frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
 ) -> Result<Vec<u8>, String> {
+    write_grouped_scene_glb_impl(nodes, unit, opts, frames, false)
+}
+
+pub(crate) fn write_grouped_scene_glb_impl(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+    frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
+    preserve_corners: bool,
+) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -1622,7 +1644,7 @@ pub(crate) fn write_grouped_scene_glb(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives(mesh, opts.yup, k);
+        let packed = pack_glb_primitives(mesh, opts.yup, k, preserve_corners);
         if packed.is_empty() {
             continue;
         }

@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::export::{
-    export_mesh_bytes_with_unit, export_mesh_with_unit, write_named_glb_bytes,
-    write_scene_glb_bytes_with_options,
+    export_mesh_bytes_with_unit, export_mesh_with_unit, write_grouped_scene_glb_impl,
+    write_named_glb_bytes,
 };
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::math::Vec3;
@@ -196,6 +196,21 @@ pub fn add_glb_provenance_with_decals(
 /// (see [`ExportSettings`]) and the node is translated to `pivot + translation`, so world placement
 /// is unchanged. Every node keeps its own mesh.
 pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_nodes(nodes, opts, false)
+}
+
+/// Like [`write_glb_nodes`], but never share a vertex between distinct polygon
+/// corners. Useful when attaching per-corner attributes after packing. Colors
+/// still use normalized u16 storage. The extra vertices can increase file size.
+pub fn write_glb_nodes_by_corner(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_nodes(nodes, opts, true)
+}
+
+fn write_nodes(
+    nodes: &[GlbNode],
+    opts: &GlbOptions,
+    preserve_corners: bool,
+) -> Result<Vec<u8>, String> {
     let prepared: Vec<(Arc<PolyMesh>, Vec3)> = nodes
         .iter()
         .map(|n| match prepare_mesh(n.mesh, &opts.settings) {
@@ -223,7 +238,13 @@ pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, 
         preserve_node_names: true,
         ..Default::default()
     };
-    let glb = write_scene_glb_bytes_with_options(&wrapped, opts.unit, scene_opts)?;
+    let glb = write_grouped_scene_glb_impl(
+        &wrapped,
+        opts.unit,
+        scene_opts,
+        &Default::default(),
+        preserve_corners,
+    )?;
     let extras: Vec<(&str, serde_json::Value)> = nodes
         .iter()
         .filter_map(|n| n.extras.clone().map(|e| (n.name, e)))
