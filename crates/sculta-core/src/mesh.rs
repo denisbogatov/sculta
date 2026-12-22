@@ -411,29 +411,7 @@ impl DecalAnchor {
         let sy_u = scale_vec(self.up).len().max(1e-12);
         let sz_n = scale_vec(self.normal).len().max(1e-12);
 
-        // Surface normal transforms by inverse-transpose (reflecting across negative axes).
-        let n_cof = Vec3::new(
-            if s.x.abs() > 1e-12 {
-                self.normal.x / s.x
-            } else {
-                self.normal.x
-            },
-            if s.y.abs() > 1e-12 {
-                self.normal.y / s.y
-            } else {
-                self.normal.y
-            },
-            if s.z.abs() > 1e-12 {
-                self.normal.z / s.z
-            } else {
-                self.normal.z
-            },
-        );
-        let n = if n_cof.len_sq() > 1e-18 {
-            n_cof.normalized()
-        } else {
-            self.normal
-        };
+        let n = self.normal.scaled_normal(s);
         let u_sc = scale_vec(self.up);
         let u_proj = u_sc - n * n.dot(u_sc);
         let u = if u_proj.len_sq() > 1e-18 {
