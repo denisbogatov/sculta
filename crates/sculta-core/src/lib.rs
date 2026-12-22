@@ -25,6 +25,7 @@ pub mod deform;
 pub mod edge_split;
 pub mod export;
 pub mod export_opts;
+pub mod face_fit;
 pub mod features;
 pub(crate) mod formats;
 pub mod fs_roots;
