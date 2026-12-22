@@ -1520,6 +1520,95 @@ impl PolyMesh {
         d.acos()
     }
 
+    /// Snap selected opposite vertex pairs across a coordinate plane through the origin.
+    ///
+    /// Returns positions in selection order without editing the mesh. The threshold is
+    /// absolute. Both ends must be selected and each reflected position must have one
+    /// unique match in the entire mesh. Center vertices are unsupported. Factor 0
+    /// preserves the negative side, 1 preserves the positive side and 0.5 averages.
+    /// The caller must validate the resulting surface.
+    ///
+    /// Pair interpolation follows Blender Authors, GPL-2.0-or-later,
+    /// editmesh_tools.cc::mesh_symmetry_snap_exec (fbe6228777e7).
+    pub fn symmetric_positions(
+        &self,
+        selection: &[usize],
+        axis: char,
+        threshold: f64,
+        factor: f64,
+    ) -> Result<Vec<Vec3>, String> {
+        let dim = match axis.to_ascii_lowercase() {
+            'x' => 0,
+            'y' => 1,
+            'z' => 2,
+            _ => return Err("expected symmetry axis x, y or z".into()),
+        };
+        if selection.is_empty()
+            || selection.len() % 2 != 0
+            || selection.len() > self.verts.len()
+            || !threshold.is_finite()
+            || threshold < 0.0
+            || !(0.0..=1.0).contains(&factor)
+            || self.verts.iter().any(|v| !v.is_finite())
+        {
+            return Err("invalid symmetry selection, coordinates or controls".into());
+        }
+        let mut slots = HashMap::new();
+        for (i, &v) in selection.iter().enumerate() {
+            if v >= self.verts.len() || slots.insert(v, i).is_some() {
+                return Err("expected distinct vertex indices in range".into());
+            }
+        }
+        let reflect = |p: Vec3| {
+            let mut xyz = p.to_array();
+            xyz[dim] = -xyz[dim];
+            Vec3::from_array(xyz)
+        };
+        let mut order: Vec<_> = (0..self.verts.len()).collect();
+        let coord = |i: usize| self.verts[i].to_array()[dim];
+        order.sort_unstable_by(|&a, &b| coord(a).total_cmp(&coord(b)));
+        let mut out = vec![Vec3::ZERO; selection.len()];
+        for &i in selection {
+            let target = reflect(self.verts[i]);
+            let lower = order.partition_point(|&j| coord(j) + coord(i) < -threshold);
+            let mut matches = order[lower..]
+                .iter()
+                .copied()
+                .take_while(|&j| coord(j) + coord(i) <= threshold)
+                .filter(|&j| {
+                    let d = self.verts[j] - target;
+                    d.x.hypot(d.y).hypot(d.z) <= threshold
+                });
+            let j = matches.next().ok_or("missing symmetry partner")?;
+            if matches.next().is_some()
+                || !slots.contains_key(&j)
+                || coord(i) == 0.0
+                || coord(j) == 0.0
+                || coord(i).signum() == coord(j).signum()
+            {
+                return Err("expected one unique selected opposite partner".into());
+            }
+            // Check both search directions, but interpolate the pair only once.
+            if coord(i) < 0.0 {
+                let a = self.verts[i];
+                let b = reflect(self.verts[j]);
+                let p = if factor == 1.0 {
+                    b
+                } else if factor == 0.0 {
+                    a
+                } else {
+                    a.lerp(b, factor)
+                };
+                if !p.is_finite() {
+                    return Err("non-finite symmetry interpolation".into());
+                }
+                out[slots[&i]] = p;
+                out[slots[&j]] = reflect(p);
+            }
+        }
+        Ok(out)
+    }
+
     /// Return simultaneous uniform Laplacian updates in selection order.
     /// A factor of 1 moves to the mean of distinct edge neighbors, 0.5 to
     /// the mean of incident edge midpoints. Negative factors extrapolate.
