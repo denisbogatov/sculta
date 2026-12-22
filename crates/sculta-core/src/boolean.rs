@@ -5126,6 +5126,28 @@ pub fn boolean_op_with_uvs(
     b_name: Option<&str>,
     op_id: u32,
 ) -> Result<(PolyMesh, Vec<BooleanSource>), String> {
+    boolean_op_with_corner_map(a, b, op, b_name, op_id, |_, _| {})
+}
+
+/// One sample on an original polygon. Indices address face corners, not
+/// mesh vertices. Use the same weights for other continuous attributes.
+#[derive(Clone, Copy, Debug)]
+pub struct BooleanCorner {
+    pub indices: [usize; 3],
+    pub weights: [f64; 3],
+}
+
+/// Like [`boolean_op_with_uvs`], also visiting each source triangle and
+/// its weights in output face and loop order. Accumulate in temporary
+/// storage and discard it if a later corner fails validation.
+pub fn boolean_op_with_corner_map(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+    mut visit: impl FnMut(BooleanSource, BooleanCorner),
+) -> Result<(PolyMesh, Vec<BooleanSource>), String> {
     let mut left = a.clone();
     let mut right = b.clone();
     // Distinguish adjacent coplanar charts during the solver's cleanup.
@@ -5177,6 +5199,13 @@ pub fn boolean_op_with_uvs(
             if !distance.is_finite() || distance > tolerances[usize::from(id >= a.faces.len())] {
                 return Err("boolean: corner outside source polygon".into());
             }
+            visit(
+                source,
+                BooleanCorner {
+                    indices: corners,
+                    weights: w,
+                },
+            );
             if !original.uvs.is_empty() {
                 let uv = std::array::from_fn(|axis| {
                     (0..3)
