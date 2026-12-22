@@ -125,7 +125,7 @@ Mesh origins and animation are not preserved.
 
 | Selector kind | Built-in selectors |
 | --- | --- |
-| Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `sharp:<deg>`, `boundary`, `all` |
+| Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim` (outer boundary rims only), `sharp`, `sharp:<deg>`, `seam`, `between(a, b)` (e.g. `between(top, sides)` to include hole rims), `on(face)`, `boundary`, `all` |
 | Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all` |
 
 ## Progressive `spec_topic` domains

@@ -50,9 +50,39 @@ fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
     (bits(v.x), bits(v.y), bits(v.z))
 }
 
+/// Iterate Wavefront OBJ physical lines separated by `\r\n`, `\n`, or standalone `\r` (#845).
+pub(crate) fn obj_lines(text: &str) -> impl Iterator<Item = &str> {
+    struct ObjLines<'a>(&'a str);
+    impl<'a> Iterator for ObjLines<'a> {
+        type Item = &'a str;
+        fn next(&mut self) -> Option<&'a str> {
+            if self.0.is_empty() {
+                return None;
+            }
+            let bytes = self.0.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' || b == b'\r' {
+                    let line = &self.0[..i];
+                    let skip = if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.0 = &self.0[i + skip..];
+                    return Some(line);
+                }
+            }
+            let line = self.0;
+            self.0 = "";
+            Some(line)
+        }
+    }
+    ObjLines(text)
+}
+
 /// Detect an explicit `# up: Y` or `# up: Z` comment directive in Wavefront OBJ text.
 pub(crate) fn detect_obj_yup_header(text: &str) -> Option<bool> {
-    for line in text.lines().take(32) {
+    for line in obj_lines(text).take(32) {
         let trimmed = line.trim();
         let Some(comment) = trimmed.strip_prefix('#') else {
             if !trimmed.is_empty() {
@@ -95,7 +125,7 @@ pub fn read_obj_bytes_with_opts(bytes: &[u8], yup: Option<bool>) -> Result<PolyM
     let imported_tag = [crate::mesh::Tag::from("imported")];
 
     let mut face_count = 0;
-    let mut lines = text.lines();
+    let mut lines = obj_lines(text);
     let mut continued = String::new();
     while let Some(line) = lines.next() {
         // OBJ records can span physical lines. Only copy records that actually wrap.
@@ -803,7 +833,7 @@ fn parse_glb_sculta_surfaces(
         .collect()
 }
 
-pub(crate) fn merge_quad_tris(
+pub(crate) fn merge_glb_quad_tris(
     verts: &[Vec3],
     local_uvs: Option<&[[f32; 2]]>,
     t0: [usize; 3],
@@ -1087,22 +1117,23 @@ pub fn read_glb_parts(
         .collect())
 }
 
-/// Read named parts as in [`read_glb_parts`], keeping the emitted triangles
-/// instead of restoring quads from primitive extras. Useful for matching
-/// per-triangle corner data. Normal scene filtering and welding still apply.
+/// Like [`read_glb_parts`], but skips quad reconstruction so emitted triangle boundaries
+/// from the GLB primitives are preserved.
 pub fn read_glb_triangle_parts(
     bytes: &[u8],
     yup_override: Option<bool>,
 ) -> Result<Vec<(String, PolyMesh)>, String> {
-    let parts = decode_glb_geometry(
+    Ok(read_glb_geometry_with_quads(
         bytes,
         yup_override,
         true,
         None,
         &mut GlbImportWarnings::default(),
         false,
-    )?;
-    Ok(parts.into_iter().map(|(name, _, mesh)| (name, mesh)).collect())
+    )?
+    .into_iter()
+    .map(|(name, _, mesh)| (name, mesh))
+    .collect())
 }
 
 /// Like [`read_glb_parts`], plus each part's group path: the names of its ancestor nodes joined
@@ -1478,6 +1509,7 @@ struct GltfSources<'a> {
     buffers: &'a [&'a [u8]],
     base_dir: Option<&'a Path>,
     image_budget: usize,
+    restore_quads: bool,
 }
 
 pub(crate) fn read_glb_geometry(
@@ -1487,10 +1519,10 @@ pub(crate) fn read_glb_geometry(
     frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-    decode_glb_geometry(bytes, yup_override, separate_parts, frames, warnings, true)
+    read_glb_geometry_with_quads(bytes, yup_override, separate_parts, frames, warnings, true)
 }
 
-fn decode_glb_geometry(
+fn read_glb_geometry_with_quads(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
@@ -1546,6 +1578,7 @@ fn decode_glb_geometry(
         buffers: &buffers,
         base_dir: None,
         image_budget: bin.len(),
+        restore_quads,
     };
     read_gltf_document(
         &gltf,
@@ -1554,7 +1587,6 @@ fn decode_glb_geometry(
         separate_parts,
         frames,
         warnings,
-        restore_quads,
     )
 }
 
@@ -1592,6 +1624,7 @@ pub(crate) fn read_gltf_geometry(
         buffers: &refs,
         base_dir,
         image_budget: total_bufs.max(bytes.len()).min(MAX_IMPORT_BYTES),
+        restore_quads: true,
     };
     read_gltf_document(
         &gltf,
@@ -1600,7 +1633,6 @@ pub(crate) fn read_gltf_geometry(
         separate_parts,
         frames,
         warnings,
-        true,
     )
 }
 
@@ -1611,7 +1643,6 @@ fn read_gltf_document(
     separate_parts: bool,
     mut frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
-    restore_quads: bool,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     let buffers = sources.buffers;
     let base_dir = sources.base_dir;
@@ -2372,7 +2403,7 @@ fn read_gltf_document(
             }
 
             let mut quad_partner: Vec<usize> = Vec::new();
-            if mode == 4 && restore_quads {
+            if sources.restore_quads && mode == 4 {
                 if let Some(qruns) = prim_extras
                     .and_then(|e| e.get("quad_tris"))
                     .and_then(Value::as_array)
@@ -2523,7 +2554,7 @@ fn read_gltf_document(
                         let s1 = tri_surfs.get(partner).copied().flatten();
                         if s0 == s1 {
                             if let Some((t1, c1)) = raw_tris[partner] {
-                                if let Some((qv, qc)) = merge_quad_tris(
+                                if let Some((qv, qc)) = merge_glb_quad_tris(
                                     &out.verts,
                                     local_uvs.as_deref(),
                                     t0,

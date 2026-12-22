@@ -67,37 +67,6 @@ impl Vec3 {
         if l > 1e-15 { self / l } else { Self::ZERO }
     }
 
-    /// Transform a unit surface normal by the inverse transpose of a diagonal scale.
-    /// Use finite, nonzero scale factors for a geometric normal. As for decal anchors,
-    /// axes within 1e-12 of zero keep their input component, and a transformed length
-    /// at or below 1e-9 falls back to the original normal.
-    #[inline]
-    #[must_use]
-    pub fn scaled_normal(self, s: Self) -> Self {
-        let n_cof = Vec3::new(
-            if s.x.abs() > 1e-12 {
-                self.x / s.x
-            } else {
-                self.x
-            },
-            if s.y.abs() > 1e-12 {
-                self.y / s.y
-            } else {
-                self.y
-            },
-            if s.z.abs() > 1e-12 {
-                self.z / s.z
-            } else {
-                self.z
-            },
-        );
-        if n_cof.len_sq() > 1e-18 {
-            n_cof.normalized()
-        } else {
-            self
-        }
-    }
-
     #[inline]
     pub fn lerp(self, o: Self, t: f64) -> Self {
         self + (o - self) * t
@@ -169,6 +138,24 @@ impl Vec3 {
             m[1][0] * self.x + m[1][1] * self.y + m[1][2] * self.z,
             m[2][0] * self.x + m[2][1] * self.y + m[2][2] * self.z,
         )
+    }
+
+    /// Transform a surface normal by the inverse-transpose of a diagonal scale `s`
+    /// and renormalize. Near-zero scale components (`|s_i| <= 1e-12`) leave that
+    /// component unchanged; if the resulting vector is near-zero, returns `self`.
+    #[inline]
+    #[must_use]
+    pub fn scaled_normal(self, s: Self) -> Self {
+        let cof = Self::new(
+            if s.x.abs() > 1e-12 { self.x / s.x } else { self.x },
+            if s.y.abs() > 1e-12 { self.y / s.y } else { self.y },
+            if s.z.abs() > 1e-12 { self.z / s.z } else { self.z },
+        );
+        if cof.len_sq() > 1e-18 {
+            cof.normalized()
+        } else {
+            self
+        }
     }
 }
 

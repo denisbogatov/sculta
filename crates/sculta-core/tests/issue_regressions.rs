@@ -2510,3 +2510,71 @@ fn issue_146_svg_blueprint_hlr_and_adaptive_vol() {
         &tiny_svg[tiny_svg.find("VOL:").unwrap_or(0)..]
     );
 }
+
+#[test]
+fn issue_845_obj_import_handles_cr_only_records() {
+    use sculta_core::import::{read_obj_bytes, read_obj_bytes_with_opts, read_obj_parts};
+
+    for eol in ["\r", "\n", "\r\n"] {
+        let obj = ["v 0 0 0", "v 1 0 0", "v 0 1 0", "f 1 2 3"].join(eol);
+        let mesh = read_obj_bytes(obj.as_bytes()).unwrap_or_else(|e| panic!("eol={eol:?}: {e}"));
+        assert_eq!(mesh.verts.len(), 3);
+        assert_eq!(mesh.faces.len(), 1);
+
+        let parts = read_obj_parts(obj.as_bytes()).unwrap_or_else(|e| panic!("parts eol={eol:?}: {e}"));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].1.faces.len(), 1);
+    }
+
+    // CR-only `# up: Y` directive is also detected properly.
+    let cr_yup = "# up: Y\rv 0 0 0\rv 1 0 0\rv 0 3 0\rf 1 2 3\r";
+    let m = read_obj_bytes_with_opts(cr_yup.as_bytes(), None).expect("cr-only yup header");
+    assert!((m.aabb().size().z - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn issue_838_839_bevel_all_skips_flat_diagonals_and_rim_warns_skipped_holes() {
+    use sculta_core::curves::make_extrude_2d_with_holes;
+    use sculta_core::ops::bevel_edges_with_warning;
+    use sculta_core::selector::EdgeSelector;
+
+    let outer = vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)];
+    let hole = vec![(1.0, 1.0), (1.0, 2.0), (3.0, 2.0), (3.0, 1.0)];
+    let plate = make_extrude_2d_with_holes(&outer, &[hole], 0.0, 0.6, 1).expect("plate");
+    let orig_vol = MeshInvariants::compute(&plate).volume;
+
+    // #838: EdgeSelector::All and Horizontal skip coplanar (<2 deg) triangulation diagonals,
+    // so bevel(all) matches bevel(sharp) on a holed plate.
+    let (bev_all, _) = bevel_edges_with_warning(&plate, &EdgeSelector::All, 0.02, 1, 2).expect("all");
+    let (bev_sharp, _) =
+        bevel_edges_with_warning(&plate, &EdgeSelector::Sharp { min_deg: 35.0 }, 0.02, 1, 2)
+            .expect("sharp");
+    let inv_all = MeshInvariants::compute(&bev_all);
+    let inv_sharp = MeshInvariants::compute(&bev_sharp);
+    assert!(inv_all.watertight && inv_all.non_manifold_edges == 0);
+    assert_eq!(inv_all.verts, inv_sharp.verts);
+    assert_eq!(inv_all.faces, inv_sharp.faces);
+    assert!((inv_all.volume - inv_sharp.volume).abs() < 1e-9);
+    assert!(((orig_vol - inv_all.volume) - 0.008).abs() < 1e-4);
+
+    let (bev_h, _) =
+        bevel_edges_with_warning(&plate, &EdgeSelector::Horizontal, 0.02, 1, 3).expect("horiz");
+    let inv_h = MeshInvariants::compute(&bev_h);
+    assert!(inv_h.watertight);
+    assert!(((orig_vol - inv_h.volume) - 0.008).abs() < 1e-4);
+
+    // #839: top_rim / bottom_rim / outer_rim report a helpful warning when skipping hole rims.
+    for (sel, expected_sel, expected_hint) in [
+        (EdgeSelector::TopRim, "top_rim", "between(top, sides)"),
+        (EdgeSelector::BottomRim, "bottom_rim", "between(bottom, sides)"),
+        (EdgeSelector::OuterRim, "outer_rim", "between(top, sides)"),
+    ] {
+        let (m, warn) = bevel_edges_with_warning(&plate, &sel, 0.02, 1, 4).expect("rim bevel");
+        assert!(MeshInvariants::compute(&m).watertight);
+        let msg = warn.expect("expected skipped-hole warning");
+        assert!(
+            msg.contains(expected_sel) && msg.contains("skipped 1 hole rim") && msg.contains(expected_hint),
+            "unexpected warning: {msg}"
+        );
+    }
+}

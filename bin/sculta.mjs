@@ -38,12 +38,23 @@ function stripPipeComments(code) {
   return out;
 }
 
-async function preloadLocalAssets(session, code) {
+function unescapePipeString(raw) {
+  return raw.replace(/\\(.)/g, (_, ch) => {
+    if (ch === "n") return "\n";
+    if (ch === "r") return "\r";
+    if (ch === "t") return "\t";
+    return ch;
+  });
+}
+
+async function preloadLocalAssets(session, code, seen = new Set(), depth = 0) {
+  if (depth > 8) return;
   const cleaned = stripPipeComments(code);
-  const re = /\b(?:load|import|load_scene|load_solid)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
-  const seen = new Set();
+  const re =
+    /\b(load|import|load_scene|load_solid|include)\s*\(\s*(?:(?:path|file)\s*=\s*)?(["'])((?:\\.|(?!\2)[^\\\r\n])+)\2/g;
   for (const m of cleaned.matchAll(re)) {
-    const key = m[1].trim();
+    const fnName = m[1];
+    const key = unescapePipeString(m[3]).trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);
     try {
@@ -51,8 +62,11 @@ async function preloadLocalAssets(session, code) {
       if (!info.isFile() || info.size > MAX_IMPORT_BYTES) continue;
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
+      if (fnName === "include") {
+        await preloadLocalAssets(session, bytes.toString("utf-8"), seen, depth + 1);
+      }
     } catch {
-      // Let Sculta's own load() report missing/invalid files cleanly
+      // Let Sculta's own load()/include() report missing/invalid files cleanly
     }
   }
 }
@@ -381,6 +395,7 @@ async function main() {
   if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
   let session;
+  let obs;
   try {
     const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
     session = engine.createSession();
@@ -397,7 +412,7 @@ async function main() {
     if (smoothDeg !== null) exportDefaults.push(smoothDeg > 0 ? `smooth(${Math.min(smoothDeg, 180)})` : "flat()");
     if (exportDefaults.length > 0) session.eval(exportDefaults.join("\n") + "\n", { dialect: "pipe", strict });
     await preloadLocalAssets(session, src);
-    const obs = session.eval(src, { dialect, strict });
+    obs = session.eval(src, { dialect, strict });
 
     // Ask the engine for its format-specific diagnostic before opening any file.
     // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
@@ -443,13 +458,16 @@ async function main() {
     }
 
     if (renderPath) outPaths.push(renderPath);
+    // Render PNG bytes before writing any file so an invalid --view never clobbers earlier outputs (#842).
     let pngBytes;
+    if (outPaths.some((p) => extname(p).replace(/^\./, "").toLowerCase() === "png")) {
+      pngBytes = exportScene
+        ? session.exportScenePngBytes(renderSize, renderView)
+        : session.exportBytes("png", { size: renderSize, view: renderView });
+    }
     for (const outPath of outPaths) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
       if (ext === "png") {
-        pngBytes ??= exportScene
-          ? session.exportScenePngBytes(renderSize, renderView)
-          : session.exportBytes("png", { size: renderSize, view: renderView });
         await writeFile(outPath, pngBytes);
       } else {
         const format = ext === "blend" ? "glb" : ext;
@@ -484,9 +502,12 @@ async function main() {
   } catch (err) {
     if (err instanceof UsageError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
+    const warnings = Array.isArray(obs?.warnings) ? obs.warnings : [];
     if (asJson) {
-      process.stdout.write(JSON.stringify({ ok: false, error: msg }) + "\n");
+      const payload = warnings.length > 0 ? { ok: false, error: msg, warnings } : { ok: false, error: msg };
+      process.stdout.write(JSON.stringify(payload) + "\n");
     } else {
+      for (const warning of warnings) process.stderr.write(`WARN: ${warning}\n`);
       process.stderr.write(`ERR: ${msg}\n`);
     }
     process.exitCode = session && strict && msg.includes("invariant violation on '") ? 3 : 1;

@@ -3392,6 +3392,9 @@ fn clip_edges_hlr(
     if tris.is_empty() {
         return (edges.to_vec(), Vec::new());
     }
+    // Visit triangles nearest first so each cell stops as soon as triangles lie behind
+    // the edge and fully occluded edges exit early (preserving exact interval unions).
+    tris.sort_unstable_by(|a, b| a.z_min.total_cmp(&b.z_min));
 
     const GRID: usize = 32;
     let inv_u = (GRID as f64) / u_span;
@@ -3417,6 +3420,7 @@ fn clip_edges_hlr(
     let mut seen: Vec<u32> = vec![0; tris.len()];
     let mut stamp: u32 = 0;
     let mut occluded: Vec<(f64, f64)> = Vec::with_capacity(16);
+    let mut exact_cover: Vec<(f64, f64)> = Vec::with_capacity(8);
     let mut visible_out: Vec<(Vec3, Vec3)> = Vec::with_capacity(edges.len());
     let mut hidden_out: Vec<(Vec3, Vec3)> = Vec::new();
 
@@ -3441,12 +3445,13 @@ fn clip_edges_hlr(
             stamp = 1;
         }
         occluded.clear();
+        exact_cover.clear();
 
         let cu0 = cell_u(eu_min);
         let cu1 = cell_u(eu_max);
         let cv0 = cell_v(ev_min);
         let cv1 = cell_v(ev_max);
-        for cy in cv0..=cv1 {
+        'cells: for cy in cv0..=cv1 {
             let row = cy * GRID;
             for cx in cu0..=cu1 {
                 for &ti_u32 in &cells[row + cx] {
@@ -3456,8 +3461,11 @@ fn clip_edges_hlr(
                     }
                     seen[ti] = stamp;
                     let t = &tris[ti];
-                    if t.z_min >= ez_max - z_eps
-                        || t.u_max < eu_min
+                    // Triangles inside each cell are ordered by ascending `z_min`.
+                    if t.z_min >= ez_max - z_eps {
+                        break;
+                    }
+                    if t.u_max < eu_min
                         || t.u_min > eu_max
                         || t.v_max < ev_min
                         || t.v_min > ev_max
@@ -3506,17 +3514,44 @@ fn clip_edges_hlr(
                     };
                     let dz0 = dz_at(t_lo);
                     let dz1 = dz_at(t_hi);
-                    if dz0 > z_eps && dz1 > z_eps {
-                        occluded.push((t_lo, t_hi));
+                    let interval = if dz0 > z_eps && dz1 > z_eps {
+                        Some((t_lo, t_hi))
                     } else if dz0 > z_eps && dz1 <= z_eps {
                         let tc = t_lo + (t_hi - t_lo) * ((dz0 - z_eps) / (dz0 - dz1));
-                        if tc > t_lo + 1e-7 {
-                            occluded.push((t_lo, tc));
-                        }
+                        (tc > t_lo + 1e-7).then_some((t_lo, tc))
                     } else if dz0 <= z_eps && dz1 > z_eps {
                         let tc = t_lo + (t_hi - t_lo) * ((z_eps - dz0) / (dz1 - dz0));
-                        if t_hi > tc + 1e-7 {
-                            occluded.push((tc, t_hi));
+                        (t_hi > tc + 1e-7).then_some((tc, t_hi))
+                    } else {
+                        None
+                    };
+                    if let Some((s, e)) = interval {
+                        occluded.push((s, e));
+                        // Track exact disjoint union of intervals in [0, 1]; once the exact union
+                        // reaches [0.0, 1.0], no later interval can alter the merged [0.0, 1.0] span.
+                        if s <= 0.0 && e >= 1.0 {
+                            exact_cover.clear();
+                            exact_cover.push((0.0, 1.0));
+                            break 'cells;
+                        }
+                        let mut ns = s;
+                        let mut ne = e;
+                        let mut pos = 0usize;
+                        while pos < exact_cover.len() && exact_cover[pos].1 < ns {
+                            pos += 1;
+                        }
+                        let mut end = pos;
+                        while end < exact_cover.len() && exact_cover[end].0 <= ne {
+                            ns = ns.min(exact_cover[end].0);
+                            ne = ne.max(exact_cover[end].1);
+                            end += 1;
+                        }
+                        exact_cover.splice(pos..end, std::iter::once((ns, ne)));
+                        if exact_cover.len() == 1
+                            && exact_cover[0].0 <= 0.0
+                            && exact_cover[0].1 >= 1.0
+                        {
+                            break 'cells;
                         }
                     }
                 }

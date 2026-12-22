@@ -1563,6 +1563,35 @@ fn align_ring_to_prev(prev: &[(f64, f64)], curr: &mut [(f64, f64)]) {
     curr.rotate_left(best_shift);
 }
 
+/// Axial interpolation mode between loft cross-section stations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoftInterp {
+    /// Piecewise-linear facets directly between station rings (default).
+    #[default]
+    Linear,
+    /// Shape-preserving Fritsch-Carlson monotone piecewise cubic Hermite interpolation (C1, zero overshoot).
+    Pchip,
+    /// Natural cubic spline interpolation (C2 continuous across stations).
+    Spline,
+}
+
+impl LoftInterp {
+    /// Parse a loft interpolation mode name (`linear`, `pchip`, `spline`/`cubic`).
+    ///
+    /// # Errors
+    /// Returns an error string on unrecognized names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" | "none" => Ok(Self::Linear),
+            "pchip" | "hermite" | "monotone" => Ok(Self::Pchip),
+            "spline" | "cubic" | "natural" => Ok(Self::Spline),
+            other => Err(format!(
+                "unknown loft interp '{other}' (expected \"linear\", \"pchip\", or \"spline\")"
+            )),
+        }
+    }
+}
+
 /// Watertight loft interpolating arbitrary 2D cross-section polygons across elevations `(z, poly_2d)`.
 pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
     make_loft_ext(sections, segs, 0.0, true, op_id)
@@ -1576,6 +1605,20 @@ pub fn make_loft_ext(
     segs: usize,
     thickness: f64,
     align: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    make_loft_interp(sections, segs, thickness, align, LoftInterp::Linear, 1, op_id)
+}
+
+/// Watertight loft with optional smooth axial interpolation (`LoftInterp::Pchip` or `LoftInterp::Spline`)
+/// resampling `steps` subdivisions per span between station elevations.
+pub fn make_loft_interp(
+    sections: &[(f64, Vec<(f64, f64)>)],
+    segs: usize,
+    thickness: f64,
+    align: bool,
+    interp: LoftInterp,
+    steps: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if sections.len() < 2 {
@@ -1627,6 +1670,13 @@ pub fn make_loft_ext(
             }
         }
         rings_2d.push((*z, resampled));
+    }
+
+    if interp != LoftInterp::Linear && rings_2d.len() >= 2 {
+        let sub = steps.clamp(1, 64);
+        if sub > 1 {
+            rings_2d = interpolate_loft_rings(&rings_2d, interp, sub);
+        }
     }
 
     if thickness > 1e-9 {
@@ -1749,6 +1799,177 @@ pub fn make_loft_ext(
     m.ensure_outward_winding();
     tag_sweep_or_loft_planar_surfaces(&mut m);
     Ok(m)
+}
+
+/// Compute Fritsch-Carlson monotone piecewise cubic Hermite slopes `m[i]` for non-uniform knots `x[i]`.
+fn pchip_slopes(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let n = xs.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    let mut h = Vec::with_capacity(n - 1);
+    let mut d = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let hi = xs[i + 1] - xs[i];
+        h.push(hi);
+        d.push((ys[i + 1] - ys[i]) / hi);
+    }
+    if n == 2 {
+        return vec![d[0], d[0]];
+    }
+    let mut m = vec![0.0; n];
+    for i in 1..(n - 1) {
+        if d[i - 1] * d[i] > 0.0 {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+        }
+    }
+    let end_slope = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+        let mut s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+        if s * d0 <= 0.0 {
+            s = 0.0;
+        } else if d0 * d1 <= 0.0 && s.abs() > 3.0 * d0.abs() {
+            s = 3.0 * d0;
+        }
+        s
+    };
+    m[0] = end_slope(h[0], h[1], d[0], d[1]);
+    m[n - 1] = end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+    m
+}
+
+/// Compute natural cubic spline second derivatives `c[i]` (with `c[0] = c[n-1] = 0`) for knots `xs`.
+fn natural_cubic_second_derivs(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let n = xs.len();
+    if n <= 2 {
+        return vec![0.0; n];
+    }
+    let mut h = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        h.push(xs[i + 1] - xs[i]);
+    }
+    let m = n - 2;
+    let mut diag = vec![0.0; m];
+    let mut upper = vec![0.0; m];
+    let mut lower = vec![0.0; m];
+    let mut rhs = vec![0.0; m];
+    for i in 0..m {
+        let k = i + 1;
+        lower[i] = h[k - 1];
+        diag[i] = 2.0 * (h[k - 1] + h[k]);
+        upper[i] = h[k];
+        rhs[i] = 6.0 * ((ys[k + 1] - ys[k]) / h[k] - (ys[k] - ys[k - 1]) / h[k - 1]);
+    }
+    // Thomas algorithm for diagonally dominant tridiagonal system
+    for i in 1..m {
+        let f = lower[i] / diag[i - 1];
+        diag[i] -= f * upper[i - 1];
+        rhs[i] -= f * rhs[i - 1];
+    }
+    let mut c = vec![0.0; n];
+    c[n - 2] = rhs[m - 1] / diag[m - 1];
+    for i in (0..(m - 1)).rev() {
+        c[i + 1] = (rhs[i] - upper[i] * c[i + 2]) / diag[i];
+    }
+    c
+}
+
+fn eval_hermite(y0: f64, y1: f64, m0: f64, m1: f64, h: f64, t: f64) -> f64 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1
+}
+
+fn eval_cubic_spline(y0: f64, y1: f64, c0: f64, c1: f64, h: f64, t: f64) -> f64 {
+    let a = 1.0 - t;
+    let b = t;
+    a * y0 + b * y1 + ((a * a * a - a) * c0 + (b * b * b - b) * c1) * (h * h) / 6.0
+}
+
+fn interpolate_loft_rings(
+    stations: &[(f64, Vec<(f64, f64)>)],
+    interp: LoftInterp,
+    steps: usize,
+) -> Vec<(f64, Vec<(f64, f64)>)> {
+    let m = stations.len();
+    let segs = stations[0].1.len();
+    let zs: Vec<f64> = stations.iter().map(|(z, _)| *z).collect();
+
+    // Precompute per-vertex X and Y spline coefficients across all stations.
+    let mut x_vals = vec![0.0; m];
+    let mut y_vals = vec![0.0; m];
+    let mut x_coeff: Vec<Vec<f64>> = Vec::with_capacity(segs);
+    let mut y_coeff: Vec<Vec<f64>> = Vec::with_capacity(segs);
+    for vi in 0..segs {
+        for (si, (_, ring)) in stations.iter().enumerate() {
+            x_vals[si] = ring[vi].0;
+            y_vals[si] = ring[vi].1;
+        }
+        match interp {
+            LoftInterp::Pchip => {
+                x_coeff.push(pchip_slopes(&zs, &x_vals));
+                y_coeff.push(pchip_slopes(&zs, &y_vals));
+            }
+            LoftInterp::Spline => {
+                x_coeff.push(natural_cubic_second_derivs(&zs, &x_vals));
+                y_coeff.push(natural_cubic_second_derivs(&zs, &y_vals));
+            }
+            LoftInterp::Linear => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity((m - 1) * steps + 1);
+    for s in 0..(m - 1) {
+        out.push(stations[s].clone());
+        let z0 = zs[s];
+        let z1 = zs[s + 1];
+        let h = z1 - z0;
+        for step in 1..steps {
+            let t = (step as f64) / (steps as f64);
+            let z = z0 + t * h;
+            let mut ring = Vec::with_capacity(segs);
+            for vi in 0..segs {
+                let (x0, y0) = stations[s].1[vi];
+                let (x1, y1) = stations[s + 1].1[vi];
+                let (x, y) = match interp {
+                    LoftInterp::Pchip => (
+                        eval_hermite(x0, x1, x_coeff[vi][s], x_coeff[vi][s + 1], h, t),
+                        eval_hermite(y0, y1, y_coeff[vi][s], y_coeff[vi][s + 1], h, t),
+                    ),
+                    LoftInterp::Spline => (
+                        eval_cubic_spline(x0, x1, x_coeff[vi][s], x_coeff[vi][s + 1], h, t),
+                        eval_cubic_spline(y0, y1, y_coeff[vi][s], y_coeff[vi][s + 1], h, t),
+                    ),
+                    LoftInterp::Linear => (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t),
+                };
+                ring.push((x, y));
+            }
+            // Guard against cubic overshoot collapsing or inverting a ring.
+            let area2: f64 = (0..segs)
+                .map(|i| {
+                    let (ax, ay) = ring[i];
+                    let (bx, by) = ring[(i + 1) % segs];
+                    ax * by - bx * ay
+                })
+                .sum();
+            if !area2.is_finite() || area2 <= 1e-12 {
+                ring.clear();
+                for vi in 0..segs {
+                    let (x0, y0) = stations[s].1[vi];
+                    let (x1, y1) = stations[s + 1].1[vi];
+                    ring.push((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t));
+                }
+            }
+            out.push((z, ring));
+        }
+    }
+    out.push(stations[m - 1].clone());
+    out
 }
 
 /// Watertight thickened 3D parametric surface sheet built from a `rows x cols` grid of 3D points.

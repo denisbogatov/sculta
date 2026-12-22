@@ -194,17 +194,25 @@ pub struct Observation {
     pub text: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct Scene {
-    parts: BTreeMap<String, Arc<CachedPart>>,
+#[derive(Debug, Clone, Default)]
+struct SceneMeta {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
-    instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
+    fs_import_roots: Option<Box<[std::path::PathBuf]>>,
+    script_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scene {
+    parts: BTreeMap<String, Arc<CachedPart>>,
+    instances: BTreeMap<String, Vec<SceneInstance>>,
     /// Live part names in assignment order, newest last.
     part_order: Vec<String>,
+    /// Boxed auxiliary metadata to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
+    meta: Box<SceneMeta>,
     history: Box<SceneHistory>,
     op_counter: u32,
     revision: u64,
@@ -219,9 +227,6 @@ pub struct Scene {
     boolean_approximate: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
-    /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
-    /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
-    fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
@@ -251,13 +256,9 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             parts: BTreeMap::new(),
-            part_groups: BTreeMap::new(),
-            group_pivots: BTreeMap::new(),
-            group_frames: Arc::default(),
             instances: BTreeMap::new(),
-            scalars: BTreeMap::new(),
-            consumed_operands: BTreeSet::new(),
             part_order: Vec::new(),
+            meta: Box::new(SceneMeta::default()),
             history: Box::new(SceneHistory::default()),
             op_counter: 0,
             revision: 0,
@@ -269,7 +270,6 @@ impl Scene {
             boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
-            fs_import_roots: None,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             assets: BTreeMap::new(),
@@ -327,7 +327,7 @@ impl Scene {
 
     /// Configure multiple allowed root directories for filesystem imports (`load()`/`import()`).
     pub fn set_fs_import_roots(&mut self, roots: Vec<std::path::PathBuf>) {
-        self.fs_import_roots = if roots.is_empty() {
+        self.meta.fs_import_roots = if roots.is_empty() {
             None
         } else {
             Some(roots.into_boxed_slice())
@@ -336,7 +336,7 @@ impl Scene {
 
     /// Additional allowed root directories for filesystem imports.
     pub fn fs_import_roots(&self) -> &[std::path::PathBuf] {
-        self.fs_import_roots.as_deref().unwrap_or(&[])
+        self.meta.fs_import_roots.as_deref().unwrap_or(&[])
     }
 
     /// Compact verification/export freshness summary for agents and supervising Watchers.
@@ -362,22 +362,22 @@ impl Scene {
 
     /// Persist a scalar variable on the scene (participates in transactional checkpoints, rollbacks, and undo).
     pub fn set_scalar(&mut self, name: impl Into<String>, val: f64) {
-        self.scalars.insert(name.into(), val);
+        self.meta.scalars.insert(name.into(), val);
     }
 
     /// Look up a persisted scalar variable on the scene.
     pub fn get_scalar(&self, name: &str) -> Option<f64> {
-        self.scalars.get(name).copied()
+        self.meta.scalars.get(name).copied()
     }
 
     /// Borrow all persisted scalar variables on the scene.
     pub fn scalars(&self) -> &BTreeMap<String, f64> {
-        &self.scalars
+        &self.meta.scalars
     }
 
     /// Remove all persisted scalar variables from the scene.
     pub fn clear_scalars(&mut self) {
-        self.scalars.clear();
+        self.meta.scalars.clear();
     }
 
     /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
@@ -462,6 +462,85 @@ impl Scene {
             }
         }
         Ok(mesh)
+    }
+
+    /// Set the base directory used to resolve relative `include(...)` paths.
+    pub fn set_script_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.meta.script_dir = dir;
+    }
+
+    /// Return the base directory used to resolve relative `include(...)` paths, if any.
+    pub fn script_dir(&self) -> Option<&Path> {
+        self.meta.script_dir.as_deref()
+    }
+
+    /// Load a `.sculta` include file's UTF-8 source from in-memory `assets` or (when
+    /// `allow_fs_import` is enabled) from disk, enforcing `fs_import_root`/`fs_import_roots`
+    /// confinement and a 2 MiB size cap. Returns `(source_text, canonical_key, next_base_dir)`.
+    pub fn load_include_text(
+        &self,
+        path_or_key: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<(String, String, Option<std::path::PathBuf>), String> {
+        const MAX_INCLUDE_BYTES: u64 = 2 * 1024 * 1024;
+        if let Some(bytes) = self.assets.get(path_or_key) {
+            if bytes.len() as u64 > MAX_INCLUDE_BYTES {
+                return Err(format!(
+                    "include '{path_or_key}' exceeds maximum size ({MAX_INCLUDE_BYTES} bytes)"
+                ));
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| format!("include '{path_or_key}' is not valid UTF-8: {e}"))?;
+            let next_dir = Path::new(path_or_key)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            return Ok((text.to_string(), format!("asset:{path_or_key}"), next_dir));
+        }
+        if let Some(dir) = base_dir.or(self.meta.script_dir.as_deref()) {
+            let joined_key = dir.join(path_or_key);
+            if let Some(key_str) = joined_key.to_str() {
+                if let Some(bytes) = self.assets.get(key_str) {
+                    if bytes.len() as u64 > MAX_INCLUDE_BYTES {
+                        return Err(format!(
+                            "include '{path_or_key}' exceeds maximum size ({MAX_INCLUDE_BYTES} bytes)"
+                        ));
+                    }
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|e| format!("include '{path_or_key}' is not valid UTF-8: {e}"))?;
+                    let next_dir = joined_key
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf);
+                    return Ok((text.to_string(), format!("asset:{key_str}"), next_dir));
+                }
+            }
+        }
+        let raw_path = Path::new(path_or_key);
+        let candidate = if raw_path.is_relative() {
+            if let Some(dir) = base_dir.or(self.meta.script_dir.as_deref()) {
+                dir.join(raw_path)
+            } else {
+                raw_path.to_path_buf()
+            }
+        } else {
+            raw_path.to_path_buf()
+        };
+        let cand_str = candidate.to_string_lossy();
+        let resolved = self.resolve_import_path(&cand_str)?;
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| format!("cannot read include '{path_or_key}': {e}"))?;
+        if meta.len() > MAX_INCLUDE_BYTES {
+            return Err(format!(
+                "include '{path_or_key}' exceeds maximum size ({MAX_INCLUDE_BYTES} bytes)"
+            ));
+        }
+        let text = std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("cannot read include '{path_or_key}': {e}"))?;
+        let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let next_dir = canon.parent().map(Path::to_path_buf);
+        let key = canon.to_string_lossy().into_owned();
+        Ok((text, key, next_dir))
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
@@ -608,7 +687,7 @@ impl Scene {
             for t in &mut frame.translation {
                 *t /= self.unit.meters_per_unit();
             }
-            if self.group_frames.get(path).is_some_and(|old| old != frame) {
+            if self.meta.group_frames.get(path).is_some_and(|old| old != frame) {
                 return Err(SceneError::OpFailed(format!(
                     "conflicting group frame '{path}'"
                 )));
@@ -629,11 +708,11 @@ impl Scene {
             }
             // A baked reload owns its incoming paths. Forget only imported
             // frames and their overrides, leaving plain authored groups alone.
-            if !keep_frames && !self.group_frames.is_empty() {
+            if !keep_frames && !self.meta.group_frames.is_empty() {
                 let mut ancestor = Some(group.as_str());
                 while let Some(path) = ancestor {
-                    if Arc::make_mut(&mut self.group_frames).remove(path).is_some() {
-                        self.group_pivots.remove(path);
+                    if Arc::make_mut(&mut self.meta.group_frames).remove(path).is_some() {
+                        self.meta.group_pivots.remove(path);
                     }
                     ancestor = path.rsplit_once('/').map(|(parent, _)| parent);
                 }
@@ -641,7 +720,7 @@ impl Scene {
             names.push(part);
         }
         if !frames.is_empty() {
-            Arc::make_mut(&mut self.group_frames).extend(frames);
+            Arc::make_mut(&mut self.meta.group_frames).extend(frames);
         }
         Ok(names)
     }
@@ -1170,7 +1249,7 @@ impl Scene {
         for (name, (mesh, pivot)) in self.parts.keys().zip(&prepared) {
             nodes.push(SceneExportNode {
                 name: name.as_str(),
-                group: self.part_groups.get(name).map(String::as_str),
+                group: self.meta.part_groups.get(name).map(String::as_str),
                 mesh,
                 trs: Trs::from_translation(*pivot),
             });
@@ -1262,7 +1341,8 @@ impl Scene {
         out.max_faces_per_part = 0;
         out.allow_fs_import = self.allow_fs_import;
         out.fs_import_root = self.fs_import_root.clone();
-        out.fs_import_roots = self.fs_import_roots.clone();
+        out.meta.fs_import_roots = self.meta.fs_import_roots.clone();
+        out.meta.script_dir = self.meta.script_dir.clone();
         out.max_statements = self.max_statements;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
@@ -1270,8 +1350,8 @@ impl Scene {
         out.boolean_approximate = self.boolean_approximate;
         out.unit = self.unit;
         // As for part pivots, keep explicit world points and resolve bounds on the mapped geometry.
-        out.group_pivots = self.group_pivots.clone();
-        out.group_frames = Arc::clone(&self.group_frames);
+        out.meta.group_pivots = self.meta.group_pivots.clone();
+        out.meta.group_frames = Arc::clone(&self.meta.group_frames);
 
         for node in self.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
@@ -1286,7 +1366,7 @@ impl Scene {
                 suffix += 1;
             }
             if let Some(group) = node.group {
-                out.part_groups.insert(name.clone(), group.to_owned());
+                out.meta.part_groups.insert(name.clone(), group.to_owned());
             }
             out.set_part(name, mesh)
                 .expect("face budget and strict manifold checks are disabled");
@@ -1597,12 +1677,12 @@ impl Scene {
         SceneSnapshot {
             boolean_approximate: self.boolean_approximate,
             parts: self.parts.clone(),
-            part_groups: self.part_groups.clone(),
-            group_pivots: self.group_pivots.clone(),
-            group_frames: Arc::clone(&self.group_frames),
+            part_groups: self.meta.part_groups.clone(),
+            group_pivots: self.meta.group_pivots.clone(),
+            group_frames: Arc::clone(&self.meta.group_frames),
             instances: self.instances.clone(),
-            scalars: self.scalars.clone(),
-            consumed_operands: self.consumed_operands.clone(),
+            scalars: self.meta.scalars.clone(),
+            consumed_operands: self.meta.consumed_operands.clone(),
             part_order: self.part_order.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
@@ -1614,12 +1694,12 @@ impl Scene {
     fn restore_snapshot(&mut self, snap: SceneSnapshot) {
         self.boolean_approximate = snap.boolean_approximate;
         self.parts = snap.parts;
-        self.part_groups = snap.part_groups;
-        self.group_pivots = snap.group_pivots;
-        self.group_frames = snap.group_frames;
+        self.meta.part_groups = snap.part_groups;
+        self.meta.group_pivots = snap.group_pivots;
+        self.meta.group_frames = snap.group_frames;
         self.instances = snap.instances;
-        self.scalars = snap.scalars;
-        self.consumed_operands = snap.consumed_operands;
+        self.meta.scalars = snap.scalars;
+        self.meta.consumed_operands = snap.consumed_operands;
         self.part_order = snap.part_order;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
@@ -1668,7 +1748,7 @@ impl Scene {
             self.unit != baseline.unit || self.export_settings != baseline.export_settings;
         let edits = self.revision - tx.pre_revision > popped as u64
             || settings_changed
-            || self.scalars != baseline.scalars;
+            || self.meta.scalars != baseline.scalars;
 
         if self.revision > tx.pre_revision || settings_changed {
             self.revision = tx.pre_revision + 1;
@@ -2052,8 +2132,8 @@ impl Scene {
             self.part_order.retain(|part| part != &name);
         }
         self.part_order.push(name.clone());
-        self.scalars.remove(&name);
-        self.consumed_operands.remove(&name);
+        self.meta.scalars.remove(&name);
+        self.meta.consumed_operands.remove(&name);
         let entry = Arc::new(CachedPart::new(
             Arc::new(mesh),
             inv.clone(),
@@ -2070,23 +2150,24 @@ impl Scene {
     /// Consumed helper parts are skipped by default in `Scene::lint` unless `include_consumed_helpers` is set.
     pub fn mark_consumed_operand(&mut self, name: &str) {
         if self.parts.contains_key(name) {
-            self.consumed_operands.insert(name.to_string());
+            self.meta.consumed_operands.insert(name.to_string());
         }
     }
 
     /// Promote a previously consumed helper back to an active scene part.
     pub fn unmark_consumed_operand(&mut self, name: &str) {
-        self.consumed_operands.remove(name);
+        self.meta.consumed_operands.remove(name);
     }
 
     /// True if `name` has been consumed as a boolean/refinement operand of a downstream part.
     pub fn is_consumed_operand(&self, name: &str) -> bool {
-        self.consumed_operands.contains(name)
+        self.meta.consumed_operands.contains(name)
     }
 
     /// Sorted names of parts currently in the scene that were consumed as intermediate helpers.
     pub fn consumed_helper_names(&self) -> Vec<&str> {
-        self.consumed_operands
+        self.meta
+            .consumed_operands
             .iter()
             .filter(|n| self.parts.contains_key(n.as_str()))
             .map(String::as_str)
@@ -2100,8 +2181,8 @@ impl Scene {
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
         let removed_part = self.parts.remove(name).is_some();
         let removed_inst = self.instances.remove(name).is_some();
-        self.part_groups.remove(name);
-        self.consumed_operands.remove(name);
+        self.meta.part_groups.remove(name);
+        self.meta.consumed_operands.remove(name);
         if removed_part || removed_inst {
             if removed_part {
                 self.part_order.retain(|part| part != name);
@@ -2174,9 +2255,9 @@ impl Scene {
             }
         }
         if pivot == Pivot::Origin {
-            self.group_pivots.remove(&path);
+            self.meta.group_pivots.remove(&path);
         } else {
-            self.group_pivots.insert(path, pivot);
+            self.meta.group_pivots.insert(path, pivot);
         }
         self.revision += 1;
         Ok(())
@@ -2186,11 +2267,12 @@ impl Scene {
     // Visit its vertices once and share the result across all interested ancestors.
     fn group_transforms(&self) -> BTreeMap<&str, Trs> {
         let mut frames: BTreeMap<_, _> = self
+            .meta
             .group_frames
             .iter()
             .map(|(path, frame)| (path.as_str(), *frame))
             .collect();
-        if self.group_pivots.is_empty() {
+        if self.meta.group_pivots.is_empty() {
             return frames;
         }
         let mut bounds = BTreeMap::new();
@@ -2199,7 +2281,7 @@ impl Scene {
             let mut placed = None;
             while let Some(path) = group {
                 if matches!(
-                    self.group_pivots.get(path),
+                    self.meta.group_pivots.get(path),
                     Some(Pivot::Base | Pivot::Center)
                 ) {
                     let bb = placed.get_or_insert_with(|| {
@@ -2218,7 +2300,7 @@ impl Scene {
                 group = path.rsplit_once('/').map(|(parent, _)| parent);
             }
         }
-        for (path, pivot) in &self.group_pivots {
+        for (path, pivot) in &self.meta.group_pivots {
             let origin = pivot.resolve_bounds(|| {
                 bounds
                     .get(path.as_str())
@@ -2239,11 +2321,11 @@ impl Scene {
         let clean = Self::group_path(group.as_ref());
         let mut found = false;
         if self.parts.contains_key(name) {
-            self.consumed_operands.remove(name);
+            self.meta.consumed_operands.remove(name);
             if clean.is_empty() {
-                self.part_groups.remove(name);
+                self.meta.part_groups.remove(name);
             } else {
-                self.part_groups.insert(name.to_string(), clean.clone());
+                self.meta.part_groups.insert(name.to_string(), clean.clone());
             }
             found = true;
         }
@@ -2266,7 +2348,7 @@ impl Scene {
 
     /// Look up the hierarchical group path assigned to a named part, if any.
     pub fn part_group(&self, name: &str) -> Option<&str> {
-        self.part_groups.get(name).map(String::as_str)
+        self.meta.part_groups.get(name).map(String::as_str)
     }
 
     /// Register a lightweight instanced set sharing ONE `Arc<PolyMesh>` prototype across `transforms`.
@@ -3133,7 +3215,7 @@ impl Scene {
             .parts
             .iter()
             .filter(|(name, _)| {
-                opts.include_consumed_helpers || !self.consumed_operands.contains(name.as_str())
+                opts.include_consumed_helpers || !self.meta.consumed_operands.contains(name.as_str())
             })
             .collect();
         let total_parts = active_parts.len();
@@ -3580,5 +3662,16 @@ mod tests {
         ));
         assert!(s_evict.rollback("ckpt_00").is_ok());
         assert_eq!(s_evict.latest_checkpoint_tag(), Some("ckpt_63"));
+    }
+
+    #[test]
+    fn scene_stays_compact_for_enum_variants() {
+        let diff = std::mem::size_of::<Scene>().saturating_sub(std::mem::size_of::<PolyMesh>());
+        assert!(
+            diff < 160,
+            "Scene ({}) - PolyMesh ({}) = {diff} bytes; keep under Clippy's 200-byte large_enum_variant threshold",
+            std::mem::size_of::<Scene>(),
+            std::mem::size_of::<PolyMesh>(),
+        );
     }
 }

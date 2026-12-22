@@ -683,14 +683,18 @@ fn compute_group_tangents(
     out
 }
 
-/// Build per-material-group triangle primitives with configurable corner sharing and
+/// Build per-material-group compacted, unconditionally welded triangle primitives with
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
-fn pack_glb_primitives(
+fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
+    pack_glb_primitives_with_mode(mesh, yup, scale, false)
+}
+
+fn pack_glb_primitives_with_mode(
     mesh: &PolyMesh,
     yup: bool,
     scale: f64,
-    preserve_corners: bool,
+    by_corner: bool,
 ) -> Vec<PackedGlbPrim> {
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
@@ -958,9 +962,7 @@ fn pack_glb_primitives(
                     None => [0, 0],
                 };
                 let col_key = col_opt.unwrap_or([0, 0, 0, 0]);
-                // Source loops stay distinct even if their attributes coincide
-                // after quantization. Triangles within a face may reuse a loop.
-                let location = if preserve_corners {
+                let pos_key = if by_corner {
                     [fi as i64, ci as i64, 0]
                 } else {
                     [
@@ -970,7 +972,7 @@ fn pack_glb_primitives(
                     ]
                 };
                 let key = (
-                    location,
+                    pos_key,
                     [
                         (n[0] as f64 * 1e4).round() as i64,
                         (n[1] as f64 * 1e4).round() as i64,
@@ -1196,7 +1198,7 @@ pub(crate) fn write_named_glb_bytes(
 ) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
     let scale = unit.meters_per_unit();
-    let prims = pack_glb_primitives(mesh, yup, scale, false);
+    let prims = pack_glb_primitives(mesh, yup, scale);
     if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
@@ -1573,16 +1575,6 @@ pub(crate) fn write_grouped_scene_glb(
     opts: crate::instancing::GlbSceneOptions,
     frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
 ) -> Result<Vec<u8>, String> {
-    write_grouped_scene_glb_impl(nodes, unit, opts, frames, false)
-}
-
-pub(crate) fn write_grouped_scene_glb_impl(
-    nodes: &[crate::instancing::SceneExportNode<'_>],
-    unit: Unit,
-    opts: crate::instancing::GlbSceneOptions,
-    frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
-    preserve_corners: bool,
-) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -1644,7 +1636,7 @@ pub(crate) fn write_grouped_scene_glb_impl(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives(mesh, opts.yup, k, preserve_corners);
+        let packed = pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner);
         if packed.is_empty() {
             continue;
         }
@@ -2678,6 +2670,7 @@ fn append_step_solids(
         s.truncate(saved_len);
         *next_id = saved_id;
     }
+    use std::fmt::Write as _;
     let mut alloc = || {
         let id = *next_id;
         *next_id += 1;
@@ -2689,11 +2682,12 @@ fn append_step_solids(
     for v in &mesh.verts {
         let cpid = alloc();
         let vpid = alloc();
-        s.push_str(&format!(
-            "#{cpid}=CARTESIAN_POINT('',({:.8},{:.8},{:.8}));\n",
+        let _ = writeln!(
+            s,
+            "#{cpid}=CARTESIAN_POINT('',({:.8},{:.8},{:.8}));",
             v.x, v.y, v.z
-        ));
-        s.push_str(&format!("#{vpid}=VERTEX_POINT('',#{cpid});\n"));
+        );
+        let _ = writeln!(s, "#{vpid}=VERTEX_POINT('',#{cpid});");
         cp_ids.push(cpid);
         vp_ids.push(vpid);
     }
@@ -2747,19 +2741,18 @@ fn append_step_solids(
                 let vec_id = alloc();
                 let line_id = alloc();
                 let ec_id = alloc();
-                s.push_str(&format!(
-                    "#{dir_id}=DIRECTION('',({:.8},{:.8},{:.8}));\n",
+                let _ = writeln!(
+                    s,
+                    "#{dir_id}=DIRECTION('',({:.8},{:.8},{:.8}));",
                     d.x, d.y, d.z
-                ));
-                s.push_str(&format!("#{vec_id}=VECTOR('',#{dir_id},1.0);\n"));
-                s.push_str(&format!(
-                    "#{line_id}=LINE('',#{},#{vec_id});\n",
-                    cp_ids[key.0]
-                ));
-                s.push_str(&format!(
-                    "#{ec_id}=EDGE_CURVE('',#{},#{},#{line_id},.T.);\n",
+                );
+                let _ = writeln!(s, "#{vec_id}=VECTOR('',#{dir_id},1.0);");
+                let _ = writeln!(s, "#{line_id}=LINE('',#{},#{vec_id});", cp_ids[key.0]);
+                let _ = writeln!(
+                    s,
+                    "#{ec_id}=EDGE_CURVE('',#{},#{},#{line_id},.T.);",
                     vp_ids[key.0], vp_ids[key.1]
-                ));
+                );
                 ec_id
             });
         }
@@ -2814,43 +2807,45 @@ fn append_step_solids(
                 continue;
             };
             let oe_id = alloc();
-            s.push_str(&format!(
-                "#{oe_id}=ORIENTED_EDGE('',*,*,#{ec_id},{same_sense});\n"
-            ));
+            let _ = writeln!(s, "#{oe_id}=ORIENTED_EDGE('',*,*,#{ec_id},{same_sense});");
             oe_ids.push(oe_id);
         }
         if oe_ids.len() < 3 {
             continue;
         }
         let el_id = alloc();
-        let oe_list: Vec<String> = oe_ids.iter().map(|id| format!("#{id}")).collect();
-        s.push_str(&format!(
-            "#{el_id}=EDGE_LOOP('',({}));\n",
-            oe_list.join(",")
-        ));
+        let _ = write!(s, "#{el_id}=EDGE_LOOP('',(");
+        for (i, id) in oe_ids.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "#{id}");
+        }
+        s.push_str("));\n");
         let fb_id = alloc();
-        s.push_str(&format!("#{fb_id}=FACE_OUTER_BOUND('',#{el_id},.T.);\n"));
+        let _ = writeln!(s, "#{fb_id}=FACE_OUTER_BOUND('',#{el_id},.T.);");
         let n_dir = alloc();
         let r_dir = alloc();
         let ax_id = alloc();
         let pl_id = alloc();
         let af_id = alloc();
-        s.push_str(&format!(
-            "#{n_dir}=DIRECTION('',({:.8},{:.8},{:.8}));\n",
+        let _ = writeln!(
+            s,
+            "#{n_dir}=DIRECTION('',({:.8},{:.8},{:.8}));",
             fnrm.x, fnrm.y, fnrm.z
-        ));
-        s.push_str(&format!(
-            "#{r_dir}=DIRECTION('',({:.8},{:.8},{:.8}));\n",
+        );
+        let _ = writeln!(
+            s,
+            "#{r_dir}=DIRECTION('',({:.8},{:.8},{:.8}));",
             ref_dir.x, ref_dir.y, ref_dir.z
-        ));
-        s.push_str(&format!(
-            "#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});\n",
+        );
+        let _ = writeln!(
+            s,
+            "#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});",
             cp_ids[fv[0]]
-        ));
-        s.push_str(&format!("#{pl_id}=PLANE('',#{ax_id});\n"));
-        s.push_str(&format!(
-            "#{af_id}=ADVANCED_FACE('',(#{fb_id}),#{pl_id},.T.);\n"
-        ));
+        );
+        let _ = writeln!(s, "#{pl_id}=PLANE('',#{ax_id});");
+        let _ = writeln!(s, "#{af_id}=ADVANCED_FACE('',(#{fb_id}),#{pl_id},.T.);");
         face_ids[*shell_id].push(af_id);
         shell_face_mats[*shell_id].push((af_id, *mat_id));
     }
@@ -2861,8 +2856,14 @@ fn append_step_solids(
             return Err(format!("empty STEP shell in '{solid_name}'"));
         }
         let id = alloc();
-        let refs: Vec<_> = faces.iter().map(|f| format!("#{f}")).collect();
-        s.push_str(&format!("#{id}=CLOSED_SHELL('',({}));\n", refs.join(",")));
+        let _ = write!(s, "#{id}=CLOSED_SHELL('',(");
+        for (i, f) in faces.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "#{f}");
+        }
+        s.push_str("));\n");
         shell_ids.push(id);
     }
     let mut voids = vec![Vec::new(); shells.len()];

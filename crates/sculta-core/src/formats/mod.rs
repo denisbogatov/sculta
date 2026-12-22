@@ -278,7 +278,7 @@ pub fn read_obj_parts_with_opts(
     let mut current_faces: Vec<SmallVec<[usize; 4]>> = Vec::new();
     let mut total_faces = 0usize;
 
-    let mut lines = text.lines();
+    let mut lines = crate::import::obj_lines(text);
     let mut continued = String::new();
     while let Some(line) = lines.next() {
         let mut l = obj_line_strip_comment(line);

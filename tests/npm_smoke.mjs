@@ -595,6 +595,83 @@ section(flange, 0.0)
   assert.equal(missingText.stdout, "");
   assert.match(missingText.stderr, /^ERR: ENOENT.*missing\.sculta/mu);
 
+  // Issue #846: exportViewPngBytes rejects non-empty part combined with scene=true without marking rendered.
+  {
+    const s846 = engine.createSession();
+    try {
+      s846.eval("a = box(2,3,4)\nb = sphere(1) | move(6,0,0)\n");
+      const beforeSync = s846.syncStatus();
+      for (const bad of [{ part: "a", scene: true }, { part: "missing", scene: true }]) {
+        assert.throws(
+          () => s846.exportViewPngBytes({ size: 128, ...bad }),
+          /Choose 'part' or 'scene=true'/,
+          `expected conflict error for ${JSON.stringify(bad)}`
+        );
+      }
+      assert.equal(s846.syncStatus().render_stale, beforeSync.render_stale);
+      assert.ok(s846.exportViewPngBytes({ part: "", scene: true, size: 128 }).length > 0);
+    } finally {
+      s846.free();
+    }
+  }
+
+  // Issue #843: renderPng / exportMesh forward diagnostic mode for both single-part and scene renders.
+  {
+    const code843 = "a = box(2,3,4)\nb = sphere(1) | move(6,0,0)\n";
+    const s843 = engine.createSession();
+    try {
+      s843.eval(code843);
+      for (const scene of [false, true]) {
+        const target = scene ? { scene: true } : { part: "a" };
+        const shaded = await renderPng(code843, 128, target);
+        for (const mode of ["wire", "section"]) {
+          const oneShot = await renderPng(code843, 128, { ...target, mode });
+          const fromSession = s843.exportViewPngBytes({ size: 128, ...target, mode });
+          assert.notEqual(Buffer.compare(shaded, oneShot), 0, `renderPng mode=${mode} scene=${scene} must differ from shaded`);
+          assert.equal(Buffer.compare(oneShot, fromSession), 0, `renderPng mode=${mode} scene=${scene} must match session`);
+        }
+      }
+    } finally {
+      s843.free();
+    }
+  }
+
+  // Issue #844: npm CLI preloads local OBJ whose double-quoted filename contains an apostrophe.
+  {
+    const apoName = "O'Brien.obj";
+    const apoObj = await exportMesh("a = box(2,3,4)\n", "obj");
+    writeFileSync(join(tmp, apoName), apoObj);
+    const apoRes = spawnSync(process.execPath, [cli, "eval", "--json"], {
+      cwd: tmp,
+      input: `b = load("${apoName}")\n`,
+      encoding: "utf-8",
+    });
+    assert.equal(apoRes.status, 0, apoRes.stdout + apoRes.stderr);
+    assert.equal(JSON.parse(apoRes.stdout).ok, true);
+  }
+
+  // Issue #842: npm CLI rejects an invalid --view before overwriting an earlier mesh output in either order.
+  {
+    const priorObj = join(tmp, "prior-842.obj");
+    const previewPng = join(tmp, "preview-842.png");
+    for (const args of [
+      ["--out", `${priorObj},${previewPng}`, "--view", "sideways"],
+      ["--out", `${previewPng},${priorObj}`, "--view", "sideways"],
+      ["--out", priorObj, "--render", previewPng, "--view", "sideways"],
+    ]) {
+      writeFileSync(priorObj, "KEEP");
+      const r = spawnSync(process.execPath, [cli, "eval", "--json", ...args], {
+        input: "a = box(2,3,4)\n",
+        encoding: "utf-8",
+      });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      const parsed = JSON.parse(r.stdout);
+      assert.equal(parsed.ok, false);
+      assert.match(parsed.error, /unknown render view 'sideways'/);
+      assert.equal(readFileSync(priorObj, "utf-8"), "KEEP", `sentinel overwritten for ${args.join(" ")}`);
+    }
+  }
+
   // Issue #306: docs/agent-setup.md smoke test (including features(flange)) works on WASM CLI
   const setupSmoke = spawnSync(process.execPath, [cli, "eval", "--strict", "-"], {
     input: [
@@ -1307,6 +1384,30 @@ section(flange, 0.0)
   assert.equal(existsSync(join(tmp, "rel-escape.glb")), false);
   assert.ok(existsSync(join(outsideDir, "rel.jsonl")), "the journal must stay in the launch folder");
   assert.equal(existsSync(join(rootDir, "rel.jsonl")), false);
+  // #849: output failure after eval must still surface eval warnings (e.g. public mesh list -> empty scene).
+  const warnErrOut = join(tmp, "warn-err.obj");
+  const warnErrScript = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n";
+  const warnErrText = spawnSync(
+    process.execPath,
+    [join(ROOT, "bin", "sculta.mjs"), "eval", "--scene", "--out", warnErrOut],
+    { input: warnErrScript, encoding: "utf-8" }
+  );
+  assert.equal(warnErrText.status, 1, warnErrText.stderr);
+  assert.match(warnErrText.stderr, /WARN:.*holds a list of meshes.*union\(\[\.\.\.\]\)/);
+  assert.match(warnErrText.stderr, /ERR:.*scene has no parts to export/);
+  const warnErrJson = spawnSync(
+    process.execPath,
+    [join(ROOT, "bin", "sculta.mjs"), "eval", "--scene", "--json", "--out", warnErrOut],
+    { input: warnErrScript, encoding: "utf-8" }
+  );
+  assert.equal(warnErrJson.status, 1, warnErrJson.stdout);
+  const warnErrParsed = JSON.parse(warnErrJson.stdout);
+  assert.equal(warnErrParsed.ok, false);
+  assert.match(warnErrParsed.error, /scene has no parts to export/);
+  assert.ok(
+    Array.isArray(warnErrParsed.warnings) && warnErrParsed.warnings.some((w) => w.includes("holds a list of meshes")),
+    warnErrJson.stdout
+  );
   console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

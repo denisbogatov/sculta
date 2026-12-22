@@ -425,22 +425,26 @@ function stripPipeComments(code) {
   return out;
 }
 
-async function preloadLocalAssets(session, code) {
+async function preloadLocalAssets(session, code, seen = new Set(), depth = 0) {
+  if (depth > 8) return;
   const cleaned = stripPipeComments(code);
-  const re = /\b(?:load|import|load_scene|load_solid)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
-  const seen = new Set();
+  const re = /\b(load|import|load_scene|load_solid|include)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
   for (const m of cleaned.matchAll(re)) {
-    const key = m[1].trim();
+    const fnName = m[1];
+    const key = m[2].trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    assertInsideRoots(key, "load() path");
+    assertInsideRoots(key, `${fnName}() path`);
     try {
       const info = await stat(key);
       if (!info.isFile() || info.size > MAX_IMPORT_BYTES) continue;
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
+      if (fnName === "include") {
+        await preloadLocalAssets(session, bytes.toString("utf-8"), seen, depth + 1);
+      }
     } catch {
-      // Let Sculta's own load() report missing/invalid files cleanly
+      // Let Sculta's own load()/include() report missing/invalid files cleanly
     }
   }
 }

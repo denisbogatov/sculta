@@ -799,6 +799,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "smooth" => 3,
         "flat" => 1,
         "between" => 2,
+        "slope" => 2,
+        "include" => 1,
         "tangents" => 4,
         "decal_anchor" | "anchor" => 6,
         _ => return None,
@@ -835,6 +837,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "decal_anchor" | "anchor" => 6,
         "vcolor" | "bake_color" => 1,
         "solidify" | "deform" | "bisect" => 3,
+        "imprint" => 2,
         _ => return None,
     })
 }
@@ -911,6 +914,8 @@ const CALL_NAMES: &[&str] = &[
     "import",
     "load_scene",
     "load_solid",
+    "include",
+    "slope",
     "bezier",
     "nurbs",
     "bspline",
@@ -1035,6 +1040,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "bake_color",
     "remesh",
     "bisect",
+    "imprint",
     "pivot",
     "group",
 ];
@@ -1086,6 +1092,7 @@ fn is_bare_selector_kw(id: &str) -> bool {
             | "rim"
             | "sharp"
             | "seam"
+            | "imprint"
             | "cut_rim"
             | "boundary"
             | "all"
@@ -1174,7 +1181,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "scale_end", "taper", "scales", "cap", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
-        "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
+        "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "interp", "interpolation", "steps", "subdivs", "rot", "rotate", "at", "center", "z0"],
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "scales", "cap", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"],
@@ -1187,6 +1194,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "smooth" => &["angle", "weighted"],
         "flat" => &[],
         "between" => &["a", "b"],
+        "slope" => &["min", "min_deg", "max", "max_deg"],
+        "include" => &["path", "file"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &[
             "part", "name", "size", "at", "origin", "normal", "up", "mode",
@@ -1253,6 +1262,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
+        "imprint" => &["curves", "curve", "profile", "text", "faces", "tag", "closed"],
         "group" => &["path", "name", "pivot"],
         _ => return None,
     })
@@ -1266,6 +1276,7 @@ struct MacroParam {
 
 #[derive(Clone)]
 struct MacroDef {
+    toks: Arc<[(Tok, usize)]>,
     params: Vec<MacroParam>,
     body_start: usize,
     body_end: usize,
@@ -1278,8 +1289,10 @@ struct NameOnlyMaterial {
     other_owner: Option<String>,
 }
 
+const MAX_INCLUDE_DEPTH: usize = 16;
+
 struct Parser<'a> {
-    toks: Vec<(Tok, usize)>,
+    toks: Arc<[(Tok, usize)]>,
     pos: usize,
     depth: usize,
     stmts: usize,
@@ -1287,6 +1300,8 @@ struct Parser<'a> {
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
+    current_dir: Option<std::path::PathBuf>,
+    include_stack: Vec<String>,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
@@ -1475,7 +1490,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run(&mut self) -> Result<(), String> {
+    fn run_stmts(&mut self) -> Result<(), String> {
         while !matches!(self.peek(), Tok::Eof) {
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
@@ -1503,6 +1518,11 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        self.run_stmts()?;
         if let Some((line, name, sel)) = self.last_stmt_bare_selector.take() {
             let fallback = self.scene.last_part_name().unwrap_or("none").to_string();
             if self.scene.strict_manifold {
@@ -1871,6 +1891,7 @@ impl<'a> Parser<'a> {
         self.macros.insert(
             macro_name,
             MacroDef {
+                toks: Arc::clone(&self.toks),
                 params,
                 body_start,
                 body_end,
@@ -2139,10 +2160,53 @@ impl<'a> Parser<'a> {
             self.bump();
             self.parse_unary()
         } else {
-            self.parse_atom()
+            self.parse_postfix()
         };
         self.leave();
         res
+    }
+
+    fn parse_postfix(&mut self) -> Result<Val, String> {
+        let mut val = self.parse_atom()?;
+        while matches!(self.peek(), Tok::LBracket) {
+            let line = self.line();
+            self.bump(); // '['
+            let idx_val = self.parse_pipe()?;
+            self.expect(&Tok::RBracket)?;
+            let idx_f = idx_val.as_num(&format!("line {line}: list index"))?;
+            if !idx_f.is_finite() || idx_f.fract() != 0.0 || idx_f.abs() > 1e12 {
+                return Err(format!(
+                    "line {line}: list index must be an integer, got {idx_f}"
+                ));
+            }
+            let idx_i = idx_f as i64;
+            match val {
+                Val::List(mut items) => {
+                    let len = items.len() as i64;
+                    let resolved = if idx_i < 0 { len + idx_i } else { idx_i };
+                    if resolved < 0 || resolved >= len {
+                        return Err(format!(
+                            "line {line}: index {idx_i} out of range for list of length {len}"
+                        ));
+                    }
+                    val = items.swap_remove(resolved as usize);
+                }
+                other => {
+                    let kind = match other {
+                        Val::Num(_) => "number",
+                        Val::Bool(_) => "boolean",
+                        Val::Str(_) => "string",
+                        Val::BareAxis(_) => "axis",
+                        Val::Mesh(_) => "mesh",
+                        Val::List(_) => unreachable!(),
+                    };
+                    return Err(format!(
+                        "line {line}: cannot index into {kind} with [...] (only lists and tuples are indexable)"
+                    ));
+                }
+            }
+        }
+        Ok(val)
     }
 
     fn parse_atom(&mut self) -> Result<Val, String> {
@@ -2288,85 +2352,188 @@ impl<'a> Parser<'a> {
         for_pos: usize,
         line: usize,
     ) -> Result<Val, String> {
+        struct CompClause {
+            var_names: Vec<String>,
+            unpack: bool,
+            iter_start: usize,
+            iter_end: usize,
+            is_range: bool,
+        }
+
         let ctx = format!("line {line}: list comprehension");
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
-        self.pos = for_pos + 1; // past 'for'
-        let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
-        match self.bump() {
-            Tok::Ident(ref s) if s == "in" => {}
-            other => {
-                return Err(format!(
-                    "{ctx}: expected 'in' after '{}', got {}",
-                    var_names.join(", "),
-                    other.describe()
-                ))
+        let mut clauses: Vec<CompClause> = Vec::new();
+        self.pos = for_pos;
+        while matches!(self.peek(), Tok::Ident(s) if s == "for") {
+            self.enter()?;
+            self.bump(); // 'for'
+            let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
+            match self.bump() {
+                Tok::Ident(ref s) if s == "in" => {}
+                other => {
+                    for _ in 0..=clauses.len() {
+                        self.leave();
+                    }
+                    return Err(format!(
+                        "{ctx}: expected 'in' after '{}', got {}",
+                        var_names.join(", "),
+                        other.describe()
+                    ));
+                }
             }
+            let iter_start = self.pos;
+            let is_range = matches!(self.peek(), Tok::Ident(s) if s == "range")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen));
+            let mut p_depth = 0usize;
+            let mut b_depth = 0usize;
+            let mut iter_end = None;
+            while self.pos < self.toks.len() {
+                match self.peek() {
+                    Tok::Eof => break,
+                    Tok::LParen => p_depth += 1,
+                    Tok::RParen => p_depth = p_depth.saturating_sub(1),
+                    Tok::LBracket => b_depth += 1,
+                    Tok::RBracket if p_depth == 0 && b_depth == 0 => {
+                        iter_end = Some(self.pos);
+                        break;
+                    }
+                    Tok::RBracket => b_depth = b_depth.saturating_sub(1),
+                    Tok::Ident(s) if p_depth == 0 && b_depth == 0 && s == "for" => {
+                        iter_end = Some(self.pos);
+                        break;
+                    }
+                    _ => {}
+                }
+                self.bump();
+            }
+            let Some(end_pos) = iter_end else {
+                for _ in 0..=clauses.len() {
+                    self.leave();
+                }
+                return Err(format!("{ctx}: missing closing ']' in list comprehension"));
+            };
+            if iter_start == end_pos {
+                for _ in 0..=clauses.len() {
+                    self.leave();
+                }
+                return Err(format!("{ctx}: missing iterable expression after 'in'"));
+            }
+            clauses.push(CompClause {
+                var_names,
+                unpack,
+                iter_start,
+                iter_end: end_pos,
+                is_range,
+            });
         }
-        let items = if matches!(self.peek(), Tok::Ident(s) if s == "range")
-            && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen))
-        {
-            self.bump(); // "range"
-            let (r_pos, r_kw) = self.parse_call_args()?;
-            self.expect(&Tok::RBracket)?;
-            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
-        } else {
-            let iter_val = self.parse_pipe()?;
-            self.expect(&Tok::RBracket)?;
-            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
-        };
+        let close_res = self.expect(&Tok::RBracket);
+        for _ in 0..clauses.len() {
+            self.leave();
+        }
+        close_res?;
         let after_bracket = self.pos;
 
-        let prev_vars: Vec<(String, Option<Val>)> = var_names
-            .iter()
-            .map(|n| (n.clone(), self.vars.get(n).cloned()))
-            .collect();
-        let item_count = items.len();
-        let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.into_iter().enumerate() {
-                self.comp_steps += 1;
-                if self.comp_steps > MAX_TOTAL_COMP_STEPS {
+        fn eval_clauses(
+            parser: &mut Parser<'_>,
+            clauses: &[CompClause],
+            clause_idx: usize,
+            body_start: usize,
+            for_pos: usize,
+            ctx: &str,
+            out: &mut Vec<Val>,
+        ) -> Result<(), String> {
+            if clause_idx == clauses.len() {
+                parser.comp_steps += 1;
+                if parser.comp_steps > MAX_TOTAL_COMP_STEPS {
                     return Err(format!(
                         "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS}). \
                          Reduce nested comprehension size, use array()/radial()/inst(), or split across eval calls"
                     ));
                 }
-                if !unpack {
-                    self.vars.insert(var_names[0].clone(), item);
-                } else {
-                    let values = pipe_expr::unpack_comp_item(item, var_names.len(), idx, item_count, &ctx)?;
-                    for (name, v) in var_names.iter().zip(values) {
-                        self.vars.insert(name.clone(), v);
-                    }
-                }
-                self.pos = body_start;
-                let item_val = self.parse_pipe()?;
-                if self.pos != for_pos {
+                parser.pos = body_start;
+                let item_val = parser.parse_pipe()?;
+                if parser.pos != for_pos {
                     return Err(format!(
                         "line {}: unexpected {} before 'for' in list comprehension",
-                        self.line(),
-                        self.peek().describe()
+                        parser.line(),
+                        parser.peek().describe()
                     ));
                 }
                 out.push(item_val);
+                return Ok(());
             }
-            Ok(out)
-        })();
+            let cl = &clauses[clause_idx];
+            parser.pos = cl.iter_start;
+            let items = if cl.is_range {
+                parser.bump(); // "range"
+                let (r_pos, r_kw) = parser.parse_call_args()?;
+                if parser.pos != cl.iter_end {
+                    return Err(format!(
+                        "line {}: unexpected {} in list comprehension iterable",
+                        parser.line(),
+                        parser.peek().describe()
+                    ));
+                }
+                pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, ctx)?
+            } else {
+                let iter_val = parser.parse_pipe()?;
+                if parser.pos != cl.iter_end {
+                    return Err(format!(
+                        "line {}: unexpected {} in list comprehension iterable",
+                        parser.line(),
+                        parser.peek().describe()
+                    ));
+                }
+                pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, ctx)?
+            };
 
-        for (name, prev) in prev_vars {
-            match prev {
-                Some(v) => {
-                    self.vars.insert(name, v);
+            let prev_vars: Vec<(String, Option<Val>)> = cl
+                .var_names
+                .iter()
+                .map(|n| (n.clone(), parser.vars.get(n).cloned()))
+                .collect();
+            let item_count = items.len();
+            let step_res: Result<(), String> = (|| {
+                for (idx, item) in items.into_iter().enumerate() {
+                    if !cl.unpack {
+                        parser.vars.insert(cl.var_names[0].clone(), item);
+                    } else {
+                        let values = pipe_expr::unpack_comp_item(
+                            item,
+                            cl.var_names.len(),
+                            idx,
+                            item_count,
+                            ctx,
+                        )?;
+                        for (name, v) in cl.var_names.iter().zip(values) {
+                            parser.vars.insert(name.clone(), v);
+                        }
+                    }
+                    eval_clauses(parser, clauses, clause_idx + 1, body_start, for_pos, ctx, out)?;
                 }
-                None => {
-                    self.vars.remove(&name);
+                Ok(())
+            })();
+
+            for (name, prev) in prev_vars {
+                match prev {
+                    Some(v) => {
+                        parser.vars.insert(name, v);
+                    }
+                    None => {
+                        parser.vars.remove(&name);
+                    }
                 }
             }
+            step_res
         }
+
+        let mut out = Vec::new();
+        let eval_res = eval_clauses(self, &clauses, 0, body_start, for_pos, &ctx, &mut out);
         self.pos = after_bracket;
-        Ok(Val::List(eval_res?))
+        eval_res?;
+        Ok(Val::List(out))
     }
 
     /// Loop targets after `for`: `x`, `x, z`, `(x, z)`, `(x, z,)` or `(x,)`.
@@ -2454,6 +2621,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let saved_toks = std::mem::replace(&mut self.toks, Arc::clone(&mdef.toks));
         let saved_pos = self.pos;
         self.macro_depth += 1;
         let mut shadowed: Vec<(String, Option<Val>)> = Vec::with_capacity(mdef.params.len());
@@ -2504,6 +2672,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.toks = saved_toks;
         self.pos = saved_pos;
         self.macro_depth = self.macro_depth.saturating_sub(1);
         result
@@ -3198,6 +3367,58 @@ impl<'a> Parser<'a> {
                 FaceSelector::parse_simple(b).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Str(format!("between:{a},{b}")));
             }
+            "slope" => {
+                let min_deg = kw
+                    .get("min")
+                    .or_else(|| kw.get("min_deg"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing min_deg (e.g. slope(55, 90))"))?
+                    .as_num(&ctx)?;
+                let max_deg = kw
+                    .get("max")
+                    .or_else(|| kw.get("max_deg"))
+                    .or_else(|| pos.get(1))
+                    .ok_or_else(|| format!("{ctx}: missing max_deg (e.g. slope(55, 90))"))?
+                    .as_num(&ctx)?;
+                let sel_str = format!("slope({min_deg},{max_deg})");
+                FaceSelector::parse_simple(&sel_str).map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Str(sel_str));
+            }
+            "include" => {
+                let path = kw
+                    .get("path")
+                    .or_else(|| kw.get("file"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing file path (e.g. include(\"lib.sculta\"))"))?
+                    .as_str(&ctx)?
+                    .to_string();
+                if self.include_stack.len() >= MAX_INCLUDE_DEPTH {
+                    return Err(format!(
+                        "{ctx}: include depth exceeds limit ({MAX_INCLUDE_DEPTH})"
+                    ));
+                }
+                let (inc_src, canon_key, next_dir) = self
+                    .scene
+                    .load_include_text(&path, self.current_dir.as_deref())
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if self.include_stack.iter().any(|k| k == &canon_key) {
+                    return Err(format!("{ctx}: include cycle detected for '{path}'"));
+                }
+                let inc_toks: Arc<[(Tok, usize)]> = Arc::from(
+                    tokenize(&inc_src).map_err(|e| format!("{ctx}: in '{path}': {e}"))?,
+                );
+                self.include_stack.push(canon_key);
+                let saved_toks = std::mem::replace(&mut self.toks, inc_toks);
+                let saved_pos = std::mem::replace(&mut self.pos, 0);
+                let saved_dir = std::mem::replace(&mut self.current_dir, next_dir);
+                let run_res = self.run_stmts();
+                self.toks = saved_toks;
+                self.pos = saved_pos;
+                self.current_dir = saved_dir;
+                self.include_stack.pop();
+                run_res.map_err(|e| format!("{ctx}: in '{path}': {e}"))?;
+                return Ok(Val::Bool(true));
+            }
             "decal_anchor" | "anchor" if !matches!(pos.first(), Some(Val::Mesh(_))) => {
                 let part_opt = kw.get("part").map(|v| v.as_str(&ctx)).transpose()?;
                 let target_mesh = match part_opt {
@@ -3226,7 +3447,7 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
-            | "bake_color" | "remesh" | "bisect" | "pivot" => {
+            | "bake_color" | "remesh" | "bisect" | "imprint" | "pivot" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3528,8 +3749,25 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
-                sculta_core::primitives::make_loft_ext(&sections, segs, thickness, align, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let interp = if let Some(iv) = kw.get("interp").or_else(|| kw.get("interpolation")) {
+                    sculta_core::primitives::LoftInterp::parse(iv.as_str(&ctx)?)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    sculta_core::primitives::LoftInterp::Linear
+                };
+                let steps = if let Some(sv) = kw.get("steps").or_else(|| kw.get("subdivs")) {
+                    let s = whole_count(sv.as_num(&ctx)?, &ctx)?;
+                    warn_if_clamped(self.scene, "loft", "steps", s, 1, 64);
+                    s.clamp(1, 64)
+                } else if interp != sculta_core::primitives::LoftInterp::Linear {
+                    6
+                } else {
+                    1
+                };
+                sculta_core::primitives::make_loft_interp(
+                    &sections, segs, thickness, align, interp, steps, op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?
             }
             "sheet" => {
                 let rows_val = kw
@@ -5533,6 +5771,43 @@ impl<'a> Parser<'a> {
                 sculta_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))
             }
+            "imprint" => {
+                let src_val = kw
+                    .get("curves")
+                    .or_else(|| kw.get("curve"))
+                    .or_else(|| kw.get("profile"))
+                    .or_else(|| kw.get("text"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| {
+                        format!(
+                            "{ctx}: missing curve points [(x,y[,z]), ...] or text(...) mesh to imprint"
+                        )
+                    })?;
+                let explicit_closed = kw
+                    .get("closed")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?;
+                let curves = parse_imprint_curves(src_val, explicit_closed, &ctx)?;
+                let selector = if let Some(fv) = kw.get("faces").or_else(|| pos.get(1)) {
+                    let sel_s = fv.as_str(&ctx)?;
+                    Some(FaceSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?)
+                } else {
+                    None
+                };
+                let tag = kw
+                    .get("tag")
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("imprint");
+                sculta_core::ops::imprint_curves_on_faces(
+                    &mesh,
+                    &curves,
+                    selector.as_ref(),
+                    tag,
+                    op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))
+            }
             "group" => {
                 let path = kw
                     .get("path")
@@ -5672,16 +5947,125 @@ fn parse_decal_anchor_val(
         .map_err(|e| format!("{ctx}: {e}"))
 }
 
+fn parse_imprint_curves(
+    val: &Val,
+    explicit_closed: Option<bool>,
+    ctx: &str,
+) -> Result<Vec<sculta_core::ops::ImprintCurve>, String> {
+    use sculta_core::ops::ImprintCurve;
+    match val {
+        Val::Mesh(m) => {
+            let segs = sculta_core::ops::extract_mesh_imprint_segments(m)
+                .map_err(|e| format!("{ctx}: {e}"))?;
+            Ok(vec![ImprintCurve::Segments2D(segs)])
+        }
+        Val::List(items) => {
+            if items.is_empty() {
+                return Err(format!("{ctx}: empty curve list"));
+            }
+            // Detect single polyline (list of 2D/3D points) vs list of polylines.
+            let first_is_point = matches!(
+                items.first(),
+                Some(Val::List(pt)) if (pt.len() == 2 || pt.len() == 3) && pt.iter().all(|v| matches!(v, Val::Num(_)))
+            );
+            if first_is_point {
+                parse_single_imprint_polyline(items, explicit_closed, ctx).map(|c| vec![c])
+            } else {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Val::Mesh(m) => {
+                            let segs = sculta_core::ops::extract_mesh_imprint_segments(m)
+                                .map_err(|e| format!("{ctx}: {e}"))?;
+                            out.push(ImprintCurve::Segments2D(segs));
+                        }
+                        Val::List(sub) => {
+                            out.push(parse_single_imprint_polyline(sub, explicit_closed, ctx)?);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{ctx}: expected polyline [(x,y[,z]), ...], list of polylines, or mesh"
+                            ))
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        _ => Err(format!(
+            "{ctx}: expected polyline [(x,y[,z]), ...], list of polylines, or text(...) mesh"
+        )),
+    }
+}
+
+fn parse_single_imprint_polyline(
+    items: &[Val],
+    explicit_closed: Option<bool>,
+    ctx: &str,
+) -> Result<sculta_core::ops::ImprintCurve, String> {
+    use sculta_core::ops::ImprintCurve;
+    if items.len() < 2 {
+        return Err(format!("{ctx}: imprint polyline requires at least 2 points"));
+    }
+    let first_len = match &items[0] {
+        Val::List(pt) => pt.len(),
+        _ => return Err(format!("{ctx}: expected (x, y) or (x, y, z) point in polyline")),
+    };
+    if first_len == 3 {
+        let mut pts = Vec::with_capacity(items.len());
+        for it in items {
+            pts.push(it.as_vec3(ctx)?);
+        }
+        let auto_closed = pts.len() >= 3
+            && (pts.first().zip(pts.last()).is_some_and(|(a, b)| (*a - *b).len() < 1e-6));
+        let closed = explicit_closed.unwrap_or(auto_closed);
+        if closed && pts.len() >= 3 && (pts[0] - *pts.last().expect("non-empty")).len() < 1e-6 {
+            pts.pop();
+        }
+        Ok(ImprintCurve::Poly3D { pts, closed })
+    } else if first_len == 2 {
+        let mut pts = Vec::with_capacity(items.len());
+        for it in items {
+            let Val::List(pair) = it else {
+                return Err(format!("{ctx}: expected (x, y) point in 2D polyline"));
+            };
+            if pair.len() != 2 {
+                return Err(format!("{ctx}: expected 2 coordinates in 2D polyline point"));
+            }
+            pts.push((pair[0].as_num(ctx)?, pair[1].as_num(ctx)?));
+        }
+        let auto_closed = pts.len() >= 3
+            && (pts[0].0 - pts.last().expect("non-empty").0)
+                .hypot(pts[0].1 - pts.last().expect("non-empty").1)
+                < 1e-6;
+        let closed = explicit_closed.unwrap_or(auto_closed || pts.len() >= 3);
+        if closed
+            && pts.len() >= 3
+            && (pts[0].0 - pts.last().expect("non-empty").0)
+                .hypot(pts[0].1 - pts.last().expect("non-empty").1)
+                < 1e-6
+        {
+            pts.pop();
+        }
+        Ok(ImprintCurve::Poly2D { pts, closed })
+    } else {
+        Err(format!(
+            "{ctx}: expected (x, y) or (x, y, z) points, got tuple of length {first_len}"
+        ))
+    }
+}
+
 pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {
     crate::eval_script_typed(scene, crate::Dialect::Pipe, src).map(|_| ())
 }
 
 pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {
-    let toks = tokenize(src).map_err(crate::LangError::Message)?;
+    let toks: Arc<[(Tok, usize)]> = Arc::from(tokenize(src).map_err(crate::LangError::Message)?);
     let mut vars = HashMap::new();
     for (k, &v) in scene.scalars() {
         vars.insert(k.clone(), Val::Num(v));
     }
+    let initial_dir = scene.script_dir().map(std::path::Path::to_path_buf);
     let mut p = Parser {
         toks,
         pos: 0,
@@ -5691,6 +6075,8 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
+        current_dir: initial_dir,
+        include_stack: Vec::new(),
         scene,
         vars,
         macros: HashMap::new(),

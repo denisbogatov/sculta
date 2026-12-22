@@ -180,8 +180,8 @@ fn pipe_deform_refines_only_faces_that_cross_the_axis() {
 #[test]
 fn pipe_rejects_a_second_expression_on_the_same_line() {
     for (src, tok) in [
-        ("x = 5 [2]", "'['"),
-        ("def p(a) = (a, 0, 1)\nz = p(30)[2]", "'['"),
+        ("x = 5 (2)", "'('"),
+        ("x = 5 2", "number"),
         ("a = box(1,1,1) box(2,2,2)", "identifier 'box'"),
         ("box(1,1,1) sphere(1)", "identifier 'sphere'"),
     ] {
@@ -192,8 +192,19 @@ fn pipe_rejects_a_second_expression_on_the_same_line() {
         );
         assert!(e.lines().count() == 1, "one-line message expected: {e}");
     }
-    let e = pipe_err("a = box(1,1,1)\nz = (1, 2, 3)[2]");
-    assert!(e.starts_with("line 2:"), "{e}");
+    // Indexing non-lists (numbers, meshes) still fails cleanly with the line number.
+    let e_num = pipe_err("x = 5 [2]");
+    assert!(e_num.starts_with("line 1:") && e_num.contains("cannot index"), "{e_num}");
+    // Indexing tuples/lists (including macro returns) succeeds (#782).
+    let mut s_idx = Scene::new();
+    eval_script(
+        &mut s_idx,
+        Dialect::Pipe,
+        "def p(a) = (a, 0, 1)\nz = p(30)[2]\nw = (1, 2, 3)[2]",
+    )
+    .expect("tuple/list indexing");
+    assert_eq!(s_idx.scalars().get("z").copied(), Some(1.0));
+    assert_eq!(s_idx.scalars().get("w").copied(), Some(3.0));
 
     // A newline or ';' still separates statements, and a rejected line rolls back.
     let mut s = Scene::new();
@@ -1369,4 +1380,35 @@ a = sphere(12, segs=48) | add(cone(5, 0, 10) | rot(0, 90, 0) | move(13, 0, 0)) |
     assert_eq!(conv, 0, "crease=true should eliminate convex seam spikes (got {conv})");
     assert!(conc > 0, "seam crease loop should remain sharp");
     assert!(obs_creased.warnings.is_empty());
+}
+
+#[test]
+fn issue_838_839_pipe_bevel_all_and_top_rim_hole_warning() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let obs = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        r#"
+plate = extrude2d([(0,0),(4,0),(4,3),(0,3)], 0, 0.6, holes=[[(1,1),(1,2),(3,2),(3,1)]])
+a = plate | bevel(all, 0.02)
+b = plate | bevel(sharp, 0.02)
+c = plate | bevel(top_rim, 0.02)
+d = plate | bevel(between(top, sides), 0.02)
+"#,
+    )
+    .expect("eval holed plate bevels");
+    let va = obs.parts["a"].volume;
+    let vb = obs.parts["b"].volume;
+    assert!((va - vb).abs() < 1e-6, "bevel(all) vol={va} must match bevel(sharp) vol={vb}");
+    assert!(
+        obs.warnings
+            .iter()
+            .any(|w| w.contains("top_rim skipped 1 hole rim") && w.contains("between(top, sides)")),
+        "expected skipped-hole warning, got: {:?}",
+        obs.warnings
+    );
+    let vc = obs.parts["c"].volume;
+    let vd = obs.parts["d"].volume;
+    assert!(vd < vc, "between(top, sides) bevels both outer and hole rims");
 }

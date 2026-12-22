@@ -185,3 +185,62 @@ fn issue_808_cli_export_note_lists_omitted_parts_and_instances() {
     assert_eq!(code, 0, "{err}");
     assert!(!err.contains("NOTE:"), "instance-only scene already exports all instances: {err}");
 }
+
+#[test]
+fn issue_849_public_mesh_list_warns_even_when_empty_scene_export_fails() {
+    let out_obj = std::env::temp_dir().join(format!(
+        "sculta_issue_849_empty_list_{}.obj",
+        std::process::id()
+    ));
+    let script = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n";
+    let (code, err) = run_sculta(
+        &["eval", "--scene", "--out", out_obj.to_str().unwrap(), "-"],
+        script,
+    );
+    let _ = std::fs::remove_file(&out_obj);
+    assert_eq!(code, 1, "exporting a list-only scene should exit 1: {err}");
+    assert!(
+        err.contains("WARN:") && err.contains("holds a list of meshes") && err.contains("union([...])"),
+        "expected mesh-list warning before EmptyScene error, got:\n{err}"
+    );
+    assert!(
+        err.contains("scene has no parts to export"),
+        "expected EmptyScene error, got:\n{err}"
+    );
+
+    let out_json = Command::new(env!("CARGO_BIN_EXE_sculta"))
+        .args([
+            "eval",
+            "--scene",
+            "--json",
+            "--out",
+            out_obj.to_str().unwrap(),
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sculta");
+    {
+        let mut child = out_json;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid json error payload");
+        assert_eq!(json["ok"], false);
+        let warnings = json["warnings"].as_array().expect("warnings array in JSON error");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("holds a list of meshes"))),
+            "expected mesh-list warning in JSON error: {json}"
+        );
+    }
+}

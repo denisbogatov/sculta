@@ -739,6 +739,12 @@ pub unsafe extern "C" fn sculta_session_export_view_png_mode(
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    if is_scene != 0 && part_opt.is_some() {
+        return STATE.with(|st| {
+            st.borrow_mut()
+                .set_err("Choose 'part' or 'scene=true' for export, not both")
+        });
+    }
     // SAFETY: Caller upholds the `# Safety` contract for pointer/length pairs.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -811,6 +817,12 @@ pub unsafe extern "C" fn sculta_session_export_view_png_opts(
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    if is_scene != 0 && part_opt.is_some() {
+        return STATE.with(|st| {
+            st.borrow_mut()
+                .set_err("Choose 'part' or 'scene=true' for export, not both")
+        });
+    }
     // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
     let view = match unsafe { read_utf8(view_ptr, view_len) } {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),

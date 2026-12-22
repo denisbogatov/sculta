@@ -19,6 +19,8 @@ pub enum FaceSelector {
     Right,
     Sides,
     Normal { dir: Vec3, tol_deg: f64 },
+    /// Select faces whose angle from `+Z` (`acos(n.z)`) lies in `[min_deg, max_deg]`.
+    Slope { min_deg: f64, max_deg: f64 },
     Tag(String),
     Op(u32),
     MaxZ,
@@ -108,6 +110,32 @@ impl FaceSelector {
                             .parse::<f64>()
                             .map(|val| Self::CoordLt { axis: 'y', val })
                             .map_err(|e| e.to_string())
+                    } else if let Some(rest) = lower.strip_prefix("slope(").and_then(|r| r.strip_suffix(')')) {
+                        let parts: Vec<&str> = rest.split(',').collect();
+                        if parts.len() != 2 {
+                            return Err(format!(
+                                "slope selector expects slope(min_deg, max_deg), got '{s}'"
+                            ));
+                        }
+                        let min_deg: f64 = parts[0]
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid slope min_deg in '{s}'"))?;
+                        let max_deg: f64 = parts[1]
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid slope max_deg in '{s}'"))?;
+                        if !min_deg.is_finite()
+                            || !max_deg.is_finite()
+                            || min_deg < 0.0
+                            || max_deg > 180.0
+                            || min_deg > max_deg
+                        {
+                            return Err(format!(
+                                "slope(min_deg, max_deg) requires 0 <= min_deg <= max_deg <= 180 (got {min_deg}, {max_deg})"
+                            ));
+                        }
+                        Ok(Self::Slope { min_deg, max_deg })
                     } else {
                         // Fallback: treat bare identifier as a semantic tag
                         Ok(Self::Tag(s.to_string()))
@@ -140,6 +168,14 @@ impl FaceSelector {
                 let n = mesh.face_normal(fi);
                 let d = dir.normalized();
                 n.dot(d) >= tol_deg.to_radians().cos()
+            }
+            Self::Slope { min_deg, max_deg } => {
+                let n = mesh.face_normal(fi);
+                if n.len_sq() <= 1e-18 {
+                    return false;
+                }
+                let deg = n.z.clamp(-1.0, 1.0).acos().to_degrees();
+                deg >= *min_deg - 1e-9 && deg <= *max_deg + 1e-9
             }
             Self::Tag(t) => mesh.faces[fi].has_tag(t),
             Self::Op(id) => mesh.faces[fi].op_id == *id,
@@ -301,7 +337,9 @@ impl EdgeSelector {
             return false;
         }
         match self {
-            Self::All => true,
+            Self::All => {
+                faces.len() != 2 || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0
+            }
             Self::Vertical => {
                 if d.z.abs() <= 0.7 * len {
                     false
@@ -311,7 +349,11 @@ impl EdgeSelector {
                     true
                 }
             }
-            Self::Horizontal => d.z.abs() < 0.2 * len,
+            Self::Horizontal => {
+                d.z.abs() < 0.2 * len
+                    && (faces.len() != 2
+                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+            }
             Self::TopRim => {
                 (pu.z - bmax.z).abs() < eps
                     && (pv.z - bmax.z).abs() < eps

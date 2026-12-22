@@ -411,6 +411,7 @@ impl DecalAnchor {
         let sy_u = scale_vec(self.up).len().max(1e-12);
         let sz_n = scale_vec(self.normal).len().max(1e-12);
 
+        // Surface normal transforms by inverse-transpose (reflecting across negative axes).
         let n = self.normal.scaled_normal(s);
         let u_sc = scale_vec(self.up);
         let u_proj = u_sc - n * n.dot(u_sc);
@@ -1575,7 +1576,7 @@ impl PolyMesh {
             {
                 continue;
             }
-            let Some((verts, indices)) = crate::import::merge_quad_tris(
+            let Some((verts, indices)) = crate::import::merge_glb_quad_tris(
                 &self.verts,
                 None,
                 [a.verts[0], a.verts[1], a.verts[2]],
