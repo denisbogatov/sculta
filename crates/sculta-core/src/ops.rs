@@ -205,16 +205,12 @@ fn extrude_inward_pocket(
     Ok(out)
 }
 
-/// Inset each selected face by a uniform border `amount` wide (every edge offset inward by
-/// `amount` in the face plane), optionally offsetting the inner face along its normal by `depth`.
-/// Errors when the amount is not positive or does not fit the face.
-pub fn inset_faces(
+fn inset_selection(
     mesh: &PolyMesh,
     sel: &FaceSelector,
     amount: f64,
     depth: f64,
-    op_id: u32,
-) -> Result<PolyMesh, String> {
+) -> Result<Vec<usize>, String> {
     let selected: Vec<usize> = sel.select(mesh);
     if selected.is_empty() {
         return Err("inset: face selector matched 0 faces".into());
@@ -227,6 +223,49 @@ pub fn inset_faces(
     if !depth.is_finite() {
         return Err(format!("inset: depth must be finite (got {depth})"));
     }
+    Ok(selected)
+}
+
+/// Inset each selected polygon independently, including coplanar neighbors.
+/// Unlike [`inset_faces`], this keeps the directed source order. Each selected
+/// face is replaced in place by one rim quad per edge followed by its inner
+/// face. The inner face inherits the source lineage, material and tags.
+/// As with the single-face region kernel, callers provide corner attributes
+/// for the generated faces and check the resulting surface for intersections.
+pub fn inset_individual_faces(
+    mesh: &PolyMesh,
+    sel: &FaceSelector,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let selected: HashSet<_> = inset_selection(mesh, sel, amount, depth)?
+        .into_iter()
+        .collect();
+    let mut out = mesh.clone();
+    out.faces.clear();
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        if selected.contains(&fi) {
+            inset_single_face(mesh, &mut out, fi, amount, depth, op_id)?;
+        } else {
+            out.faces.push(face.clone());
+        }
+    }
+    out.compact_unused_verts();
+    Ok(out)
+}
+
+/// Inset each connected coplanar selection region by a uniform border `amount` wide (every edge offset inward by
+/// `amount` in the face plane), optionally offsetting the inner face along its normal by `depth`.
+/// Errors when the amount is not positive or does not fit the face.
+pub fn inset_faces(
+    mesh: &PolyMesh,
+    sel: &FaceSelector,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let selected = inset_selection(mesh, sel, amount, depth)?;
     let sel_set: HashSet<usize> = selected.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.verts = mesh.verts.clone();
