@@ -5108,6 +5108,92 @@ pub fn boolean_op(
     Ok(res)
 }
 
+/// Source polygon of a Boolean output face, indexed before triangulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooleanSource {
+    Base(usize),
+    Tool(usize),
+}
+
+/// Run the existing solid Boolean and recover the original face and UV chart
+/// for every output polygon. The operands may use overlapping lineage IDs.
+/// Refuse tool perturbations and corners outside their recorded source face.
+/// Unmapped input faces stay unmapped. Output order matches the source list.
+pub fn boolean_op_with_uvs(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Result<(PolyMesh, Vec<BooleanSource>), String> {
+    let mut left = a.clone();
+    let mut right = b.clone();
+    // Distinguish adjacent coplanar charts during the solver's cleanup.
+    for (i, face) in left.faces.iter_mut().chain(&mut right.faces).enumerate() {
+        if (!face.uvs.is_empty() && face.uvs.len() != face.verts.len())
+            || face.uvs.iter().flatten().any(|u| !u.is_finite())
+        {
+            return Err("boolean: invalid source UVs".into());
+        }
+        face.lineage = i as LineageId + 1;
+    }
+    let (mut out, nudges) =
+        with_tool_nudge_report(|| boolean_op(&left, &right, op, b_name, op_id))?;
+    if !nudges.is_empty() {
+        return Err("boolean: exact source mapping requires an unperturbed tool".into());
+    }
+    let tolerances = [a, b].map(|mesh| (1e-6 * mesh.aabb().size().len().max(1e-9)).powi(2));
+    let mut sources = Vec::with_capacity(out.faces.len());
+    let mut triangles = std::collections::HashMap::new();
+    for face in &mut out.faces {
+        let id = (face.lineage as usize)
+            .checked_sub(1)
+            .ok_or("boolean: missing source face")?;
+        let (mesh, i, source) = if id < a.faces.len() {
+            (a, id, BooleanSource::Base(id))
+        } else {
+            let j = id - a.faces.len();
+            (b, j, BooleanSource::Tool(j))
+        };
+        let original = mesh.faces.get(i).ok_or("boolean: unknown source face")?;
+        let tris = triangles
+            .entry(id)
+            .or_insert_with(|| mesh.triangulate_face_corners(i));
+        face.lineage = original.lineage;
+        face.uvs.clear();
+        for &v in &face.verts {
+            let p = out.verts[v];
+            let mut best = None;
+            for &corners in tris.iter() {
+                let t = corners.map(|k| mesh.verts[original.verts[k]]);
+                if let Some((distance, weights)) = crate::spatial::closest_barycentric_on_tri(p, &t)
+                {
+                    if best.as_ref().is_none_or(|&(d, _, _)| distance < d) {
+                        best = Some((distance, weights, corners));
+                    }
+                }
+            }
+            let (distance, w, corners) = best.ok_or("boolean: degenerate source polygon")?;
+            if !distance.is_finite() || distance > tolerances[usize::from(id >= a.faces.len())] {
+                return Err("boolean: corner outside source polygon".into());
+            }
+            if !original.uvs.is_empty() {
+                let uv = std::array::from_fn(|axis| {
+                    (0..3)
+                        .map(|k| w[k] * f64::from(original.uvs[corners[k]][axis]))
+                        .sum::<f64>() as f32
+                });
+                if !uv.iter().all(|v| v.is_finite()) {
+                    return Err("boolean: nonfinite UV sample".into());
+                }
+                face.uvs.push(uv);
+            }
+        }
+        sources.push(source);
+    }
+    Ok((out, sources))
+}
+
 /// Like [`boolean_op`], taking optional pre-verified certificates on immutable `a` and returning
 /// `(result, (si_certified, manifold_certified))` without hashing `result` up front.
 #[doc(hidden)]
