@@ -1,0 +1,139 @@
+//! Sharp surface grid for a single axis-aligned box (no volume allocation).
+
+use crate::math::Vec3;
+use crate::mesh::PolyMesh;
+use std::collections::HashMap;
+
+/// Geometry and ancestry only. Use `source_faces` to transfer face attributes
+/// and evaluate corner layers in each source rectangle's own parameterization.
+pub struct BoxGrid {
+    pub mesh: PolyMesh,
+    /// Input face index for each output quad, in output face order.
+    pub source_faces: Vec<usize>,
+}
+
+/// Remesh six outward-facing rectangular panels on a centred cubic lattice.
+///
+/// The longest dimension occupies `fill` of the lattice width (2^depth cells).
+/// A surface cell has a single dual point. Constrained coordinates lie on
+/// the exact box planes, and unconstrained ones lie halfway between samples.
+/// Vertices are shared across faces, including at ridges and corners.
+///
+/// Accepts depths 1 through 7 and 0 < fill < 1. Rejects ambiguous signs
+/// within 0.0001 cells of a sample plane. Input layers are never modified.
+/// Unlike voxel remeshing, this does not round edges or reconstruct other shapes.
+pub fn sharp_box_grid(
+    input: &PolyMesh,
+    depth: u8,
+    fill: f64,
+    op_id: u32,
+) -> Result<BoxGrid, String> {
+    if !(1..=7).contains(&depth) || !(0.0 < fill && fill < 1.0) {
+        return Err("box grid: expected depth 1..=7 and fill strictly between zero and one".into());
+    }
+    if input.verts.len() != 8
+        || input.faces.len() != 6
+        || input.verts.iter().any(|p| !p.is_finite())
+    {
+        return Err("box grid: expected eight finite corners and six faces".into());
+    }
+    let bounds = input.aabb();
+    let lower = bounds.min.to_array();
+    let upper = bounds.max.to_array();
+    let lengths = bounds.size().to_array();
+    let cell = lengths.into_iter().fold(0.0, f64::max) / (fill * f64::from(1u32 << depth));
+    if !(cell > 0.0 && cell.is_finite()) {
+        return Err("box grid: invalid cell width".into());
+    }
+
+    // Encode the input corners as three bits, independent of vertex numbering.
+    let mut codes = [0usize; 8];
+    let mut occupied = [false; 8];
+    for (code, vertex) in codes.iter_mut().zip(&input.verts) {
+        for (axis, x) in vertex.to_array().into_iter().enumerate() {
+            if x == upper[axis] {
+                *code |= 1 << axis;
+            } else if x != lower[axis] {
+                return Err("box grid: vertex is not a box corner".into());
+            }
+        }
+        if std::mem::replace(&mut occupied[*code], true) {
+            return Err("box grid: repeated corner".into());
+        }
+    }
+
+    let mid = bounds.center().to_array();
+    let mut ticks = Vec::with_capacity(3);
+    for axis in 0..3 {
+        let radius = lengths[axis] / (2.0 * cell);
+        if (radius - radius.round()).abs() < 1e-4 {
+            return Err("box grid: boundary too close to a lattice sample".into());
+        }
+        let count = radius.floor() as i32;
+        let mut line = vec![lower[axis]];
+        line.extend((-count..count).map(|k| mid[axis] + (k as f64 + 0.5) * cell));
+        line.push(upper[axis]);
+        if !line.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err("box grid: coordinates cannot resolve the requested spacing".into());
+        }
+        ticks.push(line);
+    }
+
+    let mut mesh = PolyMesh::new();
+    let mut source_faces = Vec::new();
+    let mut shared = HashMap::new();
+    let mut planes = [false; 6];
+    for (index, face) in input.faces.iter().enumerate() {
+        let [a, b, c, d]: [usize; 4] = face
+            .verts
+            .as_slice()
+            .try_into()
+            .map_err(|_| "box grid: expected quads")?;
+        if [a, b, c, d].iter().any(|&v| v >= 8) {
+            return Err("box grid: invalid corner index".into());
+        }
+        let [p, q, r, s] = [a, b, c, d].map(|i| codes[i]);
+        let du = p ^ q;
+        let dv = p ^ s;
+        if !du.is_power_of_two() || !dv.is_power_of_two() || du == dv || (r ^ s) != du {
+            return Err("box grid: invalid rectangle".into());
+        }
+        let axis = (7 ^ du ^ dv).trailing_zeros() as usize;
+        let side = (p >> axis) & 1;
+        // A cyclic pair of positive basis directions has positive normal.
+        // Each descending edge reverses its sign.
+        let cyclic = (du.trailing_zeros() + 1) % 3 == dv.trailing_zeros();
+        let positive = cyclic ^ (p & du != 0) ^ (p & dv != 0);
+        if positive != (side == 1) || std::mem::replace(&mut planes[2 * axis + side], true) {
+            return Err("box grid: duplicate or inward panel".into());
+        }
+
+        let mut key = [0usize; 3];
+        key[axis] = if side == 0 { 0 } else { ticks[axis].len() - 1 };
+        let mut axes = [(axis + 1) % 3, (axis + 2) % 3];
+        if side == 0 {
+            axes.reverse();
+        }
+        let [u, v] = axes;
+        for i in 1..ticks[u].len() {
+            for j in 1..ticks[v].len() {
+                let mut corners = [0; 4];
+                for (id, (x, y)) in
+                    corners
+                        .iter_mut()
+                        .zip([(i - 1, j - 1), (i, j - 1), (i, j), (i - 1, j)])
+                {
+                    key[u] = x;
+                    key[v] = y;
+                    *id = *shared.entry(key).or_insert_with(|| {
+                        let [x, y, z] = key;
+                        mesh.add_vert(Vec3::new(ticks[0][x], ticks[1][y], ticks[2][z]))
+                    });
+                }
+                mesh.add_face(corners, op_id, None);
+                source_faces.push(index);
+            }
+        }
+    }
+    Ok(BoxGrid { mesh, source_faces })
+}
