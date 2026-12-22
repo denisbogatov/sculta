@@ -2306,6 +2306,88 @@ impl PolyMesh {
         }
     }
 
+    /// Insert one shared midpoint per selected edge of a closed solid.
+    /// New vertices follow all original vertices in selection order. Each
+    /// incident face interpolates its own UVs and colors, retaining its
+    /// lineage, tags, material and surface. Does not split the faces.
+    ///
+    /// Single-cut semantics reference Blender Authors, bmo_subdivide.cc,
+    /// bmo_bisect_edges_exec (fbe6228777e7, GPL-2.0-or-later).
+    pub fn bisect_edges(&self, edges: &[[usize; 2]]) -> Result<Self, String> {
+        use crate::quad_ring::interpolate;
+
+        let n = self.verts.len();
+        if edges.is_empty()
+            || self.verts.iter().any(|v| !v.is_finite())
+            || self.faces.iter().any(|f| f.verts.iter().any(|&v| v >= n))
+            || !self.faces_have_distinct_verts(0)
+        {
+            return Err("bisect: invalid mesh or empty selection".into());
+        }
+        let before = crate::MeshInvariants::compute(self);
+        if !before.is_valid_solid() || before.degenerate_faces != 0 {
+            return Err("bisect: expected an oriented solid".into());
+        }
+        let mut out = self.clone();
+        let mut split = HashMap::new();
+        for &[a, b] in edges {
+            if a >= n || b >= n || a == b || split.contains_key(&edge_key(a, b)) {
+                return Err("bisect: invalid or repeated edge".into());
+            }
+            let p = self.verts[a] * 0.5 + self.verts[b] * 0.5;
+            if p == self.verts[a] || p == self.verts[b] {
+                return Err("bisect: collapsed midpoint".into());
+            }
+            split.insert(edge_key(a, b), (out.add_vert(p), 0usize));
+        }
+        for (id, face) in self.faces.iter().enumerate() {
+            let size = face.verts.len();
+            let child = &mut out.faces[id];
+            if (!face.uvs.is_empty() && face.uvs.len() != size)
+                || (!face.colors.is_empty() && face.colors.len() != size)
+                || face.uvs.iter().flatten().chain(face.colors.iter().flatten()).any(|x| !x.is_finite())
+            {
+                return Err("bisect: invalid corner data".into());
+            }
+            child.verts.clear();
+            child.uvs.clear();
+            child.colors.clear();
+            for (i, &v) in face.verts.iter().enumerate() {
+                let j = (i + 1) % size;
+                child.verts.push(v);
+                if let Some(&uv) = face.uvs.get(i) {
+                    child.uvs.push(uv);
+                }
+                if let Some(&color) = face.colors.get(i) {
+                    child.colors.push(color);
+                }
+                let Some((mid, uses)) = split.get_mut(&edge_key(v, face.verts[j])) else {
+                    continue;
+                };
+                if let Some(reference) = face.surface {
+                    let surface = self.surfaces.get(reference.id as usize)
+                        .ok_or("bisect: invalid surface reference")?;
+                    let d = surface.signed_distance(out.verts[*mid]);
+                    if !d.is_finite() || d.abs() > 1e-9 * self.face_area(id).sqrt() {
+                        return Err("bisect: midpoint off analytic surface".into());
+                    }
+                }
+                *uses += 1;
+                child.verts.push(*mid);
+                if !face.uvs.is_empty() {
+                    child.uvs.push(interpolate(&face.uvs, i, j, 0.5));
+                }
+                if !face.colors.is_empty() {
+                    child.colors.push(interpolate(&face.colors, i, j, 0.5));
+                }
+            }
+        }
+        if split.values().any(|&(_, count)| count != 2) {
+            return Err("bisect: expected two faces per selected edge".into());
+        }
+        Ok(out)
+    }
+
     /// Dissolve a short edge on a closed solid if one endpoint lies strictly
     /// inside a straight span shared by two polygons. Keep the opposite endpoint,
     /// face order, lineage and surviving corner data. Returns the new mesh and
