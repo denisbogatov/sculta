@@ -1087,6 +1087,24 @@ pub fn read_glb_parts(
         .collect())
 }
 
+/// Read named parts as in [`read_glb_parts`], keeping the emitted triangles
+/// instead of restoring quads from primitive extras. Useful for matching
+/// per-triangle corner data. Normal scene filtering and welding still apply.
+pub fn read_glb_triangle_parts(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+) -> Result<Vec<(String, PolyMesh)>, String> {
+    let parts = decode_glb_geometry(
+        bytes,
+        yup_override,
+        true,
+        None,
+        &mut GlbImportWarnings::default(),
+        false,
+    )?;
+    Ok(parts.into_iter().map(|(name, _, mesh)| (name, mesh)).collect())
+}
+
 /// Like [`read_glb_parts`], plus each part's group path: the names of its ancestor nodes joined
 /// with `/` (empty at the scene root; unnamed ancestors are skipped), as `Scene::set_part_group` takes it.
 pub fn read_glb_parts_with_groups(
@@ -1469,6 +1487,17 @@ pub(crate) fn read_glb_geometry(
     frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    decode_glb_geometry(bytes, yup_override, separate_parts, frames, warnings, true)
+}
+
+fn decode_glb_geometry(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+    separate_parts: bool,
+    frames: Option<&mut GroupFrames>,
+    warnings: &mut GlbImportWarnings,
+    restore_quads: bool,
+) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
     }
@@ -1525,6 +1554,7 @@ pub(crate) fn read_glb_geometry(
         separate_parts,
         frames,
         warnings,
+        restore_quads,
     )
 }
 
@@ -1570,6 +1600,7 @@ pub(crate) fn read_gltf_geometry(
         separate_parts,
         frames,
         warnings,
+        true,
     )
 }
 
@@ -1580,6 +1611,7 @@ fn read_gltf_document(
     separate_parts: bool,
     mut frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
+    restore_quads: bool,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     let buffers = sources.buffers;
     let base_dir = sources.base_dir;
@@ -2340,7 +2372,7 @@ fn read_gltf_document(
             }
 
             let mut quad_partner: Vec<usize> = Vec::new();
-            if mode == 4 {
+            if mode == 4 && restore_quads {
                 if let Some(qruns) = prim_extras
                     .and_then(|e| e.get("quad_tris"))
                     .and_then(Value::as_array)
