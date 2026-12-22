@@ -349,6 +349,8 @@ pub fn bevel_edges_with_warning(
 /// This uses the general polyhedral path even on a prism. Vertex indices
 /// are local to the input mesh and must be rebound after topology changes.
 /// Return any clamp or fallback warning alongside the validated mesh.
+/// Explicit pairs support 1..=1000 segments. Above 8 the operation must
+/// fit the face budget and pass validation at the requested resolution.
 pub fn bevel_edge_pairs(
     mesh: &PolyMesh,
     pairs: &[(usize, usize)],
@@ -469,8 +471,8 @@ fn prepare_bevel(
     if !width.is_finite() || width <= 0.0 {
         return Err(format!("bevel: width must be finite and > 0 (got {width})"));
     }
-    if pairs.is_empty() || !(1..=8).contains(&segments) {
-        return Err("bevel: expected selected edges and 1..=8 segments".into());
+    if pairs.is_empty() || !(1..=1000).contains(&segments) {
+        return Err("bevel: expected selected edges and 1..=1000 segments".into());
     }
     let mut edges: Vec<_> = pairs.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
     edges.sort_unstable();
@@ -2975,7 +2977,7 @@ impl FilletRails {
 }
 
 /// Multi-segment general polyhedral fillet wrapper: runs `bevel_general_polyhedron` at `segments`,
-/// automatically falling back to `segments = 1` if a tight non-convex junction pinches.
+/// retaining the one-segment fallback only for the original 1..=8 range.
 fn bevel_general_polyhedron_multi(
     mesh: &PolyMesh,
     selected_edges: &[(usize, usize)],
@@ -2989,22 +2991,28 @@ fn bevel_general_polyhedron_multi(
             bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, scale)?;
         return Ok((out, clamped, false));
     }
-    if let Ok((cand, clamped)) =
-        bevel_general_polyhedron(mesh, selected_edges, width, segments, op_id, scale)
-    {
-        let inv = MeshInvariants::compute(&cand);
-        if inv.watertight && inv.non_manifold_edges == 0 {
-            use crate::boolean::{
-                check_self_intersections, OverlapCheck, SELF_INTERSECTION_BUDGET,
-            };
-            let clean_self = check_self_intersections(&cand, SELF_INTERSECTION_BUDGET)
-                == OverlapCheck::Clear
-                || check_self_intersections(mesh, SELF_INTERSECTION_BUDGET)
-                    == OverlapCheck::Overlap;
-            if clean_self {
-                return Ok((cand, clamped, false));
+    match bevel_general_polyhedron(mesh, selected_edges, width, segments, op_id, scale) {
+        Ok((cand, clamped)) => {
+            let inv = MeshInvariants::compute(&cand);
+            if inv.watertight && inv.non_manifold_edges == 0 {
+                use crate::boolean::{
+                    check_self_intersections, OverlapCheck, SELF_INTERSECTION_BUDGET,
+                };
+                let clean_self = check_self_intersections(&cand, SELF_INTERSECTION_BUDGET)
+                    == OverlapCheck::Clear
+                    || (segments <= 8
+                        && check_self_intersections(mesh, SELF_INTERSECTION_BUDGET)
+                            == OverlapCheck::Overlap);
+                if clean_self {
+                    return Ok((cand, clamped, false));
+                }
+            }
+            if segments > 8 {
+                return Err("bevel: could not validate the requested fillet resolution".into());
             }
         }
+        Err(message) if segments > 8 => return Err(message),
+        Err(_) => {}
     }
     let (fallback, clamped) =
         bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id, scale)?;
@@ -3022,7 +3030,7 @@ fn bevel_general_polyhedron(
     op_id: u32,
     scale: &BevelScale,
 ) -> Result<(PolyMesh, Option<f64>), String> {
-    let segments = segments.clamp(1, 8);
+    debug_assert!((1..=1000).contains(&segments));
     let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
@@ -3487,6 +3495,29 @@ fn bevel_general_polyhedron(
         min_clamped_w = Some(min_clamped_w.map_or(clamped, |cur| cur.min(clamped)));
         for vi in 0..out.verts.len() {
             out.verts[vi] = out_orig_pos[vi] + out_disp[vi] * global_scale;
+        }
+    }
+
+    // Explicit high-resolution cuts need a preflight before rail and grid
+    // allocation. A triangle uses one patch, larger fans use one per side.
+    // Bound the resulting mesh by the core's existing file face budget.
+    if segments > 8 {
+        let patches = corner_polys.iter().fold(0usize, |total, (ring, _)| {
+            total.saturating_add(match ring.len() {
+                0..=2 => 0,
+                3 => 1,
+                n => n,
+            })
+        });
+        let faces = mesh
+            .faces
+            .len()
+            .saturating_add(selected_edges.len().saturating_mul(segments))
+            .saturating_add(patches.saturating_mul(segments * segments));
+        if faces > crate::formats::MAX_IMPORT_FACES {
+            return Err(format!(
+                "bevel: requested resolution exceeds face budget ({faces} faces)"
+            ));
         }
     }
 
