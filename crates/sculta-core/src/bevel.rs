@@ -567,32 +567,11 @@ impl Corner {
     }
 }
 
-/// Stitch an equal-offset unit grid to three oriented strip ends. Each rail
-/// includes both endpoints and follows the *patch* winding. The caller owns
-/// the temporary mesh, removes the old patch, and transfers corner attributes
-/// after stitching. The face order follows the input rails for stable binding.
-pub fn stitch_tri_corner(
-    mesh: &mut PolyMesh,
+fn corner_cycle<'a>(
+    mesh: &PolyMesh,
     vertex: Vec3,
-    rails: &[Vec<usize>],
-    shape: f32,
-    op_id: u32,
-    material: u16,
-) -> Result<(), String> {
-    stitch_corner(mesh, vertex, rails, None, shape, op_id, material)
-}
-
-/// Pass one source edge direction per rail to use mesh-space ADJ for a
-/// general angle, or None for the regular superellipsoid corner.
-pub fn stitch_corner(
-    mesh: &mut PolyMesh,
-    vertex: Vec3,
-    rails: &[Vec<usize>],
-    directions: Option<[Vec3; 3]>,
-    shape: f32,
-    op_id: u32,
-    material: u16,
-) -> Result<(), String> {
+    rails: &'a [Vec<usize>],
+) -> Result<([&'a Vec<usize>; 3], Vec3), String> {
     let [first, second, third] = rails else {
         return Err("bevel: expected three rails".into());
     };
@@ -626,8 +605,153 @@ pub fn stitch_corner(
     if !volume.is_finite() || volume.abs() <= 1e-12 * x.len() * y.len() * z.len() {
         return Err("bevel: singular corner basis".into());
     }
+    Ok((cycle, pivot))
+}
+
+/// Three equal-offset strip ends in patch winding, including both endpoints.
+/// The caller has already removed any temporary corner faces.
+pub struct InwardCorner<'a> {
+    pub vertex: Vec3,
+    pub rails: &'a [Vec<usize>],
+    pub op_id: u32,
+    pub material: u16,
+}
+
+/// Join inward square corners together without rescanning the mesh per corner.
+/// Only corresponding rail samples share indices. Existing corner layers
+/// stay on their own faces. Transfer attributes to new center triangles
+/// and compact unused vertices after all other index-based edits.
+///
+/// Reference: Blender Authors, make_cube_corner_square_in and
+/// build_square_in_vmesh in bmesh_bevel.cc (revision above).
+pub fn stitch_inward_corners(
+    mesh: &mut PolyMesh,
+    corners: &[InwardCorner<'_>],
+) -> Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+    if corners.is_empty() {
+        return Ok(());
+    }
+    let mut border = HashMap::new();
+    let mut aliases = HashMap::new();
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for corner in corners {
+        let (cycle, pivot) = corner_cycle(mesh, corner.vertex, corner.rails)?;
+        let n = cycle[0].len() - 1;
+        let half = n / 2;
+        let samples = profile(n as u16, 0.).ok_or("bevel: invalid square profile")?;
+        for (i, rail) in cycle.iter().enumerate() {
+            for pair in rail.windows(2) {
+                if border.insert(pair[1], (pair[0], false)).is_some() {
+                    return Err("bevel: overlapping corner rails".into());
+                }
+            }
+            let previous = cycle[(i + 2) % 3];
+            let start = mesh.verts[rail[0]];
+            for k in 1..=half {
+                if k * 2 == n {
+                    let center = cycle[0][half];
+                    if i == 0 {
+                        points.push((center, pivot));
+                    } else {
+                        aliases.insert(rail[k], center);
+                    }
+                } else {
+                    points.push((rail[k], pivot.lerp(start, samples[k].1)));
+                    aliases.insert(previous[n - k], rail[k]);
+                }
+            }
+        }
+        if n % 2 == 1 {
+            triangles.push((cycle.map(|r| r[half]), corner.op_id, corner.material));
+        }
+    }
+    let map = |v: usize| aliases.get(&v).copied().unwrap_or(v);
+    let mut seen = HashSet::new();
+    for face in &mesh.faces {
+        seen.clear();
+        for (k, &v) in face.verts.iter().enumerate() {
+            if !border.contains_key(&v) {
+                continue;
+            }
+            if !seen.insert(map(v)) {
+                return Err("bevel: collapsed strip face".into());
+            }
+            let w = face.verts[(k + 1) % face.verts.len()];
+            if border.get(&w).is_some_and(|&(next, _)| next == v) {
+                return Err("bevel: boundary already filled or reversed".into());
+            }
+            if let Some((next, covered)) = border.get_mut(&v) {
+                if w == *next && std::mem::replace(covered, true) {
+                    return Err("bevel: duplicate boundary edge".into());
+                }
+            }
+        }
+    }
+    if border.values().any(|&(_, covered)| !covered) {
+        return Err("bevel: missing inward strip boundary".into());
+    }
+    for (id, p) in points {
+        mesh.verts[id] = p;
+    }
+    for face in &mut mesh.faces {
+        for v in &mut face.verts {
+            *v = map(*v);
+        }
+    }
+    for ([a, b, c], op, mat) in triangles {
+        let id = mesh.add_face(smallvec::smallvec![a, b, c], op, Some("bevel_corner"));
+        mesh.faces[id].mat_id = mat;
+    }
+    Ok(())
+}
+
+/// Stitch an equal-offset unit grid to three oriented strip ends. Each rail
+/// includes both endpoints and follows the *patch* winding. The caller owns
+/// the temporary mesh, removes the old patch, and transfers corner attributes
+/// after stitching. The face order follows the input rails for stable binding.
+/// Shape zero welds the strips. Compact unused vertices after all joins.
+pub fn stitch_tri_corner(
+    mesh: &mut PolyMesh,
+    vertex: Vec3,
+    rails: &[Vec<usize>],
+    shape: f32,
+    op_id: u32,
+    material: u16,
+) -> Result<(), String> {
+    stitch_corner(mesh, vertex, rails, None, shape, op_id, material)
+}
+
+/// Pass one source edge direction per rail to use mesh-space ADJ for a
+/// general angle, or None for the regular superellipsoid corner.
+pub fn stitch_corner(
+    mesh: &mut PolyMesh,
+    vertex: Vec3,
+    rails: &[Vec<usize>],
+    directions: Option<[Vec3; 3]>,
+    shape: f32,
+    op_id: u32,
+    material: u16,
+) -> Result<(), String> {
+    if shape == 0. && directions.is_none() {
+        return stitch_inward_corners(
+            mesh,
+            &[InwardCorner {
+                vertex,
+                rails,
+                op_id,
+                material,
+            }],
+        );
+    }
+    let (cycle, pivot) = corner_cycle(mesh, vertex, rails)?;
+    let n = cycle[0].len() - 1;
+    let mut ids: Vec<_> = cycle.iter().flat_map(|r| r[..n].iter().copied()).collect();
+    let [a, b, c] = cycle.map(|r| mesh.verts[r[0]]);
+    let [x, y, z] = [a, b, c].map(|p| p - pivot);
     let mut patch = if let Some(mut axes) = directions {
-        if first[n] != second[0] {
+        if cycle[1][0] != rails[1][0] {
             axes.swap(1, 2);
         }
         adj_corner(
@@ -682,7 +806,7 @@ pub fn regular_tri_corner(mesh: &PolyMesh, vertex: usize) -> bool {
 pub fn regular_tri_corner_profile(mesh: &PolyMesh, vertex: usize, shape: f32) -> bool {
     use std::f64::consts::FRAC_PI_4;
     let tolerance = match exponent(shape) {
-        None | Some(0.) => return false,
+        None => return false,
         Some(p) if p.is_infinite() => FRAC_PI_4 / 4.,
         _ => FRAC_PI_4,
     };
