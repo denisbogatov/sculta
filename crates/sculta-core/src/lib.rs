@@ -21,6 +21,7 @@ pub(crate) mod codecs;
 pub mod convert;
 pub mod curves;
 pub mod deform;
+pub mod edge_split;
 pub mod export;
 pub mod export_opts;
 pub mod features;
