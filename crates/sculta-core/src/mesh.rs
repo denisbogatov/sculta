@@ -1520,6 +1520,59 @@ impl PolyMesh {
         d.acos()
     }
 
+    /// Return simultaneous uniform Laplacian updates in selection order.
+    /// A factor of 1 moves to the mean of distinct edge neighbors, 0.5 to
+    /// the mean of incident edge midpoints. Negative factors extrapolate.
+    /// Unselected neighbors contribute at their original positions. Isolated
+    /// vertices stay fixed. The caller must validate the deformed surface.
+    pub fn smoothed_positions(
+        &self,
+        selection: &[usize],
+        factor: f64,
+    ) -> Result<Vec<Vec3>, String> {
+        if !factor.is_finite() {
+            return Err("expected a finite smoothing factor".into());
+        }
+        let mut slots = HashMap::new();
+        for (i, &v) in selection.iter().enumerate() {
+            if v >= self.verts.len() || slots.insert(v, i).is_some() {
+                return Err("expected distinct vertex indices in range".into());
+            }
+        }
+        let mut neighbors = vec![Vec::new(); selection.len()];
+        for (u, v) in self.build_adjacency().edge_faces.into_keys() {
+            for (p, q) in [(u, v), (v, u)] {
+                if let Some(&slot) = slots.get(&p) {
+                    neighbors[slot].push(q);
+                }
+            }
+        }
+        selection
+            .iter()
+            .zip(neighbors)
+            .map(|(&v, mut ring)| {
+                let p = self.verts[v];
+                if !p.is_finite() {
+                    return Err("invalid selected vertex".into());
+                }
+                if ring.is_empty() {
+                    return Ok(p);
+                }
+                // The adjacency map is unordered. Sum in vertex order for replay.
+                ring.sort_unstable();
+                let mut sum = Vec3::ZERO;
+                for &q in &ring {
+                    sum = sum + *self.verts.get(q).ok_or("invalid edge endpoint")?;
+                }
+                let point = p + (sum / ring.len() as f64 - p) * factor;
+                if !point.is_finite() {
+                    return Err("non-finite smoothed position".into());
+                }
+                Ok(point)
+            })
+            .collect()
+    }
+
     /// Plan disjoint triangle joins within a face selection. The threshold is
     /// exclusive, in radians. A smaller dihedral wins, then a longer diagonal,
     /// then the ordered vertex pair. No mesh or lineage is modified.
