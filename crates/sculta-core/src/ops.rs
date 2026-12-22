@@ -644,7 +644,7 @@ pub fn bevel_edge_pairs_clamped(
 
 /// Explicit superellipse profile on selected edge pairs, with optional common
 /// clearance. Returns an error instead of reducing the segment count. Requires
-/// three-face endpoints, isolated four-face terminals, or fully selected
+/// three-face endpoints, isolated higher-valence terminals, or fully selected
 /// larger fans with non-square profiles for segmented cuts. Transfer face-corner
 /// layers after construction. The original faces precede strips in sorted edge
 /// order, then junctions in source vertex order.
@@ -3159,7 +3159,7 @@ fn bevel_general_polyhedron(
     let mut out_sec_nrm: Vec<Vec3> = Vec::new();
     let mut linear_rails: HashSet<(usize, usize)> = HashSet::new();
     let mut corner_polys: Vec<(SmallVec<[usize; 4]>, u16)> = Vec::new();
-    let mut fan_roots = HashMap::new();
+    let mut terminal_cuts = HashMap::new();
     let mut min_clamped_w: Option<f64> = None;
 
     let mut add_out_vert = |orig: Vec3, disp: Vec3, sec_nrm: Vec3| -> usize {
@@ -3323,14 +3323,10 @@ fn bevel_general_polyhedron(
                 let f_cap = fan[(s + 2) % 3].0;
                 linear_rails.insert(edge_key(vr, vl));
                 face_corner_map.insert((f_cap, vi), smallvec![vr, vl]);
-            } else if let (4, Some(shape)) = (d, scale.profile) {
+            } else if let (4.., Some(shape)) = (d, scale.profile) {
                 // Blender Authors (GPL-2.0-or-later), fbe6228777e7
-                // build_boundary_terminal_edge and bevel_build_trifan.
-                // Keep both support cuts straight. Only the selected
-                // edge traverses the sampled profile.
-                let first = fan[(s + 2) % d];
-                let last = fan[(s + 3) % d];
-                let ray = mesh.verts[first.2] - p;
+                // build_boundary_terminal_edge, bevel_build_trifan and
+                // bevel_build_poly. Only the selected edge has a profile.
                 // Our prev-to-next walk is clockwise. The reference's
                 // offset_l_spec uses the preceding leg in CCW order.
                 let distance = if scale.slide.is_some() {
@@ -3339,11 +3335,19 @@ fn bevel_general_polyhedron(
                     width * scale.ratio(vi, w_sel)
                 };
                 let factor = if shape < 0.25 { 2.0_f64.sqrt() } else { 1.0 };
-                let step = LegSlide::Absolute(distance * factor).along(ray)?;
-                let root = add_out_vert(p, step, Vec3::ZERO);
-                fan_roots.insert(vi, root);
-                face_corner_map.insert((first.0, vi), smallvec![vr, root]);
-                face_corner_map.insert((last.0, vi), smallvec![root, vl]);
+                let slide = LegSlide::Absolute(distance * factor);
+                let mut cuts = Vec::with_capacity(d - 3);
+                let mut prev = vr;
+                for k in 2..d - 1 {
+                    let (fi, _, w) = fan[(s + k) % d];
+                    let step = slide.along(mesh.verts[w] - p)?;
+                    let cut = add_out_vert(p, step, Vec3::ZERO);
+                    face_corner_map.insert((fi, vi), smallvec![prev, cut]);
+                    cuts.push(cut);
+                    prev = cut;
+                }
+                face_corner_map.insert((fan[(s + d - 1) % d].0, vi), smallvec![prev, vl]);
+                terminal_cuts.insert(vi, cuts);
             } else {
                 let vm = add_out_vert(p, Vec3::ZERO, Vec3::ZERO);
                 let start_cap = (s + 2) % d;
@@ -3623,7 +3627,9 @@ fn bevel_general_polyhedron(
             .faces
             .len()
             .saturating_add(selected_edges.len().saturating_mul(segments))
-            .saturating_add(fan_roots.len().saturating_mul(segments))
+            .saturating_add(
+                terminal_cuts.values().map(|cuts| if cuts.len() == 1 { segments } else { 1 }).sum(),
+            )
             .saturating_add(patches.saturating_mul(match scale.profile {
                 Some(0.) => segments % 2,
                 Some(_) => 3 * (segments / 2) * segments.div_ceil(2) + segments % 2,
@@ -3653,7 +3659,7 @@ fn bevel_general_polyhedron(
         let mut new_fv: SmallVec<[usize; 4]> = SmallVec::with_capacity(f.verts.len() + segments);
         for &v in &f.verts {
             if let Some(nvs) = face_corner_map.get(&(fi, v)) {
-                if segments > 1 && nvs.len() == 2 && nvs[0] != nvs[1] && !fan_roots.contains_key(&v) {
+                if segments > 1 && nvs.len() == 2 && nvs[0] != nvs[1] && !terminal_cuts.contains_key(&v) {
                     let (chain, _, _) =
                         rails.rail(nvs[0], nvs[1], &mut out.verts, &mut out_sec_nrm);
                     for nvi in chain {
@@ -3792,9 +3798,9 @@ fn bevel_general_polyhedron(
                 .map(|(_, w)| (mesh.verts[*w] - origin).normalized())
                 .collect();
             let paths: Vec<_> = ends.into_iter().map(|(r, _)| r).collect();
-            if v_inc[v].len() != 3 && !fan_roots.contains_key(&v) {
+            if v_inc[v].len() != 3 && !terminal_cuts.contains_key(&v) {
                 if paths.len() < 4 || paths.len() != v_inc[v].len() || shape == 0. || shape >= 0.95 {
-                    return Err("bevel: larger fans require all edges and a non-square profile".into());
+                    return Err("bevel: select one edge or a complete non-square fan at this vertex".into());
                 }
                 crate::bevel::stitch_fan(&mut out, origin, &paths, &axes, shape, op_id, mat)?;
                 continue;
@@ -3849,9 +3855,19 @@ fn bevel_general_polyhedron(
                 let (x, y) = samples[k];
                 out.verts[rail[k]] = origin + a * (1. - x) + b * (1. - y);
             }
-            if let Some(&root) = fan_roots.get(&v) {
-                for pair in rail.windows(2) {
-                    let fi = out.add_face(smallvec![root, pair[0], pair[1]], op_id, Some("bevel_corner"));
+            if let Some(cuts) = terminal_cuts.get(&v) {
+                if let [root] = cuts.as_slice() {
+                    for pair in rail.windows(2) {
+                        let tri = smallvec![*root, pair[0], pair[1]];
+                        let fi = out.add_face(tri, op_id, Some("bevel_corner"));
+                        out.faces[fi].mat_id = mat;
+                    }
+                } else {
+                    // Reverse the straight support boundary against the
+                    // trimmed faces. Preserve the single polygon for editing.
+                    let ring: SmallVec<[usize; 4]> =
+                        rail.iter().chain(cuts.iter().rev()).copied().collect();
+                    let fi = out.add_face(ring, op_id, Some("bevel_corner"));
                     out.faces[fi].mat_id = mat;
                 }
             }
