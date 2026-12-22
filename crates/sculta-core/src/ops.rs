@@ -663,10 +663,269 @@ pub fn bevel_edge_pairs_clamped(
     Ok((out, BevelAmounts { requested, contact, applied }))
 }
 
+/// Source chart chosen for a vertex bevel cap crossing a corner-layer seam.
+pub struct VertexCapLayers {
+    pub face: usize,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
+}
+
+/// Corner continuity and source face ranks shared by all cuts on one mesh.
+/// Faces are treated as unselected. Coordinates use the kernel's Z-up frame.
+pub struct VertexCapCharts<'a> {
+    mesh: &'a PolyMesh,
+    components: Vec<usize>,
+    centers: Vec<Vec3>,
+    sectors: Vec<Vec<(usize, usize)>>,
+    seams: HashSet<usize>,
+}
+
+// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc:
+// math_layer_info_init, choose_rep_face, frep_for_center_poly, bevel_build_poly.
+impl<'a> VertexCapCharts<'a> {
+    pub fn new(mesh: &'a PolyMesh) -> Result<Self, String> {
+        let n = mesh.faces.len();
+        let mut neighbors = vec![Vec::new(); n];
+        let mut centers = Vec::with_capacity(n);
+        let mut sectors = vec![Vec::new(); mesh.verts.len()];
+        let mut seams = HashSet::new();
+        let mut directed = HashMap::<(usize, usize), (usize, usize)>::new();
+        let mut has_uv = false;
+        for (i, face) in mesh.faces.iter().enumerate() {
+            let m = face.verts.len();
+            if m < 3
+                || (!face.uvs.is_empty() && face.uvs.len() != m)
+                || (!face.colors.is_empty() && face.colors.len() != m)
+            {
+                return Err("bevel: invalid source face layers".into());
+            }
+            has_uv |= !face.uvs.is_empty();
+            let mut low = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut high = low * -1.0;
+            for (k, &v) in face.verts.iter().enumerate() {
+                let p = *mesh.verts.get(v).ok_or("bevel: invalid vertex index")?;
+                if !p.is_finite() {
+                    return Err("bevel: invalid vertex position".into());
+                }
+                low = low.min(p);
+                high = high.max(p);
+                sectors[v].push((i, k));
+                let next = (k + 1) % m;
+                let w = face.verts[next];
+                if directed.insert((v, w), (i, k)).is_some() {
+                    return Err("bevel: ambiguous chart connectivity".into());
+                }
+                if let Some(&(j, l)) = directed.get(&(w, v)) {
+                    let other = &mesh.faces[j];
+                    let equal = |a, b| {
+                        face.uvs.get(a) == other.uvs.get(b)
+                            && face.colors.get(a) == other.colors.get(b)
+                    };
+                    if equal(k, (l + 1) % other.verts.len()) && equal(next, l) {
+                        neighbors[i].push(j);
+                        neighbors[j].push(i);
+                    } else {
+                        seams.extend([v, w]);
+                    }
+                }
+            }
+            centers.push((low + high) * 0.5);
+        }
+        let mut components = vec![0; n];
+        if has_uv && !seams.is_empty() {
+            let ids: Vec<_> = (0..n).collect();
+            let groups = crate::uv::split_connected_components(&ids, &neighbors);
+            for (id, group) in groups.iter().enumerate() {
+                for &i in group {
+                    components[i] = id;
+                }
+            }
+            if groups.len() > 1 {
+                let top = (0..n)
+                    .min_by(|&a, &b| centers[b].z.total_cmp(&centers[a].z))
+                    .unwrap();
+                let bottom = (0..n)
+                    .min_by(|&a, &b| centers[a].z.total_cmp(&centers[b].z))
+                    .unwrap();
+                let separate = components[top] != components[bottom];
+                for (i, j) in [(0, top), (1, bottom)] {
+                    if i == 1 && !separate {
+                        break;
+                    }
+                    let (a, b) = (components[i], components[j]);
+                    for c in &mut components {
+                        if *c == a {
+                            *c = b;
+                        } else if *c == b {
+                            *c = a;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            mesh,
+            components,
+            centers,
+            sectors,
+            seams,
+        })
+    }
+
+    /// Return None for a continuous fan, where each cut can keep its own corner.
+    /// Otherwise use a single original face for the complete ordered cap.
+    pub fn project(&self, v: usize, cuts: &[Vec3]) -> Result<Option<VertexCapLayers>, String> {
+        let fan = self.sectors.get(v).ok_or("bevel: invalid cap vertex")?;
+        if cuts.len() != fan.len() || cuts.len() < 3 || cuts.iter().any(|p| !p.is_finite()) {
+            return Err("bevel: invalid cap boundary".into());
+        }
+        if !self.seams.contains(&v) {
+            return Ok(None);
+        }
+        let rank = |i: usize| {
+            let p = self.centers[i];
+            (
+                self.components[i],
+                self.mesh.faces[i].mat_id,
+                p.z,
+                p.x,
+                p.y,
+                i,
+            )
+        };
+        let mut winners = HashMap::new();
+        for &(i, k) in fan {
+            let q = &self.mesh.faces[i].verts;
+            for j in [(k + 1) % q.len(), (k + q.len() - 1) % q.len()] {
+                let entry = winners.entry(q[j]).or_insert((i, k));
+                if rank(i) < rank(entry.0) {
+                    *entry = (i, k);
+                }
+            }
+        }
+        let mut candidates: Vec<_> = winners.into_values().collect();
+        candidates.sort_unstable_by(|a, b| {
+            rank(a.0)
+                .partial_cmp(&rank(b.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates.dedup();
+        let mut fallback = None;
+        for (i, k) in candidates {
+            let face = &self.mesh.faces[i];
+            let normal = self.mesh.face_normal(i);
+            let origin = self.mesh.verts[v];
+            let q: Vec<_> = face
+                .verts
+                .iter()
+                .map(|&id| self.mesh.verts[id] - origin)
+                .collect();
+            let a = q[(k + 1) % q.len()];
+            let b = q[(k + q.len() - 1) % q.len()];
+            let x = a.normalized();
+            let y = normal.cross(x).normalized();
+            if y.len_sq() < 0.5 || b.len_sq() == 0.0 {
+                return Err("bevel: degenerate chart frame".into());
+            }
+            let plane = |p: Vec3| (p.dot(x), p.dot(y));
+            let polygon: Vec<_> = q.iter().copied().map(plane).collect();
+            let mut projected = Vec::with_capacity(cuts.len());
+            for &cut in cuts {
+                let p = cut - origin;
+                let xy = plane(p);
+                if point_in_poly_2d(xy, &polygon) {
+                    projected.push(xy);
+                } else {
+                    let closest = |d: Vec3| d * (d.dot(p) / d.len_sq()).clamp(0.0, 1.0);
+                    let u = closest(a);
+                    let w = closest(b);
+                    projected.push(plane(if (p - u).len_sq() < (p - w).len_sq() {
+                        u
+                    } else {
+                        w
+                    }));
+                }
+            }
+            let good = face.uvs.is_empty() || poly_area_2d(&projected).abs() >= 1e-4;
+            if !good && fallback.is_some() {
+                continue;
+            }
+            let mut layers = VertexCapLayers {
+                face: i,
+                uvs: Vec::new(),
+                colors: Vec::new(),
+            };
+            for p in projected {
+                let weights = cap_weights(&polygon, p)?;
+                if !face.uvs.is_empty() {
+                    layers.uvs.push(cap_sample(&face.uvs, &weights));
+                }
+                if !face.colors.is_empty() {
+                    layers.colors.push(cap_sample(&face.colors, &weights));
+                }
+            }
+            if good {
+                return Ok(Some(layers));
+            }
+            fallback = Some(layers);
+        }
+        Ok(fallback)
+    }
+}
+
+// Mean value coordinates on a projected polygon, including exact boundary
+// cases. See BM_loop_interp_from_face and interp_weights_poly_v2 (same revision).
+fn cap_weights(q: &[(f64, f64)], p: (f64, f64)) -> Result<Vec<f64>, String> {
+    let d: Vec<_> = q.iter().map(|&(x, y)| (x - p.0, y - p.1)).collect();
+    let r: Vec<_> = d.iter().map(|&(x, y)| x.hypot(y)).collect();
+    let eps = 16.0 * f64::from(f32::EPSILON) * r.iter().copied().fold(0.0, f64::max);
+    let mut weights = vec![0.0; q.len()];
+    let mut half = Vec::with_capacity(q.len());
+    for i in 0..q.len() {
+        let j = (i + 1) % q.len();
+        if r[i] <= eps {
+            weights[i] = 1.0;
+            return Ok(weights);
+        }
+        let cross = d[i].0 * d[j].1 - d[i].1 * d[j].0;
+        let dot = d[i].0 * d[j].0 + d[i].1 * d[j].1;
+        if dot <= 0.0 && cross.abs() <= eps * (r[i] + r[j]) {
+            weights[i] = r[j] / (r[i] + r[j]);
+            weights[j] = 1.0 - weights[i];
+            return Ok(weights);
+        }
+        half.push(if dot < 0.0 {
+            (r[i] * r[j] - dot) / cross
+        } else {
+            cross / (r[i] * r[j] + dot)
+        });
+    }
+    for i in 0..q.len() {
+        weights[i] = (half[(i + q.len() - 1) % q.len()] + half[i]) / r[i];
+    }
+    let sum: f64 = weights.iter().sum();
+    if !sum.is_finite() || sum == 0.0 {
+        return Err("bevel: undefined cap interpolation".into());
+    }
+    for w in &mut weights {
+        *w /= sum;
+    }
+    Ok(weights)
+}
+
+fn cap_sample<const N: usize>(data: &[[f32; N]], weights: &[f64]) -> [f32; N] {
+    std::array::from_fn(|k| {
+        data.iter()
+            .zip(weights)
+            .map(|(x, w)| f64::from(x[k]) * w)
+            .sum::<f64>() as f32
+    })
+}
+
 /// Single-segment vertex bevel on a closed solid. The original faces keep their
 /// order and lineage. One cap per selected vertex follows in selection order.
-/// Face corners interpolate independently across seams. Cap attributes come
-/// from the outgoing side of each cut, material from the first incident face.
+/// Trims retain their own face charts. A cap at a seam uses a single donor
+/// for material and corner layers. Continuous fans retain the original mapping.
 /// Supply a relative clearance in (0, 1) to limit the entire selection, or
 /// None to reject a cut that would reach an endpoint or another cut.
 pub fn bevel_vertices(
@@ -803,6 +1062,9 @@ pub fn bevel_vertices(
         }
         out.faces[fi] = trim;
     }
+    let charts = mesh.faces.iter().any(|f| !f.uvs.is_empty() || !f.colors.is_empty())
+        .then(|| VertexCapCharts::new(mesh))
+        .transpose()?;
     for &v in vertices {
         let ring = &rings[&v];
         let mut w = *ring.keys().min_by_key(|&&w| cuts[&(v, w)]).unwrap();
@@ -835,6 +1097,14 @@ pub fn bevel_vertices(
             || (!colors.is_empty() && colors.len() != ring.len())
         {
             return Err("bevel: disconnected fan or incomplete cap attributes".into());
+        }
+        if let Some(charts) = &charts {
+            let cuts: Vec<_> = loop_ids.iter().map(|&id| out.verts[id]).collect();
+            if let Some(chart) = charts.project(v, &cuts)? {
+                donor = chart.face;
+                uv = chart.uvs;
+                colors = chart.colors;
+            }
         }
         let cap = out.add_face(loop_ids, op_id, Some("bevel_corner"));
         out.faces[cap].mat_id = mesh.faces[donor].mat_id;

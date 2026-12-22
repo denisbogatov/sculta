@@ -92,7 +92,7 @@ struct Chart {
 }
 
 /// Split a face list into face-edge-connected components so no UV chart ever has disconnected islands.
-fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let set: HashSet<usize> = faces.iter().copied().collect();
     let mut seen: HashSet<usize> = HashSet::with_capacity(faces.len());
     let mut comps = Vec::new();
