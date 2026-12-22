@@ -644,10 +644,10 @@ pub fn bevel_edge_pairs_clamped(
 
 /// Explicit superellipse profile on selected edge pairs, with optional common
 /// clearance. Returns an error instead of reducing the segment count. Requires
-/// three-face endpoints, isolated higher-valence terminals, or fully selected
-/// larger fans with non-square profiles for segmented cuts. Transfer face-corner
-/// layers after construction. The original faces precede strips in sorted edge
-/// order, then junctions in source vertex order.
+/// a single terminal edge or at most one intervening spoke between successive
+/// selected edges. Higher-valence ADJ grids require non-square profiles.
+/// Transfer face-corner layers after construction. The original faces precede
+/// strips in sorted edge order, then junctions in source vertex order.
 #[allow(clippy::too_many_arguments)]
 pub fn bevel_edge_pairs_profiled(
     mesh: &PolyMesh,
@@ -3413,6 +3413,8 @@ fn bevel_general_polyhedron(
             // offset_meet and offset_on_edge_between. Solve the two offset
             // line constraints in one face, or average the two distances
             // along the single unselected spoke between the selected edges.
+            let measured = scale.limited || !scale.ratios.is_empty()
+                || (scale.profile.is_some() && d > 3 && m < d);
             let dir_scale = if let Some(slide) = scale.slide {
                 let displacement = match sec_indices.len() {
                     1 => {
@@ -3429,7 +3431,7 @@ fn bevel_general_polyhedron(
                     _ => return Err("bevel: slide crosses multiple intermediate edges".into()),
                 };
                 displacement / width
-            } else if (scale.limited || !scale.ratios.is_empty()) && sec_indices.len() == 1 {
+            } else if measured && sec_indices.len() == 1 {
                 let m_in = u_in.cross(n_first).normalized();
                 let m_out = n_first.cross(u_out).normalized();
                 let sine = u_in.dot(m_out);
@@ -3441,7 +3443,7 @@ fn bevel_general_polyhedron(
                 } else {
                     m_in * r_in + u_in * ((r_out - r_in * m_in.dot(m_out)) / sine)
                 }
-            } else if (scale.limited || !scale.ratios.is_empty()) && sec_indices.len() == 2 {
+            } else if measured && sec_indices.len() == 2 {
                 let spoke = (mesh.verts[first_rec.2] - p).normalized();
                 let a = spoke.cross(u_in).len();
                 let b = spoke.cross(u_out).len();
@@ -3449,7 +3451,7 @@ fn bevel_general_polyhedron(
                     return Err("bevel: degenerate intermediate edge".into());
                 }
                 spoke * (0.5 * (r_in / a + r_out / b))
-            } else if scale.limited || !scale.ratios.is_empty() {
+            } else if measured {
                 return Err("bevel: measured corner spans multiple intermediate edges".into());
             } else if all_coplanar {
                 let n_s = sec_nrm;
@@ -3798,12 +3800,18 @@ fn bevel_general_polyhedron(
                 .map(|(_, w)| (mesh.verts[*w] - origin).normalized())
                 .collect();
             let paths: Vec<_> = ends.into_iter().map(|(r, _)| r).collect();
-            if v_inc[v].len() != 3 && !terminal_cuts.contains_key(&v) {
-                if paths.len() < 4 || paths.len() != v_inc[v].len() || shape == 0. || shape >= 0.95 {
-                    return Err("bevel: select one edge or a complete non-square fan at this vertex".into());
+            // One intervening spoke is already represented by its sector
+            // cut. Two selected rails weld below. Larger cycles use one
+            // boundary per selected edge, not per source face.
+            if v_inc[v].len() > 3 && paths.len() >= 3 {
+                if shape == 0. || shape >= 0.95 {
+                    return Err("bevel: higher-valence grids require a non-square profile".into());
                 }
                 crate::bevel::stitch_fan(&mut out, origin, &paths, &axes, shape, op_id, mat)?;
                 continue;
+            }
+            if v_inc[v].len() < 3 || (v_inc[v].len() > 3 && paths.len() == 1 && !terminal_cuts.contains_key(&v)) {
+                return Err("bevel: missing terminal supports".into());
             }
             if paths.len() == 3 {
                 let turns: Vec<_> = v_inc[v]
