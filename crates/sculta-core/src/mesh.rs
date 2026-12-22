@@ -1520,6 +1520,93 @@ impl PolyMesh {
         d.acos()
     }
 
+    /// Unfold one outward extrusion wall across the attached cap edge.
+    ///
+    /// Supply cap UVs in loop order. The wall must be a quad ordered as in
+    /// ops::extrude_faces (base edge, then reversed cap edge). Each wall uses
+    /// its own seam and extrapolates the chart from the widest support triangle
+    /// on the planar convex cap. UVs may extend outside the unit square.
+    /// No mesh data is modified. A constant chart stays constant.
+    pub fn extrusion_wall_uvs(
+        &self,
+        cap: usize,
+        wall: usize,
+        chart: &[[f32; 2]],
+    ) -> Result<[[f32; 2]; 4], String> {
+        let ring = &self.faces.get(cap).ok_or("missing cap")?.verts;
+        let side = &self.faces.get(wall).ok_or("missing wall")?.verts;
+        let &[a, b, d, c] = side.as_slice() else {
+            return Err("expected a quad wall".into());
+        };
+        if cap == wall
+            || ring.len() < 3
+            || chart.len() != ring.len()
+            || chart.iter().flatten().any(|x| !x.is_finite())
+            || ring
+                .iter()
+                .chain(side.iter())
+                .any(|&v| v >= self.verts.len() || !self.verts[v].is_finite())
+            || a == b
+            || ring.contains(&a)
+            || ring.contains(&b)
+            || ring
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != ring.len()
+        {
+            return Err("invalid cap, wall or UV corners".into());
+        }
+        let i = ring.iter().position(|&v| v == c).ok_or("no cap edge")?;
+        let j = (i + 1) % ring.len();
+        if ring[j] != d {
+            return Err("wall must reverse the shared edge".into());
+        }
+        let p = self.verts[c];
+        let edge = self.verts[d] - p;
+        let length = edge.len();
+        if !length.is_finite() || length <= 0. {
+            return Err("invalid shared edge".into());
+        }
+        let tangent = edge / length;
+        let mut support = None;
+        let mut height = 0.;
+        for (k, &v) in ring.iter().enumerate() {
+            if k == i || k == j {
+                continue;
+            }
+            let r = self.verts[v] - p;
+            let h = r.cross(tangent).len();
+            if h > height {
+                support = Some((k, r.dot(tangent) / length));
+                height = h;
+            }
+        }
+        let (k, t) = support.ok_or("flat cap triangle")?;
+        let uv = |idx: usize| chart[idx].map(f64::from);
+        let [u, v] = uv(i);
+        let du = uv(j)[0] - u;
+        let dv = uv(j)[1] - v;
+        let su = uv(k)[0] - u - t * du;
+        let sv = uv(k)[1] - v - t * dv;
+        let constant = chart.iter().all(|q| *q == chart[i]);
+        if !height.is_finite() || !t.is_finite() || (!constant && du * sv == dv * su) {
+            return Err("singular cap chart".into());
+        }
+        let project = |id: usize| -> Result<[f32; 2], String> {
+            let r = self.verts[id] - p;
+            let x = r.dot(tangent) / length;
+            let y = r.cross(tangent).len() / height;
+            let pair = [(u + x * du - y * su) as f32, (v + x * dv - y * sv) as f32];
+            if y <= 0. || !x.is_finite() || !y.is_finite() || pair.iter().any(|a| !a.is_finite()) {
+                return Err("invalid wall projection".into());
+            }
+            Ok(pair)
+        };
+        Ok([project(a)?, project(b)?, chart[j], chart[i]])
+    }
+
     /// Project one polygon toward its original plane, returning points in corner order.
     /// The caller validates the affected surface before applying the result.
     /// Factor is in [0, 1]. Distances up to 1e-5 mesh units are left unchanged.
