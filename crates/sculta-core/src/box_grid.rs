@@ -31,12 +31,7 @@ pub fn sharp_box_grid(
     if !(1..=7).contains(&depth) || !(0.0 < fill && fill < 1.0) {
         return Err("box grid: expected depth 1..=7 and fill strictly between zero and one".into());
     }
-    if input.verts.len() != 8
-        || input.faces.len() != 6
-        || input.verts.iter().any(|p| !p.is_finite())
-    {
-        return Err("box grid: expected eight finite corners and six faces".into());
-    }
+    let panels = box_panels(input)?;
     let bounds = input.aabb();
     let lower = bounds.min.to_array();
     let upper = bounds.max.to_array();
@@ -44,22 +39,6 @@ pub fn sharp_box_grid(
     let cell = lengths.into_iter().fold(0.0, f64::max) / (fill * f64::from(1u32 << depth));
     if !(cell > 0.0 && cell.is_finite()) {
         return Err("box grid: invalid cell width".into());
-    }
-
-    // Encode the input corners as three bits, independent of vertex numbering.
-    let mut codes = [0usize; 8];
-    let mut occupied = [false; 8];
-    for (code, vertex) in codes.iter_mut().zip(&input.verts) {
-        for (axis, x) in vertex.to_array().into_iter().enumerate() {
-            if x == upper[axis] {
-                *code |= 1 << axis;
-            } else if x != lower[axis] {
-                return Err("box grid: vertex is not a box corner".into());
-            }
-        }
-        if std::mem::replace(&mut occupied[*code], true) {
-            return Err("box grid: repeated corner".into());
-        }
     }
 
     let mid = bounds.center().to_array();
@@ -82,32 +61,7 @@ pub fn sharp_box_grid(
     let mut mesh = PolyMesh::new();
     let mut source_faces = Vec::new();
     let mut shared = HashMap::new();
-    let mut planes = [false; 6];
-    for (index, face) in input.faces.iter().enumerate() {
-        let [a, b, c, d]: [usize; 4] = face
-            .verts
-            .as_slice()
-            .try_into()
-            .map_err(|_| "box grid: expected quads")?;
-        if [a, b, c, d].iter().any(|&v| v >= 8) {
-            return Err("box grid: invalid corner index".into());
-        }
-        let [p, q, r, s] = [a, b, c, d].map(|i| codes[i]);
-        let du = p ^ q;
-        let dv = p ^ s;
-        if !du.is_power_of_two() || !dv.is_power_of_two() || du == dv || (r ^ s) != du {
-            return Err("box grid: invalid rectangle".into());
-        }
-        let axis = (7 ^ du ^ dv).trailing_zeros() as usize;
-        let side = (p >> axis) & 1;
-        // A cyclic pair of positive basis directions has positive normal.
-        // Each descending edge reverses its sign.
-        let cyclic = (du.trailing_zeros() + 1) % 3 == dv.trailing_zeros();
-        let positive = cyclic ^ (p & du != 0) ^ (p & dv != 0);
-        if positive != (side == 1) || std::mem::replace(&mut planes[2 * axis + side], true) {
-            return Err("box grid: duplicate or inward panel".into());
-        }
-
+    for (index, (axis, side)) in panels.into_iter().enumerate() {
         let mut key = [0usize; 3];
         key[axis] = if side == 0 { 0 } else { ticks[axis].len() - 1 };
         let mut axes = [(axis + 1) % 3, (axis + 2) % 3];
@@ -133,6 +87,132 @@ pub fn sharp_box_grid(
                 mesh.add_face(corners, op_id, None);
                 source_faces.push(index);
             }
+        }
+    }
+    Ok(BoxGrid { mesh, source_faces })
+}
+
+fn box_panels(input: &PolyMesh) -> Result<Vec<(usize, usize)>, String> {
+    if input.verts.len() != 8
+        || input.faces.len() != 6
+        || input.verts.iter().any(|p| !p.is_finite())
+    {
+        return Err("box grid: expected eight finite corners and six faces".into());
+    }
+    let bounds = input.aabb();
+    let lower = bounds.min.to_array();
+    let upper = bounds.max.to_array();
+    // Encode the input corners as three bits, independent of vertex numbering.
+    let mut codes = [0usize; 8];
+    let mut occupied = [false; 8];
+    for (code, vertex) in codes.iter_mut().zip(&input.verts) {
+        for (axis, x) in vertex.to_array().into_iter().enumerate() {
+            if x == upper[axis] {
+                *code |= 1 << axis;
+            } else if x != lower[axis] {
+                return Err("box grid: vertex is not a box corner".into());
+            }
+        }
+        if std::mem::replace(&mut occupied[*code], true) {
+            return Err("box grid: repeated corner".into());
+        }
+    }
+
+    let mut result = Vec::with_capacity(6);
+    let mut planes = [false; 6];
+    for face in &input.faces {
+        let [a, b, c, d]: [usize; 4] = face
+            .verts
+            .as_slice()
+            .try_into()
+            .map_err(|_| "box grid: expected quads")?;
+        if [a, b, c, d].iter().any(|&v| v >= 8) {
+            return Err("box grid: invalid corner index".into());
+        }
+        let [p, q, r, s] = [a, b, c, d].map(|i| codes[i]);
+        let du = p ^ q;
+        let dv = p ^ s;
+        if !du.is_power_of_two() || !dv.is_power_of_two() || du == dv || (r ^ s) != du {
+            return Err("box grid: invalid rectangle".into());
+        }
+        let axis = (7 ^ du ^ dv).trailing_zeros() as usize;
+        let side = (p >> axis) & 1;
+        // A cyclic pair of positive basis directions has positive normal.
+        // Each descending edge reverses its sign.
+        let cyclic = (du.trailing_zeros() + 1) % 3 == dv.trailing_zeros();
+        let positive = cyclic ^ (p & du != 0) ^ (p & dv != 0);
+        if positive != (side == 1) || std::mem::replace(&mut planes[2 * axis + side], true) {
+            return Err("box grid: duplicate or inward panel".into());
+        }
+
+        result.push((axis, side));
+    }
+    Ok(result)
+}
+
+/// Build a closed frame along all twelve edges of an axis-aligned box.
+///
+/// `width` is the full inset span across a shared edge when the adjacent
+/// panels are unfolded. The two ridge points at each box corner are also
+/// `width` apart, along the unit body diagonal. Each directed panel edge
+/// creates two quads, inner then outer, in input face and corner order.
+/// Use `source_faces` to assign materials. No corner layers are synthesized.
+///
+/// Requires six outward quads and a positive width below every side length.
+/// Input vertex labels and cyclic face starts are arbitrary.
+pub fn box_frame(input: &PolyMesh, width: f64, op_id: u32) -> Result<BoxGrid, String> {
+    let panels = box_panels(input)?;
+    let bounds = input.aabb();
+    let spans = bounds.size().to_array();
+    if !(width > 0.0 && spans.iter().all(|&s| s.is_finite() && width < s)) {
+        return Err("box frame: width must be positive and smaller than each dimension".into());
+    }
+    let half = width * 0.5;
+    let outward = |v: usize| {
+        let p = input.verts[v];
+        let sign = |x, lo| if x == lo { -1.0 } else { 1.0 };
+        Vec3::new(
+            sign(p.x, bounds.min.x),
+            sign(p.y, bounds.min.y),
+            sign(p.z, bounds.min.z),
+        )
+    };
+    let mut mesh = PolyMesh::new();
+    for (panel, &(axis, _)) in input.faces.iter().zip(&panels) {
+        for &v in &panel.verts {
+            let mut delta = outward(v).to_array();
+            delta[axis] = 0.0;
+            let [x, y, z] = delta;
+            mesh.add_vert(input.verts[v] - Vec3::new(x, y, z) * half);
+        }
+    }
+    let inner = mesh.verts.len();
+    let outer = inner + input.verts.len();
+    for offset in [-half, half] {
+        for (v, &corner) in input.verts.iter().enumerate() {
+            let ridge = corner + outward(v).normalized() * offset;
+            if !ridge.is_finite()
+                || ridge.x == corner.x
+                || ridge.y == corner.y
+                || ridge.z == corner.z
+            {
+                return Err("box frame: cannot resolve ridge at this scale".into());
+            }
+            mesh.add_vert(ridge);
+        }
+    }
+    let mut source_faces = Vec::with_capacity(48);
+    for (index, panel) in input.faces.iter().enumerate() {
+        for edge in 0..4 {
+            let next = (edge + 1) % 4;
+            let (a, b) = (4 * index + edge, 4 * index + next);
+            let (u, v) = (panel.verts[edge], panel.verts[next]);
+            if mesh.verts[a] == mesh.verts[b] {
+                return Err("box frame: inset collapses at this scale".into());
+            }
+            mesh.add_face([a, b, inner + v, inner + u], op_id, None);
+            mesh.add_face([b, a, outer + u, outer + v], op_id, None);
+            source_faces.extend([index; 2]);
         }
     }
     Ok(BoxGrid { mesh, source_faces })
