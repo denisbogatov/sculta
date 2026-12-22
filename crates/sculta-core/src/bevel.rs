@@ -229,9 +229,13 @@ fn fullness(n: usize, shape: f32) -> Option<f64> {
         0., 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647,
     ];
     let power = exponent(shape)?;
-    if power == 0. || !power.is_finite() {
+    if !power.is_finite() {
+        // Outward square vertex profiles retrace the same cut edges.
         return None;
     }
+    // A vertex-only inward square has distinct boundary controls.
+    // Keep the signed regression at shape zero (adj_vmesh), unlike
+    // the shared rail indices of a regular three-edge inward weld.
     Some(if power == 1. {
         0.
     } else if power == 2. && n <= CIRCLE.len() {
@@ -293,7 +297,12 @@ pub fn adj_corner(
         return None;
     }
     let n = usize::from(segments);
-    if exponent(shape)?.is_infinite() {
+    let power = exponent(shape)?;
+    if power == 0. {
+        // Coincident arms require the indexed inward stitch.
+        return None;
+    }
+    if power.is_infinite() {
         let [x, y, z] = rails.map(|r| r.1);
         let volume = x.dot(y.cross(z));
         if n % 2 != 0 || !volume.is_finite() || volume.abs() <= 1e-12 * x.len() * y.len() * z.len()
