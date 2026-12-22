@@ -1308,6 +1308,16 @@ pub struct VertexCapLayers {
     pub colors: Vec<[f32; 4]>,
 }
 
+/// One generated loop and the original corner supplying its UV chart.
+/// Use the same output vertex index on both sides of a welded rail.
+#[derive(Clone, Copy, Debug)]
+pub struct BevelUvCorner {
+    pub vertex: usize,
+    pub source_vertex: usize,
+    pub source_face: usize,
+    pub uv: [f32; 2],
+}
+
 /// Source faces ordered across an edge profile. The split is the first
 /// segment owned by the second face. Indices start at zero.
 pub struct BevelStrip {
@@ -1535,6 +1545,76 @@ impl<'a> VertexCapCharts<'a> {
                     .iter()
                     .filter_map(|&(s, p)| samples[s].colors.get(p).copied())
                     .collect(),
+            })
+            .collect())
+    }
+
+    /// Average generated loop UVs in input order within each original UV
+    /// island at a vertex. Include all contributing loops, including trims.
+    /// No output vertex may refer to two different source vertices.
+    ///
+    /// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc
+    /// UVVertBucket and bevel_merge_uvs, BKE_mesh_mapping.hh STD_UV_CONNECT_LIMIT.
+    pub fn merge_corner_uvs(&self, loops: &[BevelUvCorner]) -> Result<Vec<[f32; 2]>, String> {
+        let mut charts = HashMap::new();
+        let mut origins = HashMap::new();
+        let mut groups = HashMap::new();
+        let mut keys = Vec::with_capacity(loops.len());
+        for corner in loops {
+            let v = corner.source_vertex;
+            if origins
+                .insert(corner.vertex, v)
+                .is_some_and(|prior| prior != v)
+            {
+                return Err("bevel: conflicting corner origins".into());
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = charts.entry(v) {
+                let mut buckets: Vec<Vec<[f32; 2]>> = Vec::new();
+                let mut ids = HashMap::new();
+                for &(i, k) in self.sectors.get(v).ok_or("bevel: invalid corner origin")? {
+                    let Some(&uv) = self.mesh.faces[i].uvs.get(k) else {
+                        continue;
+                    };
+                    if !uv.iter().all(|x| x.is_finite()) {
+                        return Err("bevel: invalid source UV".into());
+                    }
+                    let id = buckets
+                        .iter()
+                        .position(|bucket| {
+                            bucket.iter().any(|p| {
+                                (uv[0] - p[0]).abs() <= 0.0001 && (uv[1] - p[1]).abs() <= 0.0001
+                            })
+                        })
+                        .unwrap_or(buckets.len());
+                    if id == buckets.len() {
+                        buckets.push(Vec::new());
+                    }
+                    buckets[id].push(uv);
+                    if ids.insert(i, id).is_some() {
+                        return Err("bevel: repeated source corner".into());
+                    }
+                }
+                entry.insert(ids);
+            }
+            let &id = charts[&v]
+                .get(&corner.source_face)
+                .ok_or("bevel: missing corner UV")?;
+            let key = (corner.vertex, id);
+            keys.push(key);
+            let (sum, count) = groups.entry(key).or_insert(([0.0_f32; 2], 0usize));
+            sum[0] += corner.uv[0];
+            sum[1] += corner.uv[1];
+            if !sum.iter().all(|x| x.is_finite()) {
+                return Err("bevel: invalid UV sum".into());
+            }
+            *count += 1;
+        }
+        Ok(keys
+            .into_iter()
+            .map(|key| {
+                let (sum, count) = groups[&key];
+                let weight = 1.0 / count as f32;
+                [sum[0] * weight, sum[1] * weight]
             })
             .collect())
     }
