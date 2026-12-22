@@ -201,3 +201,142 @@ pub fn cut_quad_ring(
         edges,
     })
 }
+
+/// Motion of one closed cross section along straight, parallel rails.
+#[derive(Clone, Copy, Debug)]
+pub enum LoopMotion {
+    /// Signed fraction toward the lower (negative) or upper (positive) station.
+    Slide(f64),
+    /// Fraction toward the midpoint of the two neighbouring sections.
+    Even(f64),
+}
+
+/// Resolve an unordered selection of edges to a sorted vertex mask and a
+/// common displacement. No vertex or corner data is mutated. Callers must
+/// check storage precision and any analytic constraints before committing.
+///
+/// The selected edges must form one simple, regular loop between two rings
+/// of quads. All three cross sections must agree exactly on the two axes
+/// transverse to `axis` (0 = X, 1 = Y, 2 = Z). Returns an error on no motion.
+///
+/// Reference semantics for the straight two-span case: Blender Authors,
+/// GPL-2.0-or-later, fbe6228777e7, applyEdgeSlide and
+/// bmo_space_edge_loops_evenly_exec. Direction here is axis-relative.
+pub fn axial_loop_move(
+    mesh: &PolyMesh,
+    edges: &[[usize; 2]],
+    axis: usize,
+    motion: LoopMotion,
+) -> Result<(Vec<usize>, crate::math::Vec3), String> {
+    use std::collections::BTreeMap;
+
+    let factor = match motion {
+        LoopMotion::Slide(t) if t.abs() < 1.0 => t.abs(),
+        LoopMotion::Even(t) if t <= 1.0 => t,
+        _ => return Err("loop move: invalid fraction".into()),
+    };
+    if axis > 2 || factor <= 0.0 || edges.len() < 3 {
+        return Err("loop move: expected an axis, nonzero fraction and closed loop".into());
+    }
+    let mut links = BTreeMap::<usize, Vec<usize>>::new();
+    let adjacency = mesh.build_adjacency();
+    for &[a, b] in edges {
+        let owners = adjacency
+            .edge_faces
+            .get(&edge_key(a, b))
+            .ok_or("loop move: missing edge")?;
+        if a >= mesh.verts.len()
+            || b >= mesh.verts.len()
+            || owners.len() != 2
+            || adjacency.directed_counts.get(&(a, b)) != Some(&1)
+            || adjacency.directed_counts.get(&(b, a)) != Some(&1)
+            || owners.iter().any(|&i| mesh.faces[i].verts.len() != 4)
+        {
+            return Err("loop move: expected interior quad edges".into());
+        }
+        for (u, v) in [(a, b), (b, a)] {
+            let at = links.entry(u).or_default();
+            if at.len() >= 2 || at.contains(&v) {
+                return Err("loop move: branched or repeated edge".into());
+            }
+            at.push(v);
+        }
+    }
+    if links.len() != edges.len() {
+        return Err("loop move: open selection".into());
+    }
+    // Degree two everywhere. Walk one cycle to exclude disjoint loops.
+    let [mut prev, mut cur] = edges[0];
+    for _ in 1..edges.len() {
+        if cur == edges[0][0] {
+            return Err("loop move: multiple loops".into());
+        }
+        let pair = &links[&cur];
+        let next = if pair[0] == prev { pair[1] } else { pair[0] };
+        prev = cur;
+        cur = next;
+    }
+    let mut rails = BTreeMap::<usize, Vec<usize>>::new();
+    for (&(a, b), owners) in &adjacency.edge_faces {
+        for (u, v) in [(a, b), (b, a)] {
+            if let Some(pair) = links.get(&u) {
+                if pair.contains(&v) {
+                    continue;
+                }
+                if links.contains_key(&v)
+                    || v >= mesh.verts.len()
+                    || owners.len() != 2
+                    || adjacency.directed_counts.get(&(u, v)) != Some(&1)
+                    || adjacency.directed_counts.get(&(v, u)) != Some(&1)
+                {
+                    return Err("loop move: invalid rail".into());
+                }
+                rails.entry(u).or_default().push(v);
+            }
+        }
+    }
+    let mut stations = None;
+    for (&v, pair) in &links {
+        let [a, b] = rails.get(&v).map(Vec::as_slice).unwrap_or_default() else {
+            return Err("loop move: expected two rails per vertex".into());
+        };
+        let owners = &adjacency.edge_faces[&edge_key(v, pair[0])];
+        if owners
+            .iter()
+            .any(|&i| mesh.faces[i].verts.contains(&pair[1]))
+        {
+            return Err("loop move: selection turns across a face".into());
+        }
+        let point = mesh.verts[v].to_array();
+        let mut ends = [0.; 2];
+        for (end, &id) in ends.iter_mut().zip([a, b]) {
+            let p = mesh.verts[id].to_array();
+            if !p.iter().all(|x| x.is_finite()) || (0..3).any(|k| k != axis && p[k] != point[k]) {
+                return Err("loop move: expected axis-aligned rails".into());
+            }
+            *end = p[axis];
+        }
+        ends.sort_by(f64::total_cmp);
+        let row = [ends[0], point[axis], ends[1]];
+        if !(row[0] < row[1] && row[1] < row[2]) || stations.is_some_and(|s| s != row) {
+            return Err("loop move: inconsistent stations".into());
+        }
+        stations = Some(row);
+    }
+    let [lo, at, hi] = stations.ok_or("loop move: empty loop")?;
+    let goal = match motion {
+        LoopMotion::Slide(t) if t < 0. => lo,
+        LoopMotion::Slide(_) => hi,
+        LoopMotion::Even(_) => lo * 0.5 + hi * 0.5,
+    };
+    let mut delta = [0.; 3];
+    delta[axis] = (goal - at) * factor;
+    let moved = at + delta[axis];
+    if !(lo < moved && moved < hi) || moved == at {
+        return Err("loop move: collapsed rail or no displacement".into());
+    }
+    Ok((
+        links.into_keys().collect(),
+        crate::math::Vec3::from_array(delta),
+    ))
+}
