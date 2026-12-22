@@ -1329,6 +1329,12 @@ pub struct BevelStrip {
 }
 
 impl BevelStrip {
+    fn snap(&self, p: Vec3) -> Vec3 {
+        let axis = self.edge[1] - self.edge[0];
+        let t = (p - self.edge[0]).dot(axis) / axis.len_sq();
+        self.edge[0] + axis * t.clamp(0.0, 1.0)
+    }
+
     pub fn donor(&self, segment: usize) -> Option<usize> {
         (segment < self.segments).then(|| self.faces[usize::from(segment >= self.split)])
     }
@@ -1551,7 +1557,6 @@ impl<'a> VertexCapCharts<'a> {
         {
             return Err("bevel: incomplete strip layers".into());
         }
-        let axis = strip.edge[1] - strip.edge[0];
         let mut points = [Vec::new(), Vec::new()];
         let mut ids = Vec::with_capacity(n * 4);
         for (k, quad) in quads.iter().enumerate() {
@@ -1563,8 +1568,7 @@ impl<'a> VertexCapCharts<'a> {
                 ids.push((side, row.len()));
                 let border = k + usize::from(next) == strip.split;
                 row.push(if border && (strip.seam || n % 2 == 0) {
-                    let t = (p - strip.edge[0]).dot(axis) / axis.len_sq();
-                    strip.edge[0] + axis * t.clamp(0.0, 1.0)
+                    strip.snap(p)
                 } else {
                     p
                 });
@@ -1589,6 +1593,171 @@ impl<'a> VertexCapCharts<'a> {
                     .collect(),
             })
             .collect())
+    }
+
+    /// Sample a full edge-bevel ADJ fan before UV averaging. Supply source
+    /// neighbors in emitted sector order, then all generated face loops in
+    /// append_grid order. Partial fans and collapsed inward grids need other
+    /// boundary data. The face donor is the first loop's source.
+    ///
+    /// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc:
+    /// bevel_build_rings, snap_edges_for_vmesh_vert, snap_edge_for_center_vmesh_vert.
+    pub fn junction_samples(
+        &self,
+        v: usize,
+        neighbors: &[usize],
+        n: usize,
+        grid: &[Vec<Vec3>],
+    ) -> Result<Vec<VertexCapLayers>, String> {
+        let sides = neighbors.len();
+        if !(2..=1000).contains(&n) || sides < 3 || self.sectors.get(v).map(Vec::len) != Some(sides)
+        {
+            return Err("bevel: expected a full profile junction".into());
+        }
+        let h = n / 2;
+        let odd = n % 2;
+        let sector = h * (h + odd);
+        if sides.checked_mul(sector).and_then(|k| k.checked_add(odd)) != Some(grid.len())
+            || grid.iter().enumerate().any(|(i, q)| {
+                q.len() != if i == sides * sector { sides } else { 4 }
+                    || q.iter().any(|p| !p.is_finite())
+            })
+        {
+            return Err("bevel: incomplete junction loops".into());
+        }
+        // Each patch boundary runs opposite to the strip around v.
+        let rails: Vec<_> = neighbors
+            .iter()
+            .map(|&w| self.edge_strip(w, v, n))
+            .collect::<Result<_, _>>()?;
+        let starts: HashMap<_, _> = rails
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.faces[0], i))
+            .collect();
+        if starts.len() != sides {
+            return Err("bevel: repeated junction rail".into());
+        }
+        let mut cycle = Vec::new();
+        let mut i = 0;
+        for _ in 0..sides {
+            cycle.push(i);
+            i = *starts
+                .get(&rails[i].faces[1])
+                .ok_or("bevel: open junction")?;
+            if i == 0 {
+                break;
+            }
+        }
+        if i != 0 || cycle.len() != sides {
+            return Err("bevel: disconnected junction".into());
+        }
+        let boundary: Vec<_> = cycle.iter().map(|&j| grid[j * sector][0]).collect();
+        let center = if odd == 1 {
+            self.project(v, &boundary)?.map(|s| s.face)
+        } else {
+            None
+        };
+        let wins = |i: usize| self.rank(rails[i].faces[0]) < self.rank(rails[i].faces[1]);
+        let snap = |i: usize| rails[i].seam.then_some(i);
+        let at_center = |prev: usize, curr: usize| {
+            if wins(prev) && Some(rails[prev].faces[0]) == center {
+                snap(prev)
+            } else if !wins(curr) && Some(rails[curr].faces[1]) == center {
+                snap(curr)
+            } else {
+                None
+            }
+        };
+        let mut samples = HashMap::<usize, Vec<Vec3>>::new();
+        let mut refs = vec![Vec::new(); grid.len()];
+        let mut add = |row: usize, face: usize, edge: Option<usize>| {
+            let p = grid[row][refs[row].len()];
+            let list = samples.entry(face).or_default();
+            refs[row].push((face, list.len()));
+            list.push(edge.map_or(p, |k| rails[k].snap(p)));
+        };
+        for (pos, &curr) in cycle.iter().enumerate() {
+            let prev = cycle[(pos + sides - 1) % sides];
+            let next = cycle[(pos + 1) % sides];
+            let [a, b] = rails[curr].faces;
+            for j in 0..h {
+                for k in 0..h + odd {
+                    let row = curr * sector + j * (h + odd) + k;
+                    for (r, c) in [(j, k), (j, k + 1), (j + 1, k + 1), (j + 1, k)] {
+                        let face = if k < h {
+                            a
+                        } else if rails[curr].seam {
+                            if wins(curr) {
+                                a
+                            } else {
+                                b
+                            }
+                        } else if c == h {
+                            a
+                        } else {
+                            b
+                        };
+                        let edge = if odd == 0 {
+                            if c == h {
+                                Some(curr)
+                            } else if r == h {
+                                Some(prev)
+                            } else {
+                                None
+                            }
+                        } else if r == h {
+                            if c < h {
+                                if wins(prev) {
+                                    snap(prev)
+                                } else {
+                                    None
+                                }
+                            } else if c == h {
+                                at_center(prev, curr)
+                            } else {
+                                at_center(curr, next)
+                            }
+                        } else if (c == h && !wins(curr)) || (c > h && wins(curr)) {
+                            snap(curr)
+                        } else {
+                            None
+                        };
+                        add(row, face, edge);
+                    }
+                }
+            }
+            if odd == 1 {
+                add(sides * sector, center.unwrap_or(a), at_center(prev, curr));
+            }
+        }
+        let mut values = HashMap::new();
+        for (face, points) in samples {
+            values.insert(face, self.trim_samples(face, &points)?);
+        }
+        refs.into_iter()
+            .map(|row| {
+                let mut out = VertexCapLayers {
+                    face: row[0].0,
+                    uvs: Vec::new(),
+                    colors: Vec::new(),
+                };
+                for &(i, j) in &row {
+                    if let Some(&uv) = values[&i].uvs.get(j) {
+                        out.uvs.push(uv);
+                    }
+                    if let Some(&rgba) = values[&i].colors.get(j) {
+                        out.colors.push(rgba);
+                    }
+                }
+                if (!out.uvs.is_empty() && out.uvs.len() != row.len())
+                    || (!out.colors.is_empty() && out.colors.len() != row.len())
+                {
+                    return Err("bevel: inconsistent junction layers".into());
+                }
+                Ok(out)
+            })
+            .collect()
     }
 
     /// Average generated loop UVs in input order within each original UV
@@ -4745,6 +4914,23 @@ fn bevel_general_polyhedron(
                 .iter()
                 .map(|(_, w)| (mesh.verts[*w] - origin).normalized())
                 .collect();
+            let neighbors: Vec<_> = ends.iter().map(|(_, w)| *w).collect();
+            let first_patch = out.faces.len();
+            let color_patch = |out: &mut PolyMesh| -> Result<(), String> {
+                if let Some(charts) = &charts {
+                    if neighbors.len() == v_inc[v].len() {
+                        let grid: Vec<Vec<_>> = out.faces[first_patch..]
+                            .iter()
+                            .map(|f| f.verts.iter().map(|&id| out.verts[id]).collect())
+                            .collect();
+                        let layers = charts.junction_samples(v, &neighbors, segments, &grid)?;
+                        for (face, row) in out.faces[first_patch..].iter_mut().zip(layers) {
+                            face.mat_id = mesh.faces[row.face].mat_id;
+                        }
+                    }
+                }
+                Ok(())
+            };
             let paths: Vec<_> = ends.into_iter().map(|(r, _)| r).collect();
             // One intervening spoke is already represented by its sector
             // cut. Two selected rails weld below. Larger cycles use one
@@ -4754,6 +4940,7 @@ fn bevel_general_polyhedron(
                     return Err("bevel: higher-valence grids require a non-square profile".into());
                 }
                 crate::bevel::stitch_fan(&mut out, origin, &paths, &axes, shape, op_id, mat)?;
+                color_patch(&mut out)?;
                 continue;
             }
             if v_inc[v].len() < 3 || (v_inc[v].len() > 3 && paths.len() == 1 && !terminal_cuts.contains_key(&v)) {
@@ -4792,6 +4979,7 @@ fn bevel_general_polyhedron(
                     inward_paths.push((origin, paths, mat));
                 } else {
                     crate::bevel::stitch_corner(&mut out, origin, &paths, dirs, shape, op_id, mat)?;
+                    color_patch(&mut out)?;
                 }
                 continue;
             }
