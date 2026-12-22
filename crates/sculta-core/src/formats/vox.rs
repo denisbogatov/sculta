@@ -194,6 +194,7 @@ pub fn read_vox_parts(bytes: &[u8]) -> Result<Vec<(String, PolyMesh)>, String> {
             ),
         ];
 
+        let imported_tag = [crate::mesh::Tag::from("imported")];
         for (x, y, z, ci) in vox_list {
             let rgba_u8 = palette[usize::from(ci)];
             let col = [
@@ -221,7 +222,7 @@ pub fn read_vox_parts(bytes: &[u8]) -> Result<Vec<(String, PolyMesh)>, String> {
                         .or_insert_with(|| mesh.add_vert(p));
                     ring.push(vi);
                 }
-                let fi = mesh.add_face(ring, 0, Some("imported"));
+                let fi = mesh.add_face_with_tags(ring, 0, None, &imported_tag);
                 mesh.faces[fi].colors = vec![col; 4];
                 total_faces += 1;
             }

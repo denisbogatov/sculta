@@ -1142,7 +1142,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         })
         .collect();
     let mut m = PolyMesh::new();
-    let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, "tube", &|_| circle.clone())?;
+    let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, None, "tube", &|_| circle.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
     let mut seg_face_ranges: Vec<(usize, usize, Vec3, Vec3)> = Vec::with_capacity(seg_count);
@@ -1894,6 +1894,17 @@ pub fn make_sheet(
         }
     }
 
+    // Collapse degenerate grid edges (e.g. triangular sheets passed as `[[p, q], [r, r]]`) so no
+    // zero-area rim sliver or duplicate apex vertices are left behind (#832).
+    let has_degenerate_edge = (0..rows).any(|r| {
+        (0..n_u).any(|c| (grid[r][c] - grid[r][(c + 1) % cols]).len_sq() < 1e-24)
+    }) || (0..(rows - 1)).any(|r| {
+        (0..cols).any(|c| (grid[r][c] - grid[r + 1][c]).len_sq() < 1e-24)
+    });
+    if has_degenerate_edge {
+        m.weld_and_clean((thickness * 1e-6).min(1e-9));
+    }
+
     m.ensure_outward_winding();
     Ok(m)
 }
@@ -2002,6 +2013,22 @@ pub fn make_sweep(
     closed: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    make_sweep_with_up(profile_2d, path, closed, None, op_id)
+}
+
+/// Watertight 3D rail sweep with an optional fixed reference `up` direction.
+///
+/// When `up` is `None`, the cross-section follows the path by parallel transport.
+/// When `up` is `Some(dir)`, at every point the cross-section's second (`Y`) axis stays in the
+/// plane spanned by the path tangent and `dir` (and its first `X` axis stays perpendicular to
+/// `dir`), keeping handrails, fascias, and ramp kerbs upright on paths that turn and climb.
+pub fn make_sweep_with_up(
+    profile_2d: &[(f64, f64)],
+    path: &[Vec3],
+    closed: bool,
+    up: Option<Vec3>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if profile_2d.len() < 3 {
         return Err("sweep requires a 2D profile with at least 3 points".into());
     }
@@ -2036,7 +2063,7 @@ pub fn make_sweep(
 
     let n = path.len();
     let mut m = PolyMesh::new();
-    let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|_| prof.clone())?;
+    let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, up, "sweep", &|_| prof.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
     for i in 0..seg_count {
@@ -2369,6 +2396,7 @@ pub(crate) fn add_sweep_rings(
     path: &[Vec3],
     closed: bool,
     up: Vec3,
+    fixed_up: Option<Vec3>,
     what: &str,
     section: &dyn Fn(usize) -> Vec<(f64, f64)>,
 ) -> Result<Vec<Vec<usize>>, String> {
@@ -2382,47 +2410,75 @@ pub(crate) fn add_sweep_rings(
         }
         dirs.push(d);
     }
-    // `normal` turned by the minimal rotation from direction `from` to `to` (None if parallel).
-    let turn = |normal: Vec3, from: Vec3, to: Vec3| {
-        let axis = from.cross(to);
-        let sin_a = axis.len();
-        let angle = sin_a.atan2(from.dot(to).clamp(-1.0, 1.0));
-        (sin_a > 1e-9).then(|| rodrigues(normal, axis / sin_a, angle).normalized())
-    };
-    // The first frame is built for the direction at point 0 and turned onto the first segment. On a
-    // closed path that direction is `p[1] - p[n-1]`, which keeps the profile's roll against the loop.
-    let seed = if closed { (path[1] - path[n - 1]).normalized() } else { dirs[0] };
-    let seed = if seed.len_sq() < 1e-12 { dirs[0] } else { seed };
-    let mut normal = if seed.dot(up).abs() < 0.9 {
-        seed.cross(up).normalized()
-    } else {
-        seed.cross(Vec3::X).normalized()
-    };
-    normal = turn(normal, seed, dirs[0]).unwrap_or(normal);
-    let mut binormal = dirs[0].cross(normal).normalized();
-    let mut frames = Vec::with_capacity(seg_count);
-    frames.push((normal, binormal));
-    for k in 1..seg_count {
-        if let Some(turned) = turn(normal, dirs[k - 1], dirs[k]) {
-            normal = turned;
-            binormal = dirs[k].cross(normal).normalized();
+
+    let upright = match fixed_up {
+        Some(raw) => {
+            if !raw.is_finite() || raw.len_sq() <= 1e-12 {
+                return Err(format!("{what}: up vector must be finite and non-zero"));
+            }
+            Some((raw, raw.normalized()))
         }
+        None => None,
+    };
+
+    let mut frames = Vec::with_capacity(seg_count);
+    if let Some((up_raw, up_dir)) = upright {
+        for (k, &d) in dirs.iter().enumerate() {
+            let side = d.cross(up_dir);
+            if side.len() <= 1e-6 {
+                let (a, b) = (path[k], path[(k + 1) % n]);
+                return Err(format!(
+                    "{what}: path segment from ({}, {}, {}) to ({}, {}, {}) is parallel to up=({}, {}, {})",
+                    a.x, a.y, a.z, b.x, b.y, b.z, up_raw.x, up_raw.y, up_raw.z
+                ));
+            }
+            let normal = side.normalized();
+            let binormal = normal.cross(d).normalized();
+            frames.push((normal, binormal));
+        }
+    } else {
+        // `normal` turned by the minimal rotation from direction `from` to `to` (None if parallel).
+        let turn = |normal: Vec3, from: Vec3, to: Vec3| {
+            let axis = from.cross(to);
+            let sin_a = axis.len();
+            let angle = sin_a.atan2(from.dot(to).clamp(-1.0, 1.0));
+            (sin_a > 1e-9).then(|| rodrigues(normal, axis / sin_a, angle).normalized())
+        };
+        // The first frame is built for the direction at point 0 and turned onto the first segment. On a
+        // closed path that direction is `p[1] - p[n-1]`, which keeps the profile's roll against the loop.
+        let seed = if closed { (path[1] - path[n - 1]).normalized() } else { dirs[0] };
+        let seed = if seed.len_sq() < 1e-12 { dirs[0] } else { seed };
+        let mut normal = if seed.dot(up).abs() < 0.9 {
+            seed.cross(up).normalized()
+        } else {
+            seed.cross(Vec3::X).normalized()
+        };
+        normal = turn(normal, seed, dirs[0]).unwrap_or(normal);
+        let mut binormal = dirs[0].cross(normal).normalized();
         frames.push((normal, binormal));
+        for k in 1..seg_count {
+            if let Some(turned) = turn(normal, dirs[k - 1], dirs[k]) {
+                normal = turned;
+                binormal = dirs[k].cross(normal).normalized();
+            }
+            frames.push((normal, binormal));
+        }
     }
 
     let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n);
     for (i, &origin) in path.iter().enumerate() {
         // The ring comes from the segment leaving the point; an open path's last point has none.
         let k = if closed || i + 1 < n { i } else { i - 1 };
-        let incoming = if closed {
-            Some(dirs[(i + n - 1) % n])
+        let incoming_idx = if closed {
+            Some((i + n - 1) % n)
         } else if i > 0 && i + 1 < n {
-            Some(dirs[i - 1])
+            Some(i - 1)
         } else {
             None
         };
         let mut miter = None;
-        if let Some(d_in) = incoming {
+        if let Some(k_in) = incoming_idx {
+            let d_in = dirs[k_in];
             let bisector = d_in + dirs[k];
             if 0.5 * bisector.len() < MIN_MITER_COS {
                 return Err(format!(
@@ -2431,18 +2487,59 @@ pub(crate) fn add_sweep_rings(
                 ));
             }
             if d_in.cross(dirs[k]).len() > 1e-9 {
-                miter = Some(bisector.normalized());
+                miter = Some((bisector.normalized(), k_in));
             }
         }
-        let (normal, binormal, dir) = (frames[k].0, frames[k].1, dirs[k]);
-        let ring = section(i).into_iter().map(|(x, y)| match miter {
-            None => origin + normal * x + binormal * y,
-            Some(plane) => {
-                let o = normal * x + binormal * y;
-                origin + o - dir * (o.dot(plane) / dir.dot(plane))
+        let ring: Vec<Vec3> = if let Some((up_raw, up_dir)) = upright {
+            if let Some((plane, k_in)) = miter {
+                let side_bis = plane.cross(up_dir);
+                if side_bis.len() <= 1e-6 {
+                    return Err(format!(
+                        "{what}: miter tangent at ({}, {}, {}) is parallel to up=({}, {}, {})",
+                        origin.x, origin.y, origin.z, up_raw.x, up_raw.y, up_raw.z
+                    ));
+                }
+                let n_bis = side_bis.normalized();
+                let b_bis = n_bis.cross(plane).normalized();
+                let (n_in, b_in) = frames[k_in];
+                let (n_out, b_out) = frames[k];
+                let n_dot_in = n_bis.dot(n_in);
+                let n_dot_out = n_bis.dot(n_out);
+                let b_dot_in = b_bis.dot(b_in);
+                let b_dot_out = b_bis.dot(b_out);
+                if n_dot_in <= 1e-6 || n_dot_out <= 1e-6 || b_dot_in <= 1e-6 || b_dot_out <= 1e-6 {
+                    return Err(format!(
+                        "{what}: turn at ({}, {}, {}) flips the upright frame relative to up=({}, {}, {})",
+                        origin.x, origin.y, origin.z, up_raw.x, up_raw.y, up_raw.z
+                    ));
+                }
+                let n_scale = 2.0 / (n_dot_in + n_dot_out);
+                let b_scale = 2.0 / (b_dot_in + b_dot_out);
+                section(i)
+                    .into_iter()
+                    .map(|(x, y)| origin + n_bis * (x * n_scale) + b_bis * (y * b_scale))
+                    .collect()
+            } else {
+                let (normal, binormal) = frames[k];
+                section(i)
+                    .into_iter()
+                    .map(|(x, y)| origin + normal * x + binormal * y)
+                    .collect()
             }
-        });
-        rings.push(ring.collect());
+        } else {
+            let (normal, binormal, dir) = (frames[k].0, frames[k].1, dirs[k]);
+            section(i)
+                .into_iter()
+                .map(|(x, y)| match miter {
+                    None => origin + normal * x + binormal * y,
+                    Some((plane, _)) => {
+                        let o = normal * x + binormal * y;
+                        origin + o - dir * (o.dot(plane) / dir.dot(plane))
+                    }
+                })
+                .collect()
+        };
+        rings.push(ring);
     }
 
     // A miter that reaches past the far end of its segment makes some cross-section point run
@@ -2451,7 +2548,14 @@ pub(crate) fn add_sweep_rings(
     for k in 0..seg_count {
         let (a, b) = (path[k], path[(k + 1) % n]);
         let min_run = 1e-9 * (b - a).len();
-        if rings[k].iter().zip(&rings[(k + 1) % n]).any(|(p, q)| (*q - *p).dot(dirs[k]) <= min_run) {
+        let ra = &rings[k];
+        let rb = &rings[(k + 1) % n];
+        let count = ra.len().max(rb.len());
+        if (0..count).any(|idx| {
+            let p = ra[idx % ra.len()];
+            let q = rb[idx % rb.len()];
+            (q - p).dot(dirs[k]) <= min_run
+        }) {
             return Err(format!(
                 "{what}: the segment from ({}, {}, {}) to ({}, {}, {}) is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)",
                 a.x, a.y, a.z, b.x, b.y, b.z

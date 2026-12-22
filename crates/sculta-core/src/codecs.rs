@@ -6,7 +6,7 @@
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encode bytes as standard RFC 4648 Base64 with `=` padding.
-pub(crate) fn base64_encode(input: &[u8]) -> String {
+pub fn base64_encode(input: &[u8]) -> String {
     let cap = input.len().div_ceil(3).saturating_mul(4);
     let mut out = String::with_capacity(cap);
     let mut chunks = input.chunks_exact(3);

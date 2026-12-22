@@ -10,6 +10,7 @@ use std::process;
 
 mod camera;
 mod convert_cmd;
+mod ledger;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -27,21 +28,24 @@ pub(crate) fn write_stdout_line(line: &str) -> bool {
 }
 
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
-const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso]";
+const PREVIEW_OPTIONS: &str =
+    "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa]";
+const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
 
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
         "eval" | "lint" => format!(
-            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] {DRAW_OPTIONS} [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
         ),
         "draw" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG {DRAW_OPTIONS} [--render PNG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
-        "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
+        "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
+        "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
@@ -53,7 +57,7 @@ fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
     let usage = [
-        "eval", "lint", "render", "draw", "inspect", "convert", "spec", "version",
+        "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "version",
     ]
     .iter()
     .filter_map(|cmd| command_usage(cmd))
@@ -68,10 +72,14 @@ fn print_help() {
            --out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
+           --mode MODE           Preview mode: shaded|section|wire|scale (default: shaded)\n\
+           --aa                  Enable 2x supersampled antialiasing on PNG previews\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
+           --callouts            Opt-in Ø bore and bolt-circle callouts on SVG blueprints\n\
+           --fit SPEC            Attach designer-supplied fit designation (e.g. H7 or 20=H7; repeatable, implies --callouts)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
@@ -86,7 +94,7 @@ fn print_help() {
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
            sculta convert part.3mf part.glb\n\
            sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png\n\
-           sculta spec --topic deform     # also: curves, uv, remesh, scene\n\
+           sculta spec --topic deform     # also: curves, uv, remesh, scene, stdlib\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
@@ -177,7 +185,7 @@ fn main() {
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
                             eprintln!(
-                                "ERR: --topic requires value (deform|curves|uv|remesh|scene)"
+                                "ERR: --topic requires value (deform|curves|uv|remesh|scene|stdlib|limits)"
                             );
                             process::exit(2);
                         }
@@ -226,6 +234,102 @@ fn main() {
         }
         "convert" => {
             convert_cmd::run(&args);
+            return;
+        }
+        "ledger" => {
+            let mut as_json = false;
+            let mut opts = ledger::LedgerOptions::default();
+            let mut in_file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    "--schema-tokens" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --schema-tokens requires a non-negative integer");
+                            process::exit(2);
+                        };
+                        opts.schema_tokens = val.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("ERR: invalid --schema-tokens '{val}' (expected integer >= 0)");
+                            process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--skill-file" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --skill-file requires a file path");
+                            process::exit(2);
+                        };
+                        opts.skill_files.push(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--transcript" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --transcript requires a host agent JSONL transcript path");
+                            process::exit(2);
+                        };
+                        opts.transcript_files.push(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--vision-tokens-per-image" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --vision-tokens-per-image requires a non-negative integer");
+                            process::exit(2);
+                        };
+                        let n = val.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("ERR: invalid --vision-tokens-per-image '{val}' (expected integer >= 0)");
+                            process::exit(2);
+                        });
+                        opts.vision_tokens_override = Some(n);
+                        i += 2;
+                    }
+                    arg if arg.starts_with('-') && arg != "-" => {
+                        eprintln!("ERR: unknown flag '{arg}' for `sculta ledger`. Run `sculta help ledger`.");
+                        process::exit(2);
+                    }
+                    arg => {
+                        set_input_file(&mut in_file, arg);
+                        i += 1;
+                    }
+                }
+            }
+            let raw = match in_file.as_deref() {
+                None | Some("-") => {
+                    let mut buf = String::new();
+                    if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                        eprintln!("ERR: stdin read failed: {e}");
+                        process::exit(1);
+                    }
+                    buf
+                }
+                Some(path) => match std::fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ERR: cannot read '{path}': {e}");
+                        process::exit(1);
+                    }
+                },
+            };
+            match ledger::analyze_jsonl(&raw, &opts) {
+                Ok(report) => {
+                    if as_json {
+                        write_stdout_line(&report.to_json_value().to_string());
+                    } else {
+                        write_stdout_line(&report.format_text());
+                    }
+                }
+                Err(e) => {
+                    if as_json {
+                        write_stdout_line(&serde_json::json!({ "ok": false, "error": e }).to_string());
+                    } else {
+                        eprintln!("ERR: {e}");
+                    }
+                    process::exit(1);
+                }
+            }
             return;
         }
         "inspect" => {
@@ -377,7 +481,7 @@ fn main() {
                     .map(collect_parts),
                 "obj" => std::fs::read(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))
-                    .and_then(|bytes| sculta_core::import::read_obj_parts(&bytes))
+                    .and_then(|bytes| sculta_core::import::read_obj_parts_with_opts(&bytes, yup))
                     .map(collect_parts),
                 _ => scene
                     .load_asset_mesh_with_opts(&path_str, yup)
@@ -458,8 +562,11 @@ fn main() {
     let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
+    let mut blueprint_opts = sculta_core::BlueprintOptions::default();
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
+    let mut render_mode = sculta_core::RenderMode::Shaded;
+    let mut render_aa = false;
     let mut camera_path = None;
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
@@ -535,6 +642,23 @@ fn main() {
                 draw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--callouts" => {
+                blueprint_opts.feature_callouts = true;
+                i += 1;
+            }
+            "--fit" => {
+                if option_value(&args, i).is_none() {
+                    eprintln!("ERR: --fit requires a fit designation (e.g. H7 or 20=H7)");
+                    process::exit(2);
+                }
+                let spec = sculta_core::FitCalloutSpec::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                blueprint_opts.feature_callouts = true;
+                blueprint_opts.fit_callouts.push(spec);
+                i += 2;
+            }
             "--camera" if is_render_cmd => {
                 camera_path = Some(PathBuf::from(option_value(&args, i).unwrap_or_else(|| {
                     eprintln!("ERR: --camera requires a JSON file");
@@ -569,6 +693,23 @@ fn main() {
                 }
                 render_view = args[i + 1].clone();
                 i += 2;
+            }
+            "--mode" => {
+                preset_option = true;
+                if option_value(&args, i).is_none() {
+                    eprintln!("ERR: --mode requires value (shaded|section|wire|scale)");
+                    process::exit(2);
+                }
+                render_mode = sculta_core::RenderMode::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--aa" => {
+                preset_option = true;
+                render_aa = true;
+                i += 1;
             }
             "--strict" => {
                 strict = true;
@@ -728,17 +869,27 @@ fn main() {
 
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(mut obs) => {
-            let total_objs = scene.part_names().len() + scene.total_instance_count();
             let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
-            if !export_scene && wrote_any && total_objs > 1 {
-                let last = scene.last_part_name().unwrap_or("last");
-                let note = format!(
-                    "scene has {total_objs} objects, but exported/rendered only the last part ('{last}') because --scene was not set. Pass --scene to export/render all {total_objs} objects together."
-                );
-                eprintln!("NOTE: {note}");
-                // A caller that reads only the JSON on stdout must see it too.
-                if as_json {
-                    obs.warnings.push(note);
+            if !export_scene && wrote_any {
+                if let Some((last, omitted, total_omitted)) = scene.implicit_single_export_omitted() {
+                    let total_objs = 1 + total_omitted;
+                    let omitted_str = if total_omitted > omitted.len() {
+                        format!(
+                            "{}, ... (+{} more)",
+                            omitted.join(", "),
+                            total_omitted - omitted.len()
+                        )
+                    } else {
+                        omitted.join(", ")
+                    };
+                    let note = format!(
+                        "scene has {total_objs} objects, but exported/rendered only the last part ('{last}') because --scene was not set (omitted: {omitted_str}). Pass --scene to export/render all {total_objs} objects together."
+                    );
+                    eprintln!("NOTE: {note}");
+                    // A caller that reads only the JSON on stdout must see it too.
+                    if as_json {
+                        obs.warnings.push(note);
+                    }
                 }
             }
             if export_scene && wrote_any {
@@ -780,12 +931,28 @@ fn main() {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("png"))
                 {
+                    let preview_opts = sculta_core::render::PreviewOptions {
+                        mode: render_mode,
+                        aa: render_aa,
+                        ..Default::default()
+                    };
                     let res = if let Some(ref path) = camera_path {
                         camera::render(&scene, export_scene, path, out)
                     } else if export_scene {
-                        scene.render_preview_scene_view(out, render_size, &render_view)
+                        scene.render_preview_scene_view_with_options(
+                            out,
+                            render_size,
+                            &render_view,
+                            preview_opts,
+                        )
                     } else {
-                        scene.render_preview_view(out, None, render_size, &render_view)
+                        scene.render_preview_view_with_options(
+                            out,
+                            None,
+                            render_size,
+                            &render_view,
+                            preview_opts,
+                        )
                     };
                     if let Err(e) = res {
                         fail_output(format!("render failed: {e}"));
@@ -800,9 +967,9 @@ fn main() {
             }
             if let Some(ref svg) = draw_path {
                 let res = if export_scene {
-                    scene.export_blueprint_svg_scene(svg)
+                    scene.export_blueprint_svg_scene_with_options(svg, &blueprint_opts)
                 } else {
-                    scene.export_blueprint_svg(svg, None)
+                    scene.export_blueprint_svg_with_options(svg, None, &blueprint_opts)
                 };
                 if let Err(e) = res {
                     fail_output(format!("draw failed: {e}"));

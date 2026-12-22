@@ -9,7 +9,7 @@ Search for an existing issue first. If you find a match, add your example or fee
 - **Bug reports** — Include your Sculta version, the smallest script or command that reproduces the problem, what you expected, and what happened. Include the exact error message if there is one.
 - **Feature requests and design proposals** — Describe what you want to do, where the current workflow falls short, and an example of the result you want. For design discussions, link to any relevant [roadmap item](ROADMAP.md) or [blueprint](contribute/README.md).
 
-*(If you're an AI agent, see [`AGENTS.md`](AGENTS.md) and [`SKILL.md`](SKILL.md).)*
+*(If you're an AI agent, see [`AGENTS.md`](AGENTS.md) and [`skills/sculta/SKILL.md`](skills/sculta/SKILL.md).)*
 
 ## Build & Test
 

@@ -47,9 +47,53 @@ section(flange, 0.0)
   assert.equal(obs.ok, true);
   assert.ok(obs.text.includes("WT=ok") && obs.text.includes("NM=0"), obs.text);
 
+  // #758: explicit sphere and torus rings= in WASM must stay watertight with exact face/vert counts.
+  {
+    const sphRings = await evalPipe("p = sphere(1, segs=6, rings=4)", { strict: true });
+    assert.equal(sphRings.ok, true, sphRings.text);
+    assert.equal(sphRings.parts.p.watertight, true);
+    assert.equal(sphRings.parts.p.faces, 24);
+    assert.equal(sphRings.parts.p.verts, 20);
+
+    const torRings = await evalPipe("p = torus(2, 0.5, segs=6, rings=4)", { strict: true });
+    assert.equal(torRings.ok, true, torRings.text);
+    assert.equal(torRings.parts.p.watertight, true);
+    assert.equal(torRings.parts.p.faces, 24);
+    assert.equal(torRings.parts.p.verts, 24);
+
+    const torDefault = await evalPipe("p = torus(2, 0.5, segs=6)", { strict: true });
+    assert.equal(torDefault.ok, true, torDefault.text);
+    assert.equal(torDefault.parts.p.faces, 72);
+  }
+
   for (const fmt of ["glb", "step", "3mf", "stl", "obj"]) {
     const bytes = await exportMesh(flangeCode, fmt, { strict: true });
     assert.ok(bytes instanceof Uint8Array && bytes.length > 100, `export ${fmt} non-empty`);
+  }
+  // #808: implicit single-part export warns when other parts are omitted, and completeScene throws.
+  {
+    const twoParts = "a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n";
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warns.push(a.join(" "));
+    try {
+      await exportMesh(twoParts, "glb", { strict: true });
+      assert.equal(warns.length, 1, `expected 1 warning, got: ${warns}`);
+      assert.match(warns[0], /only the last part 'b'/);
+      assert.match(warns[0], /scene: true/);
+
+      warns.length = 0;
+      await exportMesh(twoParts, "glb", { strict: true, scene: true });
+      await exportMesh(twoParts, "glb", { strict: true, part: "a" });
+      assert.equal(warns.length, 0, `expected no warnings for explicit scene/part, got: ${warns}`);
+
+      await assert.rejects(
+        () => exportMesh(twoParts, "glb", { strict: true, completeScene: true }),
+        /only the last part 'b'/
+      );
+    } finally {
+      console.warn = origWarn;
+    }
   }
   const weldedPlate = "p=box(2,2,0.4) | subsurf(4,crease=true) | cut(cyl(0.3,1,segs=32))";
   const welded = await evalPipe(weldedPlate, { strict: true });
@@ -181,7 +225,10 @@ section(flange, 0.0)
   assert.throws(() => s.exportSceneBytes("blend"), (error) => {
     const [message, supported] = error.message.split("(supported: ");
     assert.match(message, /unsupported scene export extension '\.blend'/);
-    assert.equal(supported, ".glb, .obj, .stl, .3mf, .step, .stp, .png, .svg). Closest supported format is .glb.");
+    assert.equal(
+      supported,
+      ".glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .step, .stp, .png, .svg). Closest supported format is .glb."
+    );
     return true;
   });
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
@@ -248,6 +295,41 @@ section(flange, 0.0)
   const edgeObs = await evalEdgePipe(flangeCode, { wasm: wasmModule, strict: true });
   assert.equal(edgeObs.ok, true);
   assert.ok(edgeObs.text.includes("WT=ok") && edgeObs.text.includes("NM=0"), edgeObs.text);
+
+  // Unsigned wasm32 pointers (> 2 GiB return as negative i32 in JS) must be decoded with >>> 0 (#816).
+  {
+    const { ScultaEngine } = await import("../lib/edge.mjs");
+    const highPtr = 0x8000_0010 | 0; // -2147483632 signed, 2147483664 unsigned
+    let deallocPtr = null;
+    const fakeInstance = {
+      exports: {
+        memory: new WebAssembly.Memory({ initial: 1 }),
+        sculta_boolean_nudge_policy_version: () => 2,
+        sculta_session_new: () => 1,
+        sculta_alloc: () => highPtr,
+        sculta_dealloc: (p) => { deallocPtr = p; },
+        sculta_result_ptr: () => highPtr,
+        sculta_result_len: () => 0,
+        sculta_result_is_err: () => 0,
+      },
+    };
+    const fakeEngine = new ScultaEngine(fakeInstance);
+    let seenPtr = null;
+    fakeEngine._withBytes(new Uint8Array(0), (p) => { seenPtr = p; });
+    assert.equal(seenPtr, 0x8000_0010, "_withBytes must pass unsigned ptr > 2 GiB");
+    assert.equal(deallocPtr, 0x8000_0010, "_withBytes must dealloc unsigned ptr > 2 GiB");
+    // With signed i32, V8 reports "Start offset -2147483632 ..."; with >>> 0 it sees unsigned +2147483664.
+    assert.throws(
+      () => fakeEngine._readResultBytes(),
+      (err) => err instanceof RangeError && !err.message.includes("-")
+    );
+    fakeInstance.exports.sculta_result_ptr = () => 0;
+    fakeInstance.exports.sculta_result_len = () => (0x8000_0004 | 0);
+    assert.throws(
+      () => fakeEngine._readResultBytes(),
+      (err) => err instanceof RangeError && err.message.includes("2147483652") && !err.message.includes("-")
+    );
+  }
   const edgeGlb = await exportEdgeMesh(flangeCode, "glb", { wasm: wasmModule, strict: true });
   assert.ok(edgeGlb instanceof Uint8Array && edgeGlb.length > 500, "edge GLB non-empty");
   const edgePng = await renderEdgePng(flangeCode, 128, { wasm: wasmModule, strict: true });
@@ -680,10 +762,32 @@ section(flange, 0.0)
   const topViewBytes = await renderPng(twoPartCode, 128, { scene: true, view: "top", strict: true });
   assert.equal(topViewBytes[0], 0x89);
   assert.equal(topViewBytes[1], 0x50);
-  console.log("PASS 3/5: CLI bin/sculta.mjs (eval --strict, --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
 
-  // 3. Test every recipe inside SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103)
-  const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
+  // #794: `sculta inspect <file>` and CLI `load()` asset preloading in WASM CLI.
+  {
+    const fixtureStl = join(ROOT, "tests", "e2e", "fixtures", "cube_40mm.stl");
+    const inspText = execFileSync(process.execPath, [cli, "inspect", fixtureStl], {
+      encoding: "utf-8",
+    });
+    assert.ok(inspText.includes("WT=ok") && inspText.includes("vol="), `inspect output: ${inspText}`);
+    const inspJson = JSON.parse(
+      execFileSync(process.execPath, [cli, "inspect", "--json", fixtureStl], {
+        encoding: "utf-8",
+      })
+    );
+    assert.equal(inspJson.ok, true);
+    assert.equal(inspJson.invariants.watertight, true);
+
+    const loadedEval = execFileSync(process.execPath, [cli, "eval", "--strict", "-"], {
+      input: `a = load(${JSON.stringify(fixtureStl)})\n`,
+      encoding: "utf-8",
+    });
+    assert.ok(loadedEval.includes("WT=ok") && loadedEval.includes("NM=0"), `CLI load(): ${loadedEval}`);
+  }
+  console.log("PASS 3/5: CLI bin/sculta.mjs (eval --strict, inspect, load(), --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
+
+  // 3. Test every recipe inside skills/sculta/SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103, #790)
+  const skillMd = readFileSync(join(ROOT, "skills", "sculta", "SKILL.md"), "utf-8");
   const recipes = [...skillMd.matchAll(/```sculta\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
   assert.equal(recipes.length, 5, "SKILL.md has 5 recipes");
   const docsReadme = readFileSync(join(ROOT, "docs", "README.md"), "utf-8");
@@ -1059,8 +1163,8 @@ section(flange, 0.0)
   const argResps = await runArgMcp(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")]);
   const argTexts = argResps.slice(2, 6).map((r) => [r.result.isError, r.result.content[0].text]);
   assert.deepEqual(argTexts, [
-    [true, "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"],
-    [true, "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"],
+    [true, "ERR: export: unknown argument 'camera' (valid: inline, mode, part, path, paths, scene, size, view)"],
+    [true, "ERR: eval: unknown argument 'stirct' (valid: code, inline, mode, out, part, scene, size, strict, view)"],
     [true, "ERR: inspect: unknown argument 'lnit' (valid: lint, part, topic)"],
     [true, "ERR: tx: unknown argument 'name' (valid: action, tag)"],
   ]);
@@ -1182,6 +1286,9 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { paths: ["rel-parts/b.stl"] } } },
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: 'c = load("rel.glb")' } } },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "export", arguments: { path: "../rel-escape.glb" } } },
+    // #794: load_solid() / load_scene() preload and commented-out load() must not trip --root.
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "eval", arguments: { code: 'd = load_solid("rel.glb")' } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "eval", arguments: { code: '# load("../outside.stl")\np = box(1,1,1)' } } },
   ];
   const relRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir, "--log", "rel.jsonl"], {
     cwd: outsideDir,
@@ -1191,7 +1298,7 @@ section(flange, 0.0)
   });
   assert.equal(relRun.status, 0, relRun.stderr);
   const relResps = relRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
-  for (const i of [0, 1, 2]) {
+  for (const i of [0, 1, 2, 4, 5]) {
     assert.equal(relResps[i].result.isError, false, relResps[i].result.content[0].text);
   }
   assert.ok(relResps[3].result.content[0].text.includes("outside the allowed --root"), relResps[3].result.content[0].text);

@@ -10,8 +10,8 @@ pub mod spatial;
 pub mod step_import;
 
 pub use cnc_dfm::{
-    audit_cnc_mesh, audit_cnc_scene, CncCheck, CncCheckStatus, CncMachine, CncMaterial, CncOptions,
-    CncReport,
+    analyze_3axis_accessibility, audit_cnc_mesh, audit_cnc_scene, AccessibilityReport, ApproachDir,
+    CncCheck, CncCheckStatus, CncMachine, CncMaterial, CncOptions, CncReport, FaceAccessibility,
 };
 pub use fits::{
     compute_iso_fit, list_metric_fasteners, lookup_metric_fastener, FitClass, IsoFitResult,

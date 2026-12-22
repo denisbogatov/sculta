@@ -173,6 +173,31 @@ fn iso_286_fits_and_metric_fasteners() {
     assert_eq!(interference.fit_class, FitClass::Interference);
     assert!(interference.max_clearance_um < 0.0);
 
+    // ISO 286-1:2010 §4.3.2.5 example 1: 20 K7 = -15..+6 um, 20 h6 = -13..0 um.
+    let k7_h6 = compute_iso_fit(20.0, "K7", "h6").expect("20 K7/h6");
+    assert_eq!(k7_h6.hole.lower_um, -15.0);
+    assert_eq!(k7_h6.hole.upper_um, 6.0);
+    assert_eq!(k7_h6.shaft.lower_um, -13.0);
+    assert_eq!(k7_h6.shaft.upper_um, 0.0);
+    assert_eq!(k7_h6.min_clearance_um, -15.0);
+    assert_eq!(k7_h6.max_clearance_um, 19.0);
+    assert_eq!(k7_h6.fit_class, FitClass::Transition);
+
+    // DIN ISO 286-2 tabulated IT7 at boundary: 10 H7 = 0..+15 um (>6..=10), 10.01 H7 = 0..+18 um.
+    let h7_10 = compute_iso_fit(10.0, "H7", "g6").expect("10 H7/g6");
+    assert_eq!(h7_10.hole.lower_um, 0.0);
+    assert_eq!(h7_10.hole.upper_um, 15.0);
+    let h7_10_plus = compute_iso_fit(10.01, "H7", "g6").expect("10.01 H7/g6");
+    assert_eq!(h7_10_plus.hole.upper_um, 18.0);
+
+    // Boundary check for K7 at <=3 mm (ES = 0) vs >3..=6 mm (ES = +3, EI = -9) and K9 (ES = 0).
+    let k7_3 = compute_iso_fit(3.0, "K7", "h6").expect("3 K7/h6");
+    assert_eq!((k7_3.hole.lower_um, k7_3.hole.upper_um), (-10.0, 0.0));
+    let k7_5 = compute_iso_fit(5.0, "K7", "h6").expect("5 K7/h6");
+    assert_eq!((k7_5.hole.lower_um, k7_5.hole.upper_um), (-9.0, 3.0));
+    let k9_20 = compute_iso_fit(20.0, "K9", "h6").expect("20 K9/h6");
+    assert_eq!((k9_20.hole.lower_um, k9_20.hole.upper_um), (-52.0, 0.0));
+
     let m3 = lookup_metric_fastener("m3").expect("M3 spec");
     assert!((m3.tap_drill_mm - 2.5).abs() < 1e-6);
     assert!((m3.clearance_normal_mm - 3.4).abs() < 1e-6);
@@ -528,6 +553,13 @@ fn mcp_root_limits_reads_writes_and_load() {
         "params": { "name": "cad_params", "arguments": { "input": script, "out": p(&outside, "h.glb") } } });
     let resp = mcp::handle_request(&req).unwrap();
     assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    assert!(
+        !resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains('\n'),
+        "sculta-cad MCP response must be compact single-line JSON"
+    );
     assert!(outside.join("h.glb").is_file());
 
     // A mistyped flag must fail instead of starting an unrestricted server.
@@ -648,4 +680,109 @@ fn cad_convert_step_to_usda_3mf_and_2d_dxf_section() {
     assert!(cli_glb.exists() && cli_usdz.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue_682_step_import_rejects_hostile_bspline_knot_counts() {
+    use sculta_cad::nurbs::{NurbsSurface, MAX_NURBS_DEGREE};
+    use sculta_cad::step_import::import_step_bytes;
+    use sculta_core::math::Vec3;
+
+    // 1. Direct NurbsSurface::from_step_knots rejects giant multiplicities, overflow, and excessive degree
+    //    before allocating.
+    let net = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+        vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+    ];
+    let err = NurbsSurface::from_step_knots(
+        1,
+        1,
+        &[1_000_000_000, 2],
+        &[0.0, 1.0],
+        &[2, 2],
+        &[0.0, 1.0],
+        net.clone(),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("expected knot count"), "{err}");
+
+    let err_ov = NurbsSurface::from_step_knots(
+        1,
+        1,
+        &[usize::MAX, 1],
+        &[0.0, 1.0],
+        &[2, 2],
+        &[0.0, 1.0],
+        net,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_ov.contains("overflow"), "{err_ov}");
+
+    let big_n = MAX_NURBS_DEGREE + 2;
+    let big_net: Vec<Vec<Vec3>> = (0..big_n)
+        .map(|i| vec![Vec3::new(i as f64, 0.0, 0.0), Vec3::new(i as f64, 1.0, 0.0)])
+        .collect();
+    let err_deg = NurbsSurface::from_step_knots(
+        MAX_NURBS_DEGREE + 1,
+        1,
+        &[MAX_NURBS_DEGREE + 2, MAX_NURBS_DEGREE + 2],
+        &[0.0, 1.0],
+        &[2, 2],
+        &[0.0, 1.0],
+        big_net,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_deg.contains("max degree"), "{err_deg}");
+
+    // 2. Standalone hostile STEP file fails cleanly without allocating ~8 GB.
+    let hostile_step = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('hostile'),'2;1');
+FILE_NAME('hostile.step','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(0.,1.,0.));
+#3=CARTESIAN_POINT('',(1.,0.,0.));
+#4=CARTESIAN_POINT('',(1.,1.,0.));
+#10=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.F.,(1000000000,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#20=ADVANCED_FACE('',(),#10,.T.);
+#30=CLOSED_SHELL('',(#20));
+#40=MANIFOLD_SOLID_BREP('hostile_solid',#30);
+ENDSEC;
+END-ISO-10303-21;
+";
+    assert!(import_step_bytes(hostile_step.as_bytes()).is_err());
+
+    // 3. Valid box STEP with one hostile B-spline face skips that face cleanly without OOM.
+    let mut box_scene = sculta_core::Scene::new();
+    box_scene.add_box("b", 10.0, 10.0, 10.0, Vec3::ZERO).unwrap();
+    let good = String::from_utf8(box_scene.export_scene_bytes("step").unwrap()).unwrap();
+    let at = good.find("=PLANE(").expect("exported box STEP has a PLANE entity");
+    let end = at + good[at..].find(';').expect("statement end");
+    let hostile_box = format!(
+        "{}=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#990001,#990002),(#990003,#990004)),.UNSPECIFIED.,.F.,.F.,.F.,(1000000000,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.){}",
+        &good[..at],
+        &good[end..]
+    )
+    .replace(
+        "ENDSEC;\nEND-ISO-10303-21;",
+        "#990001=CARTESIAN_POINT('',(0.,0.,0.));\n#990002=CARTESIAN_POINT('',(0.,1.,0.));\n#990003=CARTESIAN_POINT('',(1.,0.,0.));\n#990004=CARTESIAN_POINT('',(1.,1.,0.));\nENDSEC;\nEND-ISO-10303-21;",
+    );
+    let res = import_step_bytes(hostile_box.as_bytes()).expect("hostile face skipped cleanly");
+    assert_eq!(
+        res.skipped_faces.get("BSplineSurface").copied(),
+        Some(1),
+        "{:?}",
+        res.skipped_faces
+    );
+    assert!(!res.is_watertight());
 }

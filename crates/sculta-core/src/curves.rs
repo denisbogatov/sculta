@@ -388,6 +388,71 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
     ear_clip_2d(&stitched_pts, &stitched_idx)
 }
 
+fn seg_dist2_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
+    ex * ex + ey * ey
+}
+
+fn segs_touch_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), eps2: f64) -> bool {
+    let (d1, d2) = (cross2d(c, d, a), cross2d(c, d, b));
+    let (d3, d4) = (cross2d(a, b, c), cross2d(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    seg_dist2_2d(a, c, d) <= eps2
+        || seg_dist2_2d(b, c, d) <= eps2
+        || seg_dist2_2d(c, a, b) <= eps2
+        || seg_dist2_2d(d, a, b) <= eps2
+}
+
+fn loops_touch_2d(p: &[(f64, f64)], q: &[(f64, f64)], eps2: f64) -> bool {
+    (0..p.len()).any(|i| {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        (0..q.len()).any(|j| segs_touch_2d(a, b, q[j], q[(j + 1) % q.len()], eps2))
+    })
+}
+
+/// Holes must lie strictly inside the outline and must not touch or overlap each other (#775).
+fn check_holes_disjoint(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> Result<(), String> {
+    if holes.is_empty() {
+        return Ok(());
+    }
+    let (mut lo, mut hi) = (
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for &(x, y) in outer {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    let eps = 1e-9 * (hi.0 - lo.0).max(hi.1 - lo.1).max(1.0);
+    let eps2 = eps * eps;
+    for (i, h) in holes.iter().enumerate() {
+        if loops_touch_2d(outer, h, eps2) || !pt_in_poly_2d(h[0], outer) {
+            return Err(format!(
+                "extrude2d hole {i} must lie strictly inside the outline (it touches or crosses it, or lies outside)"
+            ));
+        }
+        for (j, g) in holes.iter().enumerate().take(i) {
+            if loops_touch_2d(g, h, eps2) || pt_in_poly_2d(h[0], g) || pt_in_poly_2d(g[0], h) {
+                return Err(format!(
+                    "extrude2d holes {j} and {i} overlap or touch; merge them into one hole"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extrude a 2D polygon with arbitrary inner holes along Z in `[z0, z1]` into a 100% watertight solid!
 /// Uses mutual-visibility hole bridging (sorted by rightmost hole vertex) + ear-clipping triangulation.
 pub fn make_extrude_2d_with_holes(
@@ -424,6 +489,7 @@ pub fn make_extrude_2d_with_holes(
         }
         holes.push(hv);
     }
+    check_holes_disjoint(&outer, &holes)?;
 
     // Add all bottom and top vertices directly to PolyMesh
     let mut m = PolyMesh::new();
@@ -540,6 +606,157 @@ pub fn make_extrude_2d_with_holes(
     Ok(m)
 }
 
+/// End-cap style for open [`make_sweep_advanced_ex`] and [`make_tube_tapered`] solids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SweepCap {
+    /// Planar start and end caps (or a single watertight apex when an endpoint scale is `0`).
+    #[default]
+    Flat,
+    /// Smooth hemispherical dome caps on both open ends (when endpoint scale > 0).
+    Round,
+    /// Planar start cap and smooth dome end cap (when end scale > 0).
+    RoundTip,
+}
+
+/// Evaluate Fritsch-Carlson monotone piecewise cubic Hermite (PCHIP) scale factors across
+/// `n_rings` path stations without negative overshoot.
+pub fn eval_pchip_scales(
+    scales: &[f64],
+    n_rings: usize,
+    closed: bool,
+    what: &str,
+) -> Result<Vec<f64>, String> {
+    if scales.is_empty() {
+        return Err(format!("{what}: scales list must not be empty"));
+    }
+    if scales.len() > 256 {
+        return Err(format!("{what}: scales list exceeds 256 entries"));
+    }
+    if scales.iter().any(|s| !s.is_finite() || *s < 0.0) {
+        return Err(format!(
+            "{what}: scales must be finite non-negative numbers"
+        ));
+    }
+    let out: Vec<f64> = if scales.len() == n_rings {
+        scales.to_vec()
+    } else if scales.len() == 1 {
+        vec![scales[0]; n_rings]
+    } else if scales.len() == 2 {
+        (0..n_rings)
+            .map(|i| {
+                let u = (i as f64) / ((n_rings - 1).max(1) as f64);
+                (scales[0] + (scales[1] - scales[0]) * u).max(0.0)
+            })
+            .collect()
+    } else {
+        let m = scales.len();
+        let h = 1.0 / ((m - 1) as f64);
+        let d: Vec<f64> = (0..(m - 1)).map(|k| (scales[k + 1] - scales[k]) / h).collect();
+        let mut tang = vec![0.0f64; m];
+        for k in 1..(m - 1) {
+            if d[k - 1] * d[k] > 0.0 {
+                tang[k] = 2.0 / (1.0 / d[k - 1] + 1.0 / d[k]);
+            }
+        }
+        // Shape-preserving Fritsch-Carlson one-sided endpoint tangents.
+        let end_tangent = |d0: f64, d1: f64| -> f64 {
+            let mut t = 1.5 * d0 - 0.5 * d1;
+            if t * d0 <= 0.0 {
+                t = 0.0;
+            } else if d0 * d1 <= 0.0 && t.abs() > 3.0 * d0.abs() {
+                t = 3.0 * d0;
+            }
+            t
+        };
+        tang[0] = end_tangent(d[0], d[1]);
+        tang[m - 1] = end_tangent(d[m - 2], d[m - 3]);
+        (0..n_rings)
+            .map(|i| {
+                let u = (i as f64) / ((n_rings - 1).max(1) as f64);
+                let seg = ((u / h).floor() as usize).min(m - 2);
+                let s = ((u - (seg as f64) * h) / h).clamp(0.0, 1.0);
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                let h10 = s3 - 2.0 * s2 + s;
+                let h01 = -2.0 * s3 + 3.0 * s2;
+                let h11 = s3 - s2;
+                (h00 * scales[seg] + h10 * h * tang[seg] + h01 * scales[seg + 1] + h11 * h * tang[seg + 1])
+                    .max(0.0)
+            })
+            .collect()
+    };
+
+    if closed {
+        if out.iter().any(|&s| s <= 1e-6) {
+            return Err(format!(
+                "{what}: closed loop requires all profile scales > 0"
+            ));
+        }
+    } else {
+        if out.iter().all(|&s| s <= 1e-6) {
+            return Err(format!("{what}: at least one profile scale must be > 0"));
+        }
+        if n_rings > 2 && out[1..(n_rings - 1)].iter().any(|&s| s <= 1e-6) {
+            return Err(format!(
+                "{what}: interior profile scales must be > 0 (only open endpoints may taper to 0)"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Add a watertight hemispherical dome cap onto an open sweep/tube ring.
+fn add_round_cap(
+    m: &mut PolyMesh,
+    ring: &[usize],
+    center: Vec3,
+    outward_dir: Vec3,
+    is_start: bool,
+    op_id: u32,
+    tag: &'static str,
+) {
+    let np = ring.len();
+    if np < 3 {
+        return;
+    }
+    let offsets: Vec<Vec3> = ring.iter().map(|&vi| m.verts[vi] - center).collect();
+    let cap_r = offsets.iter().map(|v| v.len()).sum::<f64>() / (np as f64);
+    if !cap_r.is_finite() || cap_r <= 1e-9 {
+        return;
+    }
+    const DOME_STEPS: usize = 4;
+    let mut prev: Vec<usize> = ring.to_vec();
+    for step in 1..DOME_STEPS {
+        let phi = std::f64::consts::FRAC_PI_2 * (step as f64 / DOME_STEPS as f64);
+        let (sp, cp) = phi.sin_cos();
+        let next: Vec<usize> = offsets
+            .iter()
+            .map(|&off| m.add_vert(center + off * cp + outward_dir * (cap_r * sp)))
+            .collect();
+        for j in 0..np {
+            let nj = (j + 1) % np;
+            let quad = if is_start {
+                smallvec![next[j], prev[j], prev[nj], next[nj]]
+            } else {
+                smallvec![prev[j], next[j], next[nj], prev[nj]]
+            };
+            m.add_face(quad, op_id, Some(tag));
+        }
+        prev = next;
+    }
+    let pole = m.add_vert(center + outward_dir * cap_r);
+    for j in 0..np {
+        let nj = (j + 1) % np;
+        let tri = if is_start {
+            smallvec![pole, prev[j], prev[nj]]
+        } else {
+            smallvec![prev[j], pole, prev[nj]]
+        };
+        m.add_face(tri, op_id, Some(tag));
+    }
+}
+
 /// Advanced 3D rail sweep supporting linear taper (`scale_end`) and progressive twist (`twist_deg`).
 pub fn make_sweep_advanced(
     profile_2d: &[(f64, f64)],
@@ -547,6 +764,51 @@ pub fn make_sweep_advanced(
     scale_end: f64,
     twist_deg: f64,
     closed: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    make_sweep_advanced_with_up(profile_2d, path, scale_end, twist_deg, closed, None, op_id)
+}
+
+/// Advanced 3D rail sweep supporting linear taper (`scale_end`), progressive twist (`twist_deg`),
+/// and an optional upright reference direction `up`.
+pub fn make_sweep_advanced_with_up(
+    profile_2d: &[(f64, f64)],
+    path: &[Vec3],
+    scale_end: f64,
+    twist_deg: f64,
+    closed: bool,
+    up: Option<Vec3>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    make_sweep_advanced_ex(
+        profile_2d,
+        path,
+        scale_end,
+        None,
+        twist_deg,
+        closed,
+        up,
+        SweepCap::Flat,
+        op_id,
+    )
+}
+
+/// Full-featured 3D rail sweep supporting PCHIP `scales`, zero-scale watertight apexes,
+/// linear taper (`scale_end` down to `0`), progressive twist, upright reference `up`, and
+/// `flat`/`round`/`round_tip` end caps.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sweep configuration combines profile, path, taper/scales, twist, upright frame, cap style, and op_id"
+)]
+pub fn make_sweep_advanced_ex(
+    profile_2d: &[(f64, f64)],
+    path: &[Vec3],
+    scale_end: f64,
+    scales: Option<&[f64]>,
+    twist_deg: f64,
+    closed: bool,
+    up: Option<Vec3>,
+    cap: SweepCap,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if profile_2d.len() < 3 {
@@ -558,37 +820,197 @@ pub fn make_sweep_advanced(
     if path.len() > 256 {
         return Err("sweep path exceeds 256 points".into());
     }
+    if profile_2d
+        .iter()
+        .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+    {
+        return Err("sweep profile contains non-finite coordinates".into());
+    }
+    if path.iter().any(|p| !p.is_finite()) {
+        return Err("sweep path contains non-finite coordinates".into());
+    }
     let mut prof = profile_2d.to_vec();
-    if poly_area_2d(&prof) < 0.0 {
+    let area = poly_area_2d(&prof);
+    if !area.is_finite() || area.abs() <= 1e-12 {
+        return Err("sweep requires a non-degenerate 2D profile with non-zero area".into());
+    }
+    if area < 0.0 {
         prof.reverse();
     }
     let n = path.len();
+    let ring_scales = if let Some(sc_list) = scales {
+        eval_pchip_scales(sc_list, n, closed, "sweep")?
+    } else {
+        if !scale_end.is_finite() || scale_end < 0.0 {
+            return Err(format!(
+                "sweep scale_end must be finite and >= 0 (got {scale_end})"
+            ));
+        }
+        let sc_end = scale_end.min(100.0);
+        if closed && sc_end <= 1e-6 {
+            return Err("sweep: closed loop requires scale_end > 0".into());
+        }
+        (0..n)
+            .map(|i| {
+                let u = (i as f64) / ((n - 1).max(1) as f64);
+                (1.0 + (sc_end - 1.0) * u).max(0.0)
+            })
+            .collect()
+    };
+
+    let start_apex = !closed && ring_scales[0] <= 1e-6;
+    let end_apex = !closed && ring_scales[n - 1] <= 1e-6;
+    if start_apex && end_apex && n < 3 {
+        return Err("sweep cannot taper both endpoints to 0 on a 2-point path".into());
+    }
+
     let mut m = PolyMesh::new();
     let twist_rad = twist_deg.to_radians();
-    let sc_end = scale_end.clamp(0.05, 10.0);
-    let rings = crate::primitives::add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|i| {
-        let u = (i as f64) / ((n - 1).max(1) as f64);
-        let sc = 1.0 + (sc_end - 1.0) * u;
-        let (st, ct) = (twist_rad * u).sin_cos();
-        prof.iter().map(|&(px, py)| ((px * ct - py * st) * sc, (px * st + py * ct) * sc)).collect()
-    })?;
+    let rings = crate::primitives::add_sweep_rings(
+        &mut m,
+        path,
+        closed,
+        Vec3::Z,
+        up,
+        "sweep",
+        &|i| {
+            if (i == 0 && start_apex) || (i == n - 1 && end_apex) {
+                return vec![(0.0, 0.0)];
+            }
+            let u = (i as f64) / ((n - 1).max(1) as f64);
+            let sc = ring_scales[i];
+            let (st, ct) = (twist_rad * u).sin_cos();
+            prof.iter()
+                .map(|&(px, py)| ((px * ct - py * st) * sc, (px * st + py * ct) * sc))
+                .collect()
+        },
+    )?;
 
     let seg_count = if closed { n } else { n - 1 };
     let np = prof.len();
     for i in 0..seg_count {
         let ni = (i + 1) % n;
+        let a_apex = rings[i].len() == 1;
+        let b_apex = rings[ni].len() == 1;
         for j in 0..np {
             let nj = (j + 1) % np;
-            m.add_face(smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]], op_id, Some("sweep"));
+            if a_apex {
+                m.add_face(
+                    smallvec![rings[i][0], rings[ni][j], rings[ni][nj]],
+                    op_id,
+                    Some("sweep"),
+                );
+            } else if b_apex {
+                m.add_face(
+                    smallvec![rings[i][j], rings[ni][0], rings[i][nj]],
+                    op_id,
+                    Some("sweep"),
+                );
+            } else {
+                m.add_face(
+                    smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]],
+                    op_id,
+                    Some("sweep"),
+                );
+            }
         }
     }
     if !closed {
-        let start_cap: SmallVec<[usize; 4]> = rings[0].iter().copied().collect();
-        m.add_face(start_cap, op_id, Some("cap_start"));
-        let end_cap: SmallVec<[usize; 4]> = rings[n - 1].iter().rev().copied().collect();
-        m.add_face(end_cap, op_id, Some("cap_end"));
+        if !start_apex {
+            if cap == SweepCap::Round {
+                let d_start = (path[0] - path[1]).normalized();
+                add_round_cap(&mut m, &rings[0], path[0], d_start, true, op_id, "cap_start");
+            } else {
+                let start_cap: SmallVec<[usize; 4]> = rings[0].iter().copied().collect();
+                m.add_face(start_cap, op_id, Some("cap_start"));
+            }
+        }
+        if !end_apex {
+            if matches!(cap, SweepCap::Round | SweepCap::RoundTip) {
+                let d_end = (path[n - 1] - path[n - 2]).normalized();
+                add_round_cap(
+                    &mut m,
+                    &rings[n - 1],
+                    path[n - 1],
+                    d_end,
+                    false,
+                    op_id,
+                    "cap_end",
+                );
+            } else {
+                let end_cap: SmallVec<[usize; 4]> = rings[n - 1].iter().rev().copied().collect();
+                m.add_face(end_cap, op_id, Some("cap_end"));
+            }
+        }
     }
     m.ensure_outward_winding();
     crate::primitives::tag_sweep_or_loft_planar_surfaces(&mut m);
     Ok(m)
+}
+
+/// Tapered / capped 3D circular tube supporting `scale_end` (down to `0`), PCHIP `scales`,
+/// and `flat` / `round` / `round_tip` end caps.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tapered tube mirrors make_tube arguments plus scale_end, scales, and cap style"
+)]
+pub fn make_tube_tapered(
+    points: &[Vec3],
+    radius: f64,
+    ring_segs: usize,
+    closed: bool,
+    scale_end: f64,
+    scales: Option<&[f64]>,
+    cap: SweepCap,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return Err(format!("tube requires radius > 0 (got {radius})"));
+    }
+    if points.len() < 2 {
+        return Err("tube requires at least 2 path points".into());
+    }
+    if points.len() > 256 {
+        return Err("tube path exceeds maximum of 256 points".into());
+    }
+    if let Some(bad) = points.iter().position(|p| !p.is_finite()) {
+        return Err(format!("tube: path point {bad} is not finite"));
+    }
+    let same_tol_sq = (radius * 1e-6).powi(2);
+    let mut cleaned: Vec<Vec3> = Vec::with_capacity(points.len());
+    for &p in points {
+        if cleaned.last().is_none_or(|q| (p - *q).len_sq() > same_tol_sq) {
+            cleaned.push(p);
+        }
+    }
+    let mut closed = closed;
+    if cleaned.len() >= 3 && (cleaned[0] - cleaned[cleaned.len() - 1]).len_sq() <= same_tol_sq {
+        cleaned.pop();
+        closed = true;
+    }
+    if cleaned.len() < 2 || (closed && cleaned.len() < 3) {
+        return Err(format!(
+            "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
+            cleaned.len()
+        ));
+    }
+    let ring_segs = ring_segs.clamp(6, 64);
+    let circle: Vec<(f64, f64)> = (0..ring_segs)
+        .map(|j| {
+            let a = std::f64::consts::TAU * (j as f64) / (ring_segs as f64);
+            let (s, c) = a.sin_cos();
+            (radius * c, radius * s)
+        })
+        .collect();
+    make_sweep_advanced_ex(
+        &circle,
+        &cleaned,
+        scale_end,
+        scales,
+        0.0,
+        closed,
+        None,
+        cap,
+        op_id,
+    )
 }

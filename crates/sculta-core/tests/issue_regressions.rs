@@ -1854,3 +1854,659 @@ fn issue_474_unsupported_scene_exports_name_the_supported_route() {
         assert!(!bytes.is_empty(), "{ext}");
     }
 }
+
+#[test]
+fn issue_795_scale_invariant_selectors_and_uppercase_coord_axes() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::math::Vec3;
+    use sculta_core::primitives::make_box;
+    use sculta_core::selector::{EdgeSelector, FaceSelector};
+
+    // 1. Sub-mm box in metres: max_z must select only the top face (1 quad), same as mm.
+    let box_m = make_box(0.01, 0.01, 0.001, 1);
+    let box_mm = make_box(10.0, 10.0, 1.0, 1);
+    assert_eq!(FaceSelector::MaxZ.select(&box_m).len(), 1);
+    assert_eq!(FaceSelector::MaxZ.select(&box_mm).len(), 1);
+    assert_eq!(FaceSelector::MinZ.select(&box_m).len(), 1);
+
+    // 2. Stepped L-solid with 0.25 mm ledge below top (2.25 mm total): top_rim must NOT sweep
+    //    the lower ledge in metres, matching millimetres edge-for-edge.
+    let mut base_mm = make_box(10.0, 10.0, 2.0, 1);
+    base_mm.translate(Vec3::new(0.0, 0.0, 1.0));
+    let mut step_mm = make_box(5.0, 10.0, 0.5, 2);
+    step_mm.translate(Vec3::new(2.5, 0.0, 2.0));
+    let stepped_mm = boolean_op(&base_mm, &step_mm, BoolOp::Union, None, 3).unwrap();
+
+    let mut base_m = make_box(0.01, 0.01, 0.002, 1);
+    base_m.translate(Vec3::new(0.0, 0.0, 0.001));
+    let mut step_m = make_box(0.005, 0.01, 0.0005, 2);
+    step_m.translate(Vec3::new(0.0025, 0.0, 0.002));
+    let stepped_m = boolean_op(&base_m, &step_m, BoolOp::Union, None, 3).unwrap();
+
+    let top_mm = EdgeSelector::TopRim.select(&stepped_mm);
+    let top_m = EdgeSelector::TopRim.select(&stepped_m);
+    assert_eq!(top_m.len(), top_mm.len(), "top_rim count should match m vs mm");
+    assert_eq!(top_m.len(), 4, "only the 4 top-ledge rim edges should match");
+
+    let bot_mm = EdgeSelector::BottomRim.select(&stepped_mm);
+    let bot_m = EdgeSelector::BottomRim.select(&stepped_m);
+    assert_eq!(bot_m.len(), bot_mm.len(), "bottom_rim count should match m vs mm");
+
+    // 3. Uppercase coordinate selectors work both via parse_simple and direct CoordGt/CoordLt.
+    let cube = make_box(2.0, 2.0, 2.0, 1);
+    let x_lo = FaceSelector::parse_simple("x>0").unwrap().select(&cube);
+    let x_hi = FaceSelector::parse_simple("X>0").unwrap().select(&cube);
+    assert_eq!(x_hi, x_lo);
+    assert_eq!(x_hi.len(), 1);
+    let y_hi = FaceSelector::parse_simple("Y<0").unwrap().select(&cube);
+    assert_eq!(y_hi, FaceSelector::parse_simple("y<0").unwrap().select(&cube));
+    assert_eq!(
+        FaceSelector::CoordGt { axis: 'X', val: 0.0 }.select(&cube),
+        x_lo
+    );
+    assert_eq!(
+        FaceSelector::CoordLt { axis: 'Y', val: 0.0 }.select(&cube),
+        y_hi
+    );
+}
+
+#[test]
+fn issue_825_importers_share_single_imported_tag_allocation() {
+    use sculta_core::export::export_mesh_bytes;
+    use sculta_core::import::{import_mesh_bytes, read_stl_bytes};
+    use sculta_core::primitives::make_box;
+
+    let cube = make_box(2.0, 2.0, 2.0, 1);
+    for ext in ["obj", "stl", "glb", "gltf", "3mf", "ply", "off", "dae", "amf", "x3d", "wrl", "usda"] {
+        let bytes = export_mesh_bytes(&cube, ext).unwrap_or_else(|e| panic!("export {ext}: {e}"));
+        let mesh = import_mesh_bytes(&bytes, ext).unwrap_or_else(|e| panic!("import {ext}: {e}"));
+        assert!(mesh.faces.len() >= 6, "{ext}: expected multiple faces");
+        let first_ptr = mesh.faces[0].tags[0].as_str().as_ptr();
+        for (i, f) in mesh.faces.iter().enumerate() {
+            assert_eq!(f.tags[0].as_str(), "imported", "{ext} face {i}");
+            assert_eq!(
+                f.tags[0].as_str().as_ptr(),
+                first_ptr,
+                "{ext} face {i} must share the same interned 'imported' tag allocation"
+            );
+        }
+    }
+
+    // Also verify ASCII STL branch shares one tag allocation across all facets.
+    let ascii_stl = b"solid s\n\
+        facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\n\
+        facet normal 0 0 1\n outer loop\n  vertex 1 0 0\n  vertex 1 1 0\n  vertex 0 1 0\n endloop\nendfacet\n\
+        endsolid s\n";
+    let mesh = read_stl_bytes(ascii_stl).expect("ascii stl");
+    assert_eq!(mesh.faces.len(), 2);
+    assert_eq!(
+        mesh.faces[0].tags[0].as_str().as_ptr(),
+        mesh.faces[1].tags[0].as_str().as_ptr()
+    );
+}
+
+#[test]
+fn issue_819_strict_rejects_inverted_outer_shell_but_allows_cavities() {
+    use sculta_core::boolean::{boolean_op, has_inverted_outer_shell, BoolOp};
+    use sculta_core::primitives::make_box;
+
+    // 1. Two disjoint boxes where the second outer shell is inverted (net volume stays > 0).
+    let mut big = make_box(4.0, 4.0, 4.0, 1);
+    let mut small = make_box(1.0, 1.0, 1.0, 2);
+    small.translate(Vec3::new(6.0, 0.0, 0.0));
+    for f in &mut small.faces {
+        f.verts.reverse();
+    }
+    big.append_mesh(&small);
+    assert!(big.signed_volume() > 0.0);
+    assert!(
+        has_inverted_outer_shell(&big),
+        "disjoint inverted shell must be flagged"
+    );
+
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    let err = scene
+        .set_part("bad", big)
+        .expect_err("strict mode must reject inverted outer shell")
+        .to_string();
+    assert!(err.contains("inside-out"), "{err}");
+
+    // 2. Legitimate internal cavity (negative-volume shell enclosed inside positive shell) is allowed.
+    let outer = make_box(4.0, 4.0, 4.0, 1);
+    let inner = make_box(2.0, 2.0, 2.0, 2);
+    let hollow = boolean_op(&outer, &inner, BoolOp::Difference, None, 3).expect("hollow box");
+    assert!(
+        !has_inverted_outer_shell(&hollow),
+        "enclosed cavity must not be mistaken for an inverted outer shell"
+    );
+    scene
+        .set_part("hollow", hollow)
+        .expect("strict mode accepts enclosed cavity");
+}
+
+#[test]
+fn issue_799_inset_merges_coplanar_regions_on_boolean_and_bisected_faces() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::ops::inset_faces;
+    use sculta_core::primitives::{make_box, make_cylinder};
+    use sculta_core::remesh::bisect_mesh;
+    use sculta_core::selector::FaceSelector;
+
+    // 1. Box with through-hole: top face is boolean-triangulated into 36 triangles around the bore.
+    let base = boolean_op(
+        &make_box(2.0, 2.0, 1.0, 1),
+        &make_cylinder(0.3, 2.0, 32, 2),
+        BoolOp::Difference,
+        None,
+        3,
+    )
+    .expect("box cut cyl");
+    let top_sel = FaceSelector::parse_simple("top").unwrap();
+    assert_eq!(top_sel.select(&base).len(), 36);
+
+    for (amount, depth, expected_vol) in [
+        (0.05, -0.05, 3.545),
+        (0.005, -0.05, 3.534),
+        (0.05, 0.0, 3.719),
+    ] {
+        let res = inset_faces(&base, &top_sel, amount, depth, 4).expect("merged inset");
+        let inv = MeshInvariants::compute(&res);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+        assert_eq!(inv.genus, 1);
+        assert!(
+            (inv.volume - expected_vol).abs() < 0.01,
+            "amount={amount} depth={depth}: got vol={}",
+            inv.volume
+        );
+        let rim_count = res
+            .faces
+            .iter()
+            .filter(|f| f.tags.iter().any(|t| t == "rim"))
+            .count();
+        assert_eq!(
+            rim_count, 36,
+            "merged outer square (4) + 32-gon bore (32) = 36 rim faces, not 36*3=108 per-triangle rims"
+        );
+    }
+
+    // Oversized inset that makes the hole border hit the outer border must fail cleanly.
+    let err = inset_faces(&base, &top_sel, 0.9, -0.05, 4).unwrap_err();
+    assert!(err.contains("offset hole reaches outer border"), "{err}");
+
+    // 2. Bisected box: top face is split into multiple coplanar triangles.
+    let half = bisect_mesh(
+        &make_box(2.0, 2.0, 1.0, 1),
+        Vec3::new(1.0, 0.0, 0.0),
+        0.0,
+        false,
+        2,
+    )
+    .expect("bisect");
+    assert!(top_sel.select(&half).len() > 1, "bisect splits top face");
+    let half_inset = inset_faces(&half, &top_sel, 0.05, -0.05, 3).expect("bisected inset");
+    let inv = MeshInvariants::compute(&half_inset);
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+    assert!((inv.volume - 1.907).abs() < 0.01, "got vol={}", inv.volume);
+    let rim_count = half_inset
+        .faces
+        .iter()
+        .filter(|f| f.tags.iter().any(|t| t == "rim"))
+        .count();
+    let inner_count = half_inset
+        .faces
+        .iter()
+        .filter(|f| f.tags.iter().any(|t| t == "inner"))
+        .count();
+    assert_eq!(rim_count, 4);
+    assert_eq!(inner_count, 1);
+
+    // 3. Concave L-shaped boolean-triangulated top face.
+    let mut notch = make_box(1.0, 1.0, 2.0, 2);
+    notch.translate(Vec3::new(0.5, 0.5, 0.0));
+    let l_plate = boolean_op(&make_box(2.0, 2.0, 1.0, 1), &notch, BoolOp::Difference, None, 3)
+        .expect("L-plate");
+    let l_inset = inset_faces(&l_plate, &top_sel, 0.05, -0.05, 4).expect("concave L inset");
+    let l_inv = MeshInvariants::compute(&l_inset);
+    assert!(l_inv.watertight && l_inv.non_manifold_edges == 0 && l_inv.boundary_edges == 0);
+    let l_rims = l_inset
+        .faces
+        .iter()
+        .filter(|f| f.tags.iter().any(|t| t == "rim"))
+        .count();
+    assert_eq!(l_rims, 6);
+}
+
+#[test]
+fn issue_775_extrude2d_rejects_holes_outside_touching_or_overlapping() {
+    use sculta_core::curves::make_extrude_2d_with_holes;
+    let outer = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+    let sq = |x0: f64, y0: f64, x1: f64, y1: f64| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    for (holes, needle) in [
+        (vec![sq(5.0, 5.0, 6.0, 6.0)], "hole 0 must lie strictly inside"),
+        (vec![sq(0.0, 1.0, 1.0, 2.0)], "hole 0 must lie strictly inside"),
+        (vec![sq(3.0, 1.0, 5.0, 2.0)], "hole 0 must lie strictly inside"),
+        (
+            vec![sq(1.0, 1.0, 2.5, 2.0), sq(2.0, 1.0, 3.0, 2.0)],
+            "holes 0 and 1 overlap",
+        ),
+        (
+            vec![sq(1.0, 1.0, 2.0, 2.0), sq(2.0, 1.0, 3.0, 2.0)],
+            "holes 0 and 1 overlap",
+        ),
+        (
+            vec![sq(1.0, 1.0, 3.0, 3.0), sq(1.5, 1.5, 2.5, 2.5)],
+            "holes 0 and 1 overlap",
+        ),
+    ] {
+        let err = make_extrude_2d_with_holes(&outer, &holes, 0.0, 1.0, 1).unwrap_err();
+        assert!(err.contains(needle), "{holes:?}: {err}");
+    }
+    let valid = make_extrude_2d_with_holes(
+        &outer,
+        &[sq(0.5, 0.5, 1.5, 1.5), sq(2.0, 2.0, 3.0, 3.0)],
+        0.0,
+        1.0,
+        1,
+    )
+    .expect("two disjoint interior holes");
+    let inv = MeshInvariants::compute(&valid);
+    assert!(inv.watertight && (inv.volume - 14.0).abs() < 1e-6, "{inv:?}");
+}
+
+#[test]
+fn issue_818_invariants_tri_fast_path_matches_general_path() {
+    use sculta_core::primitives::make_box;
+
+    // Adding a disjoint valid quad cube forces the general path while shifting counts by exact constants.
+    let assert_matches_general = |tri_mesh: &PolyMesh, label: &str| {
+        let inv_tri = MeshInvariants::compute(tri_mesh);
+        let mut with_quad = tri_mesh.clone();
+        let mut qbox = make_box(1.0, 1.0, 1.0, 99);
+        qbox.translate(Vec3::new(1000.0, 1000.0, 1000.0));
+        with_quad.append_mesh(&qbox);
+        let inv_gen = MeshInvariants::compute(&with_quad);
+        assert_eq!(inv_tri.edges + 12, inv_gen.edges, "{label}: edges");
+        assert_eq!(inv_tri.boundary_edges, inv_gen.boundary_edges, "{label}: boundary");
+        assert_eq!(inv_tri.non_manifold_edges, inv_gen.non_manifold_edges, "{label}: nm_edges");
+        assert_eq!(inv_tri.non_manifold_verts, inv_gen.non_manifold_verts, "{label}: nm_verts");
+        assert_eq!(inv_tri.consistent_winding, inv_gen.consistent_winding, "{label}: cw");
+        assert_eq!(inv_tri.components + 1, inv_gen.components, "{label}: components");
+        assert_eq!(inv_tri.watertight, inv_gen.watertight, "{label}: watertight");
+    };
+
+    // 1. Closed triangulated box.
+    let mut closed = PolyMesh::new();
+    add_tet(&mut closed, Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z);
+    assert_matches_general(&closed, "closed_tet");
+
+    // 2. Open mesh (missing one face -> 3 boundary edges).
+    let mut open = closed.clone();
+    open.faces.pop();
+    assert_matches_general(&open, "open_tet");
+
+    // 3. Pinched vertex (two tets sharing one corner).
+    let mut pinched = closed.clone();
+    add_tet(
+        &mut pinched,
+        Vec3::ZERO,
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    );
+    pinched.weld_and_clean(1e-9);
+    let p_inv = MeshInvariants::compute(&pinched);
+    assert_eq!(p_inv.non_manifold_verts, 1);
+    assert_eq!(p_inv.boundary_edges, 0);
+    assert_eq!(p_inv.non_manifold_edges, 0);
+    assert!(p_inv.consistent_winding);
+    assert!(!p_inv.watertight);
+    assert_matches_general(&pinched, "pinched_tets");
+
+    // 4. Non-manifold edge (3 triangles sharing one edge).
+    let mut fin = closed.clone();
+    let v_extra = fin.add_vert(Vec3::new(0.5, 0.5, -1.0));
+    fin.add_face(vec![0, 1, v_extra], 0, None);
+    assert_matches_general(&fin, "nm_edge_fin");
+
+    // 5. Flipped face winding on closed shell.
+    let mut flipped = closed.clone();
+    flipped.faces[0].verts.reverse();
+    assert_matches_general(&flipped, "flipped_tet");
+}
+
+#[test]
+fn issue_829_pinched_vertex_skips_bad_edge_diagnosis_with_identical_message() {
+    let mut pinched = PolyMesh::new();
+    add_tet(&mut pinched, Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z);
+    add_tet(
+        &mut pinched,
+        Vec3::ZERO,
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    );
+    pinched.weld_and_clean(1e-9);
+
+    let mut strict_scene = Scene::new();
+    strict_scene.strict_manifold = true;
+    let err = strict_scene.set_part("p", pinched.clone()).unwrap_err().to_string();
+    assert!(err.contains("NMV=1") && err.contains("B=0") && err.contains("NM=0"), "{err}");
+    assert!(!err.contains("bad edge"), "pinched vertex has no bad edges: {err}");
+
+    let mut loose = Scene::new();
+    loose.strict_manifold = false;
+    loose.set_part("p", pinched).unwrap();
+    let obs = loose.observe(0.0, None);
+    assert!(!obs.ok);
+    let w = obs.warnings.join(" | ");
+    assert!(w.contains("invalid solid") && !w.contains("bad edge"), "{w}");
+}
+
+#[test]
+fn issue_828_817_823_self_intersection_predicates_and_bvh_self_walk_agree() {
+    use sculta_core::boolean::{
+        check_self_intersections_with_witness, face_pairs_self_intersect, SELF_INTERSECTION_BUDGET,
+    };
+    use sculta_core::primitives::make_box;
+
+    // Quad box + triangulated box: clean in both full check and all-pairs check.
+    let qbox = make_box(2.0, 2.0, 2.0, 1);
+    let mut tbox = PolyMesh::new();
+    for &v in &qbox.verts {
+        tbox.add_vert(v);
+    }
+    for fi in 0..qbox.faces.len() {
+        for tri in qbox.triangulate_face(fi) {
+            tbox.add_face(tri.to_vec(), 0, None);
+        }
+    }
+    for (label, m) in [("quad_box", &qbox), ("tri_box", &tbox)] {
+        assert_eq!(check_self_intersections_with_witness(m, SELF_INTERSECTION_BUDGET).0, OverlapCheck::Clear, "{label}");
+        let all_pairs: Vec<(usize, usize)> = (0..m.faces.len())
+            .flat_map(|i| ((i + 1)..m.faces.len()).map(move |j| (i, j)))
+            .collect();
+        assert!(!face_pairs_self_intersect(m, &all_pairs), "{label}");
+    }
+
+    // Two overlapping boxes in one mesh: both full check and listed pairs detect crossing.
+    let mut crossing = make_box(2.0, 2.0, 2.0, 1);
+    let mut other = make_box(2.0, 2.0, 2.0, 2);
+    other.translate(Vec3::new(0.5, 0.5, 0.5));
+    let split = crossing.faces.len();
+    crossing.append_mesh(&other);
+    assert_eq!(
+        check_self_intersections_with_witness(&crossing, SELF_INTERSECTION_BUDGET).0,
+        OverlapCheck::Overlap
+    );
+    let cross_pairs: Vec<(usize, usize)> = (0..split)
+        .flat_map(|i| (split..crossing.faces.len()).map(move |j| (i, j)))
+        .collect();
+    assert!(face_pairs_self_intersect(&crossing, &cross_pairs));
+    let rev_pairs: Vec<(usize, usize)> = cross_pairs.iter().map(|&(a, b)| (b, a)).collect();
+    assert!(face_pairs_self_intersect(&crossing, &rev_pairs));
+
+    // Invalid, self, and out-of-range pairs report false without panicking.
+    assert!(!face_pairs_self_intersect(&crossing, &[(0, 0), (999, 0), (0, 999)]));
+
+    // Subdivided clean mesh (~6k tris) clears cleanly through the zero-Tri-copy BVH self-walk.
+    let dense = sculta_core::ops::subsurf_catmull_clark(&qbox, 4, 2);
+    let (ov, wit) = check_self_intersections_with_witness(&dense, SELF_INTERSECTION_BUDGET);
+    assert_eq!(ov, OverlapCheck::Clear);
+    assert!(wit.is_none());
+}
+
+#[test]
+fn issue_826_827_stl_binary_and_ascii_fast_paths_preserve_weld_and_errors() {
+    use sculta_core::export::write_stl_binary_bytes;
+    use sculta_core::import::read_stl_bytes;
+    use sculta_core::primitives::make_box;
+
+    // 1. Binary STL roundtrip preserves exact vertex count and watertightness.
+    let cube = make_box(2.0, 2.0, 2.0, 1);
+    let bin = write_stl_binary_bytes(&cube).expect("write binary STL");
+    let loaded = read_stl_bytes(&bin).expect("binary STL");
+    let inv = MeshInvariants::compute(&loaded);
+    assert!(inv.watertight && inv.verts == 8 && inv.faces == 12, "{inv:?}");
+
+    // Binary STL with -0.0 and +0.0 welds them to the same vertex.
+    let mut neg_zero_bin = vec![0u8; 84 + 50];
+    neg_zero_bin[80..84].copy_from_slice(&1u32.to_le_bytes());
+    let put_v = |buf: &mut [u8], off: usize, v: [f32; 3]| {
+        for (i, c) in v.into_iter().enumerate() {
+            buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+        }
+    };
+    put_v(&mut neg_zero_bin, 84 + 12, [-0.0, 0.0, 0.0]);
+    put_v(&mut neg_zero_bin, 84 + 24, [1.0, 0.0, 0.0]);
+    put_v(&mut neg_zero_bin, 84 + 36, [0.0, 1.0, 0.0]);
+    let m0 = read_stl_bytes(&neg_zero_bin).expect("-0.0 binary STL");
+    assert_eq!(m0.verts.len(), 3);
+
+    // 2. ASCII STL edge cases: CRLF, tabs, mixed case, Unicode whitespace, vertical tab, no trailing newline.
+    let ascii = "SOLID s\r\n\
+        \tFaCeT normal 0 0 1\r\n\
+        \t  OUTER loop\r\n\
+        \t    VERTEX\t0\u{00A0}0\t0\r\n\
+        \x0b   vertex 1 0 0\r\n\
+        \t    vertex 0 1 0\r\n\
+        \t  ENDLOOP\r\n\
+        \tEndFacet\r\n\
+        facet normal 0 0 1\n\
+          outer loop\n\
+            vertex 1 0 0\n\
+            vertex 1 1 0\n\
+            vertex 0 1 0\n\
+          endloop\n\
+        endfacet\n\
+        endsolid s";
+    let ma = read_stl_bytes(ascii.as_bytes()).expect("exotic ASCII STL");
+    assert_eq!(ma.verts.len(), 4);
+    assert_eq!(ma.faces.len(), 2);
+
+    // Error paths stay intact.
+    assert!(read_stl_bytes(b"solid s\nvertex 0 0 0\nendsolid\n").is_err());
+    assert!(read_stl_bytes(b"solid s\nfacet normal 0 0 1\nvertex 0 0 0\nendsolid\n").is_err());
+    assert!(read_stl_bytes(b"solid s\nfacet normal 0 0 1\nvertex NaN 0 0\nvertex 1 0 0\nvertex 0 1 0\nendfacet\nendsolid\n").is_err());
+    assert!(read_stl_bytes(&[0xff, 0xfe, 0xfd]).is_err());
+}
+
+#[test]
+fn issue_820_indexed_triangles_export_and_glb_roundtrip() {
+    use sculta_core::export::{
+        export_indexed_triangles, write_glb_bytes, write_indexed_triangles_bytes,
+    };
+    use sculta_core::import::read_glb_bytes;
+    use sculta_core::primitives::make_box;
+
+    let mut cube = make_box(2.0, 2.0, 2.0, 1);
+    cube.translate(Vec3::new(1.0e7, 0.0, 0.0));
+
+    let idx = export_indexed_triangles(&cube);
+    assert_eq!(idx.positions.len(), cube.verts.len() * 3);
+    assert_eq!(idx.indices.len(), 12 * 3);
+
+    // Packed exact-size buffer with f64-to-display centering keeps sub-unit precision at 1e7.
+    let bb = cube.aabb();
+    let center = bb.center();
+    let buf = write_indexed_triangles_bytes(&cube, |p| p - center).expect("packed indexed tris");
+    assert_eq!(buf.len(), 8 + cube.verts.len() * 12 + 12 * 12);
+    let nv = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let ni = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    assert_eq!((nv, ni), (8, 36));
+    let x0 = f32::from_le_bytes(buf[8..12].try_into().unwrap());
+    assert!((x0.abs() - 1.0).abs() < 1e-6, "centered x={x0}");
+
+    // GLB roundtrip with right-sized GroupBuilder stays intact.
+    let glb = write_glb_bytes(&make_box(2.0, 2.0, 2.0, 1), true).expect("glb");
+    let reloaded = read_glb_bytes(&glb).expect("reload glb");
+    let inv = MeshInvariants::compute(&reloaded);
+    assert!(inv.watertight && (inv.volume - 8.0).abs() < 1e-4, "{inv:?}");
+}
+
+#[test]
+fn issue_767_gear_shell_survives_tooth_neck_pinch_band() {
+    for (z, m, h, band) in [
+        (20_usize, 0.1, 0.3, [0.074, 0.078, 0.082, 0.086, 0.088]),
+        (8, 0.1, 0.5, [0.089, 0.091, 0.093, 0.095, 0.097]),
+        (12, 0.1, 0.5, [0.095, 0.097, 0.099, 0.101, 0.103]),
+    ] {
+        let g = sculta_core::primitives::make_gear(z, m, h, 20.0, 0.0, 1).unwrap();
+        let g_vol = MeshInvariants::compute(&g).volume;
+        let mut prev_vol = 0.0;
+        for t in band {
+            for open in [true, false] {
+                let shelled = sculta_core::ops::shell_solid(&g, t, open, 2)
+                    .unwrap_or_else(|e| panic!("gear({z}, m={m})|shell({t}, open={open}): {e}"));
+                let inv = MeshInvariants::compute(&shelled);
+                assert!(
+                    inv.watertight
+                        && inv.consistent_winding
+                        && inv.non_manifold_edges == 0
+                        && inv.boundary_edges == 0,
+                    "gear({z})|shell({t}, open={open}): {inv:?}"
+                );
+                assert!(inv.volume > 0.0 && inv.volume < g_vol);
+                if open {
+                    assert!(inv.volume >= prev_vol, "wall volume must grow with thickness");
+                    prev_vol = inv.volume;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_763_many_vertex_360pt_knob_boolean_exact_without_shift() {
+    use sculta_core::boolean::{boolean_op, with_tool_nudge_report, BoolOp};
+    use sculta_core::curves::make_extrude_2d_with_holes;
+    use sculta_core::primitives::make_box;
+
+    let mut plate = make_box(30.0, 30.0, 3.0, 1);
+    plate.translate(Vec3::new(0.0, 0.0, 1.5));
+
+    for shift in [0usize, 1, 72] {
+        let pts: Vec<(f64, f64)> = (0..360)
+            .map(|i| {
+                let k = ((i + shift) % 360) as f64;
+                let r = 8.0 + 0.3 * (k * 0.087266463).sin();
+                (r * (k * 0.017453293).cos(), r * (k * 0.017453293).sin())
+            })
+            .collect();
+        let knob = make_extrude_2d_with_holes(&pts, &[], 2.5, 4.5, 2).expect("knob");
+        let (res, nudges) =
+            with_tool_nudge_report(|| boolean_op(&plate, &knob, BoolOp::Union, None, 3))
+                .expect("360-pt union");
+        assert!(nudges.is_empty(), "shift={shift} used tool nudge: {nudges:?}");
+        let inv = MeshInvariants::compute(&res);
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.genus == 0,
+            "shift={shift}: {inv:?}"
+        );
+        assert!((inv.volume - 3001.789).abs() < 0.05, "shift={shift} vol={}", inv.volume);
+    }
+
+    // Cut through-hole with 240-pt lobed outline also succeeds cleanly without shift.
+    let pts240: Vec<(f64, f64)> = (0..240)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / 240.0;
+            let r = 8.0 + 0.3 * (5.0 * a).sin();
+            (r * a.cos(), r * a.sin())
+        })
+        .collect();
+    let cutter = make_extrude_2d_with_holes(&pts240, &[], -0.5, 3.5, 4).expect("cutter");
+    let (cut_res, nudges) =
+        with_tool_nudge_report(|| boolean_op(&plate, &cutter, BoolOp::Difference, None, 5))
+            .expect("240-pt cut");
+    assert!(nudges.is_empty(), "240-pt cut nudged: {nudges:?}");
+    let cut_inv = MeshInvariants::compute(&cut_res);
+    assert!(cut_inv.watertight && cut_inv.genus == 1, "{cut_inv:?}");
+}
+
+#[test]
+fn issue_788_symmetric_bevel_miter_creases_and_2x_ssaa() {
+    use sculta_core::ops::bevel_edges;
+    use sculta_core::primitives::make_box;
+    use sculta_core::render::{render_view_png_with_options, PreviewOptions};
+    use sculta_core::selector::EdgeSelector;
+
+    let b = make_box(200.0, 140.0, 200.0, 1);
+    let b1 = bevel_edges(&b, &EdgeSelector::Vertical, 24.0, 1, 2).expect("vertical bevel");
+    let m = bevel_edges(&b1, &EdgeSelector::TopRim, 12.0, 1, 3).expect("top_rim bevel");
+
+    // Default planar crease threshold (25 deg) captures all 8 symmetric 31.4 deg miter edges,
+    // matching explicit crease_angle_deg = Some(25.0) byte-for-byte.
+    let def_png =
+        render_view_png_with_options(&m, 256, "iso", PreviewOptions::default()).expect("iso");
+    let explicit_25 = render_view_png_with_options(
+        &m,
+        256,
+        "iso",
+        PreviewOptions {
+            crease_angle_deg: Some(25.0),
+            ..Default::default()
+        },
+    )
+    .expect("iso 25");
+    assert_eq!(def_png, explicit_25, "default should draw all 31.4 deg planar bevel miters");
+
+    let suppressed_40 = render_view_png_with_options(
+        &m,
+        256,
+        "iso",
+        PreviewOptions {
+            crease_angle_deg: Some(40.0),
+            ..Default::default()
+        },
+    )
+    .expect("iso 40");
+    assert_ne!(def_png, suppressed_40, "31.4 deg miter edges must visibly render at default");
+
+    // Opt-in 2x SSAA produces a valid PNG of the same 256x256 dimensions and softens jagged edges.
+    let aa_png = render_view_png_with_options(
+        &m,
+        256,
+        "iso",
+        PreviewOptions {
+            aa: true,
+            ..Default::default()
+        },
+    )
+    .expect("iso aa");
+    assert_eq!(&aa_png[..8], b"\x89PNG\r\n\x1a\n");
+    let w = u32::from_be_bytes(aa_png[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(aa_png[20..24].try_into().unwrap());
+    assert_eq!((w, h), (256, 256));
+    assert_ne!(def_png, aa_png, "2x SSAA must produce antialiased output distinct from 1x");
+}
+
+#[test]
+fn issue_146_svg_blueprint_hlr_and_adaptive_vol() {
+    use sculta_core::primitives::make_box;
+    use sculta_core::render::render_blueprint_svg_string;
+
+    // 1. Isometric panel removes the 3 hidden back edges of a box (9 visible edges, not 12).
+    let cube = make_box(2.0, 2.0, 2.0, 1);
+    let svg = render_blueprint_svg_string(&cube, "cube").expect("svg");
+    let iso_start = svg.find("ISOMETRIC 3/4").expect("iso panel");
+    let iso_end = svg[iso_start..].find("</g>").expect("iso group end") + iso_start;
+    let iso_section = &svg[iso_start..iso_end];
+    let iso_lines = iso_section.matches("<line ").count();
+    assert_eq!(
+        iso_lines, 9,
+        "isometric HLR of a cube should show 9 visible edges (hiding 3 back edges), got {iso_lines}"
+    );
+    assert!(
+        !iso_section.contains("stroke-dasharray"),
+        "isometric panel should hide occluded edges rather than drawing wireframe"
+    );
+
+    // 2. Tiny mm-scale box in metres prints scientific volume instead of 0.0000.
+    let tiny = make_box(0.01, 0.01, 0.01, 1);
+    let tiny_svg = render_blueprint_svg_string(&tiny, "tiny").expect("tiny svg");
+    assert!(
+        tiny_svg.contains("VOL:  1.000e-6 m^3"),
+        "expected scientific volume in SVG title block, got: {}",
+        &tiny_svg[tiny_svg.find("VOL:").unwrap_or(0)..]
+    );
+}

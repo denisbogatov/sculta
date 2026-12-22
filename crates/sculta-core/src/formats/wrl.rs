@@ -541,6 +541,7 @@ impl WrlParser {
             });
         }
         let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let imported_tag = [crate::mesh::Tag::from("imported")];
         let mut ring: SmallVec<[usize; 4]> = SmallVec::new();
         for idx in coord_idx.into_iter().chain(std::iter::once(-1)) {
             if idx < 0 {
@@ -555,7 +556,7 @@ impl WrlParser {
                         ring.reverse();
                     }
                     if ring.len() >= 3 {
-                        mesh.add_face(std::mem::take(&mut ring), 0, Some("imported"));
+                        mesh.add_face_with_tags(std::mem::take(&mut ring), 0, None, &imported_tag);
                         self.total_faces += 1;
                     }
                 }

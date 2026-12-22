@@ -62,13 +62,13 @@ fn print_help() {
          USAGE:\n\
            sculta-cad inspect-step <file.step> [--json]\n\
            sculta-cad import-step <file.step> [--out <path.(glb|step|3mf|stl|obj|svg|png)>] [--view quad|iso|front|top] [--size <px>] [--no-strict] [--json]\n\
-           sculta-cad convert <input.(step|stp|sculta|glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend)> [<output> | -o a,b,...] [--from FMT] [--to FMT] [--dialect pipe|compact] [--from-unit UNIT] [--to-unit|--unit UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot P] [--smooth DEG] [--size PX] [--view VIEW] [--json]\n\
+           sculta-cad convert <input.(step|stp|sculta|glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend)> [<output> | -o a,b,...] [--from FMT] [--to FMT] [--dialect pipe|compact] [--from-unit UNIT] [--to-unit|--unit UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot P] [--smooth DEG] [--size PX] [--view VIEW] [--json]\n\
            sculta-cad cnc-check <file.(sculta|step|glb|obj|stl)> [--machine 3axis|5axis|lathe] [--material alu6061|steel304|brass360|delrin] [--min-endmill-r <mm>] [--scale <f64>] [--json]\n\
            sculta-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]\n\
            sculta-cad hardware [<M2..M12>] [--json]\n\
            sculta-cad params <script.sculta> [--set <name>=<val>]... [--no-bounds] [--out <path>] [--view <v>] [--size <px>] [--json]\n\
            sculta-cad probe <file.(sculta|step|glb|obj|stl)> --point <x,y,z> [--part <name>] [--json]\n\
-           sculta-cad --mcp [--root DIR]...   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
+           sculta-cad --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal\n\
            sculta-cad --version\n\
            sculta-cad --help",
         env!("CARGO_PKG_VERSION")
@@ -86,8 +86,16 @@ fn main() {
         return;
     }
     if args[0] == "--mcp" {
+        let (log_path, root_args) =
+            match mcp::extract_log_arg(&args[1..], std::env::var("SCULTA_MCP_LOG").ok()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    process::exit(ExitCode::UsageErr as i32);
+                }
+            };
         let roots = match sculta_core::fs_roots::parse_mcp_root_args(
-            &args[1..],
+            &root_args,
             std::env::var(sculta_core::fs_roots::ROOT_ENV).ok(),
         ) {
             Ok(r) => r,
@@ -96,7 +104,7 @@ fn main() {
                 process::exit(ExitCode::UsageErr as i32);
             }
         };
-        if let Err(e) = mcp::run_stdio_server_with_roots(&roots) {
+        if let Err(e) = mcp::run_stdio_server_with_roots_and_log(&roots, log_path.as_deref()) {
             eprintln!("error: MCP stdio I/O failed: {e}");
             process::exit(ExitCode::RuntimeErr as i32);
         }
@@ -356,8 +364,13 @@ fn cmd_cnc_check(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
         );
     } else {
         for report in &reports {
+            let undercut_str = if report.undercut_area_mm2 > 1e-4 {
+                format!("  undercut_area={:.2} mm²", report.undercut_area_mm2)
+            } else {
+                String::new()
+            };
             println!(
-                "CNC DFM [{} | {} / {:?}]  overall={:?}  setups={}  size=[{:.1} x {:.1} x {:.1} mm]",
+                "CNC DFM [{} | {} / {:?}]  overall={:?}  setups={}{undercut_str}  size=[{:.1} x {:.1} x {:.1} mm]",
                 report.part_name,
                 report.machine.label(),
                 report.material,
@@ -367,6 +380,16 @@ fn cmd_cnc_check(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
                 report.size_mm[1],
                 report.size_mm[2]
             );
+            if let Some(acc) = &report.accessibility {
+                let dirs: Vec<&str> = acc.setup_directions.iter().map(|d| d.label()).collect();
+                println!(
+                    "  machined faces: {} (excluded {} stock-envelope; rule: {})  dirs=[{}]",
+                    acc.machined_faces,
+                    acc.stock_envelope_faces,
+                    acc.machined_face_rule,
+                    dirs.join(", ")
+                );
+            }
             for c in &report.checks {
                 let badge = match c.status {
                     CncCheckStatus::Pass => "PASS",
@@ -794,6 +817,10 @@ fn cmd_convert(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             "--merge" => {
                 opts.parts = PartMode::Merge;
+                i += 1;
+            }
+            "--repair" => {
+                opts.repair = true;
                 i += 1;
             }
             "--ascii" => {

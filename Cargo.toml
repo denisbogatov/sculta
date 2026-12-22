@@ -56,6 +56,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"

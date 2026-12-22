@@ -159,3 +159,29 @@ fn unsupported_later_format_preserves_existing_output() {
     }
     std::fs::remove_file(saved).expect("remove fixture");
 }
+
+#[test]
+fn issue_808_cli_export_note_lists_omitted_parts_and_instances() {
+    let out_mix = tmp_glb("808_mix");
+    let (code, err) = run_sculta(
+        &["eval", "--strict", "--out", out_mix.to_str().unwrap(), "-"],
+        "a = box(1,1,1)\n_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n",
+    );
+    let _ = std::fs::remove_file(&out_mix);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("only the last part ('a')")
+            && err.contains("omitted: s_0, s_1")
+            && err.contains("--scene"),
+        "{err}"
+    );
+
+    let out_inst = tmp_glb("808_instonly");
+    let (code, err) = run_sculta(
+        &["eval", "--strict", "--out", out_inst.to_str().unwrap(), "-"],
+        "_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n",
+    );
+    let _ = std::fs::remove_file(&out_inst);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("NOTE:"), "instance-only scene already exports all instances: {err}");
+}

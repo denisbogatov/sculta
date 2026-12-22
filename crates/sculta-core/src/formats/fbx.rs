@@ -842,6 +842,7 @@ pub fn read_fbx_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                 });
             }
             let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+            let imported_tag = [crate::mesh::Tag::from("imported")];
             let mut ring: SmallVec<[usize; 4]> = SmallVec::new();
 
             for &raw_idx in pvi {
@@ -879,7 +880,7 @@ pub fn read_fbx_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                         ring.reverse();
                     }
                     if ring.len() >= 3 {
-                        mesh.add_face(std::mem::take(&mut ring), 0, Some("imported"));
+                        mesh.add_face_with_tags(std::mem::take(&mut ring), 0, None, &imported_tag);
                         total_faces += 1;
                     } else {
                         ring.clear();

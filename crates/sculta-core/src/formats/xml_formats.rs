@@ -698,6 +698,7 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
             }
         }
         let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let imported_tag = [crate::mesh::Tag::from("imported")];
         for f in &geo.faces {
             let mut ring: SmallVec<[usize; 4]> = SmallVec::new();
             for &raw_vi in f {
@@ -726,7 +727,7 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                 ring.reverse();
             }
             if ring.len() >= 3 {
-                mesh.add_face(ring, 0, Some("imported"));
+                mesh.add_face_with_tags(ring, 0, None, &imported_tag);
             }
         }
         if !mesh.faces.is_empty() {
@@ -1025,6 +1026,7 @@ pub fn read_amf_parts(bytes: &[u8]) -> Result<(Unit, Vec<(String, PolyMesh)>), S
                                 });
                             }
                             let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+                            let imported_tag = [crate::mesh::Tag::from("imported")];
                             for [i0, i1, i2] in raw_tris.drain(..) {
                                 let (Some(&p0), Some(&p1), Some(&p2)) =
                                     (raw_verts.get(i0), raw_verts.get(i1), raw_verts.get(i2))
@@ -1041,10 +1043,11 @@ pub fn read_amf_parts(bytes: &[u8]) -> Result<(Unit, Vec<(String, PolyMesh)>), S
                                     .entry(exact_position_key(p2))
                                     .or_insert_with(|| mesh.add_vert(p2));
                                 if a != b && b != c && c != a {
-                                    mesh.add_face(
+                                    mesh.add_face_with_tags(
                                         SmallVec::from_slice(&[a, b, c]),
                                         0,
-                                        Some("imported"),
+                                        None,
+                                        &imported_tag,
                                     );
                                 }
                             }
@@ -1327,6 +1330,7 @@ pub fn read_x3d_parts(bytes: &[u8], convert_yup: bool) -> Result<Vec<(String, Po
             });
         }
         let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let imported_tag = [crate::mesh::Tag::from("imported")];
         for f in faces {
             if *total_faces >= MAX_IMPORT_FACES {
                 return Err(format!("X3D exceeds max face budget ({MAX_IMPORT_FACES})"));
@@ -1356,7 +1360,7 @@ pub fn read_x3d_parts(bytes: &[u8], convert_yup: bool) -> Result<Vec<(String, Po
                 ring.reverse();
             }
             if ring.len() >= 3 {
-                mesh.add_face(ring, 0, Some("imported"));
+                mesh.add_face_with_tags(ring, 0, None, &imported_tag);
                 *total_faces += 1;
             }
         }

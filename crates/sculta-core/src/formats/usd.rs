@@ -585,6 +585,7 @@ fn parse_usda_block(
                     }
                 }
                 let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+                let imported_tag = [crate::mesh::Tag::from("imported")];
                 let mut cursor = 0usize;
                 for &cf in &cnums {
                     if cf < 3.0 {
@@ -622,7 +623,7 @@ fn parse_usda_block(
                         ring.reverse();
                     }
                     if ring.len() >= 3 {
-                        mesh.add_face(ring, 0, Some("imported"));
+                        mesh.add_face_with_tags(ring, 0, None, &imported_tag);
                         ctx.total_faces += 1;
                     }
                 }

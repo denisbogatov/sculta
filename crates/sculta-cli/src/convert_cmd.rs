@@ -113,6 +113,10 @@ pub(crate) fn run(args: &[String]) {
                 opts.parts = PartMode::Merge;
                 i += 1;
             }
+            "--repair" => {
+                opts.repair = true;
+                i += 1;
+            }
             "--ascii" => {
                 opts.encoding = Encoding::Ascii;
                 i += 1;
