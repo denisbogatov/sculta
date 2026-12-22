@@ -118,19 +118,27 @@ fn space_chords(left: &mut [Point], n: usize, power: f64) {
 // for regular points. Only the boundary and extraordinary point differ.
 use crate::{math::Vec3, mesh::PolyMesh, ops::subsurf_catmull_clark};
 
-/// Unit three-way ADJ corner for equal offsets and a regular convex profile.
+/// Unit three-way ADJ corner for equal offsets and a finite positive exponent.
 /// The first 3*n points trace the X-Y, Y-Z and Z-X rails (end excluded).
 /// Reuse those indices when stitching to the strips. Odd counts produce a
 /// central triangle, even counts a shared point. No mesh attributes are inferred.
 pub fn tri_corner(segments: u16, shape: f32) -> Option<PolyMesh> {
     let power = exponent(shape)?;
-    if !(2..=1000).contains(&segments) || power < 1. || !power.is_finite() {
+    if !(2..=1000).contains(&segments) || power == 0. || !power.is_finite() {
         return None;
     }
     let n = usize::from(segments);
     let boundary = Boundary::new(n, shape, None)?;
     let mut grid = Corner::new(2, &boundary)?;
-    let scale = if n > 2 && power > 1.5 { 1.4 } else { 1. };
+    // Blender Authors, make_cube_corner_adj_vmesh (revision above).
+    // For concave sections pull the seed toward the origin before subdivision.
+    let scale = if n > 2 && power > 1.5 {
+        1.4
+    } else if n > 2 && power < 0.75 {
+        0.6
+    } else {
+        1.
+    };
     grid.mesh.verts[6] = Vec3::new(1., 1., 1.) * (scale / 3_f64.sqrt());
     while grid.n < n {
         grid = grid.refine(&boundary)?;
@@ -213,7 +221,7 @@ fn fullness(n: usize, shape: f32) -> Option<f64> {
         0., 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647,
     ];
     let power = exponent(shape)?;
-    if power < 1. || !power.is_finite() {
+    if power == 0. || !power.is_finite() {
         return None;
     }
     Some(if power == 1. {
