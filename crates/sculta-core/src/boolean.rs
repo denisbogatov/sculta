@@ -3397,6 +3397,7 @@ fn unfold_coplanar_slivers(
                     && !flipped_face[f2]
                     && mesh.faces[f1].mat_id == mesh.faces[f2].mat_id
                     && mesh.faces[f1].op_id == mesh.faces[f2].op_id
+                    && mesh.faces[f1].lineage == mesh.faces[f2].lineage
                 {
                     let a = mesh.faces[f1].verts[e1];
                     let b = mesh.faces[f1].verts[(e1 + 1) % 3];
@@ -3853,7 +3854,7 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen, pinned: &[bool]) -> 
             let mat0 = mesh.faces[v_faces[u][0] as usize].mat_id;
             let mut skip = false;
             // The source face of the faces in each plane; see the check below.
-            let mut plane_srcs: SmallVec<[(Vec3, u32); 2]> = SmallVec::new();
+            let mut plane_srcs: SmallVec<[(Vec3, u32, LineageId); 2]> = SmallVec::new();
             for &fi32 in &v_faces[u] {
                 let fi = fi32 as usize;
                 if mesh.faces[fi].mat_id != mat0 {
@@ -3883,14 +3884,16 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen, pinned: &[bool]) -> 
                 }
                 // A collapse reshapes the faces of one plane among themselves; between two source
                 // faces, one of them colored, that would stretch one face's colors over the other.
+                // A UV chart boundary can separate uncolored faces with the same operation.
                 let src = mesh.faces[fi].op_id;
-                match plane_srcs.iter().find(|(p, _)| p.dot(n) > 1.0 - 1e-6) {
-                    Some(&(_, s)) if s != src && (s | src) & COLOR_SRC_BIT != 0 => {
+                let lineage = mesh.faces[fi].lineage;
+                match plane_srcs.iter().find(|(p, _, _)| p.dot(n) > 1.0 - 1e-6) {
+                    Some(&(_, s, id)) if id != lineage || (s != src && (s | src) & COLOR_SRC_BIT != 0) => {
                         skip = true;
                         break;
                     }
                     Some(_) => {}
-                    None => plane_srcs.push((n, src)),
+                    None => plane_srcs.push((n, src, lineage)),
                 }
             }
             if skip || planes.is_empty() || surfs.len() > planes.len() {
