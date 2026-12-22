@@ -1308,6 +1308,22 @@ pub struct VertexCapLayers {
     pub colors: Vec<[f32; 4]>,
 }
 
+/// Source faces ordered across an edge profile. The split is the first
+/// segment owned by the second face. Indices start at zero.
+pub struct BevelStrip {
+    pub faces: [usize; 2],
+    pub split: usize,
+    pub seam: bool,
+    segments: usize,
+    edge: [Vec3; 2],
+}
+
+impl BevelStrip {
+    pub fn donor(&self, segment: usize) -> Option<usize> {
+        (segment < self.segments).then(|| self.faces[usize::from(segment >= self.split)])
+    }
+}
+
 /// Corner continuity and source face ranks shared by all cuts on one mesh.
 /// Faces are treated as unselected. Coordinates use the kernel's Z-up frame.
 pub struct VertexCapCharts<'a> {
@@ -1316,6 +1332,8 @@ pub struct VertexCapCharts<'a> {
     centers: Vec<Vec3>,
     sectors: Vec<Vec<(usize, usize)>>,
     seams: HashSet<usize>,
+    directed: HashMap<(usize, usize), (usize, usize)>,
+    split_edges: HashSet<(usize, usize)>,
 }
 
 // Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc:
@@ -1327,6 +1345,7 @@ impl<'a> VertexCapCharts<'a> {
         let mut centers = Vec::with_capacity(n);
         let mut sectors = vec![Vec::new(); mesh.verts.len()];
         let mut seams = HashSet::new();
+        let mut split_edges = HashSet::new();
         let mut directed = HashMap::<(usize, usize), (usize, usize)>::new();
         let mut has_uv = false;
         for (i, face) in mesh.faces.iter().enumerate() {
@@ -1364,6 +1383,7 @@ impl<'a> VertexCapCharts<'a> {
                         neighbors[j].push(i);
                     } else {
                         seams.extend([v, w]);
+                        split_edges.insert(edge_key(v, w));
                     }
                 }
             }
@@ -1407,7 +1427,116 @@ impl<'a> VertexCapCharts<'a> {
             centers,
             sectors,
             seams,
+            directed,
+            split_edges,
         })
+    }
+
+    fn rank(&self, i: usize) -> (usize, u16, f64, f64, f64, usize) {
+        let p = self.centers[i];
+        (
+            self.components[i],
+            self.mesh.faces[i].mat_id,
+            p.z,
+            p.x,
+            p.y,
+            i,
+        )
+    }
+
+    /// The first face traverses a -> b. An odd strip crossing a seam
+    /// stays on the winning chart. Otherwise the center starts on face 0.
+    // Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc:
+    // contig_ldata_across_edge, choose_rep_face and bevel_build_edge_polygons.
+    pub fn edge_strip(&self, a: usize, b: usize, segments: usize) -> Result<BevelStrip, String> {
+        let (Some(&(i, _)), Some(&(j, _))) =
+            (self.directed.get(&(a, b)), self.directed.get(&(b, a)))
+        else {
+            return Err("bevel: expected two incident faces".into());
+        };
+        let edge = [self.mesh.verts[a], self.mesh.verts[b]];
+        if !(1..=1000).contains(&segments) || i == j || (edge[1] - edge[0]).len_sq() == 0.0 {
+            return Err("bevel: invalid profile strip".into());
+        }
+        let seam = self.split_edges.contains(&edge_key(a, b));
+        let split = if seam && self.rank(j) < self.rank(i) {
+            segments / 2
+        } else {
+            segments.div_ceil(2)
+        };
+        Ok(BevelStrip {
+            faces: [i, j],
+            split,
+            seam,
+            segments,
+            edge,
+        })
+    }
+
+    /// Sample a complete run in bevel_edge_pairs_profiled order, before
+    /// averaging UVs at shared vertices. Quad corners 0 and 3 face the
+    /// preceding segment. Corners 1 and 2 face the following segment.
+    pub fn strip_samples(
+        &self,
+        a: usize,
+        b: usize,
+        quads: &[[Vec3; 4]],
+    ) -> Result<Vec<VertexCapLayers>, String> {
+        let n = quads.len();
+        let strip = self.edge_strip(a, b, n)?;
+        if quads
+            .windows(2)
+            .any(|q| q[0][1] != q[1][0] || q[0][2] != q[1][3])
+            || quads.iter().flatten().any(|p| !p.is_finite())
+        {
+            return Err("bevel: inconsistent strip corners".into());
+        }
+        let [i, j] = strip.faces;
+        let left = &self.mesh.faces[i];
+        let right = &self.mesh.faces[j];
+        if left.uvs.is_empty() != right.uvs.is_empty()
+            || left.colors.is_empty() != right.colors.is_empty()
+        {
+            return Err("bevel: incomplete strip layers".into());
+        }
+        let axis = strip.edge[1] - strip.edge[0];
+        let mut points = [Vec::new(), Vec::new()];
+        let mut ids = Vec::with_capacity(n * 4);
+        for (k, quad) in quads.iter().enumerate() {
+            for (corner, &p) in quad.iter().enumerate() {
+                let next = matches!(corner, 1 | 2);
+                let mixed = !strip.seam && n % 2 == 1 && k == n / 2;
+                let side = usize::from(if mixed { next } else { k >= strip.split });
+                let row = &mut points[side];
+                ids.push((side, row.len()));
+                let border = k + usize::from(next) == strip.split;
+                row.push(if border && (strip.seam || n % 2 == 0) {
+                    let t = (p - strip.edge[0]).dot(axis) / axis.len_sq();
+                    strip.edge[0] + axis * t.clamp(0.0, 1.0)
+                } else {
+                    p
+                });
+            }
+        }
+        let samples = [
+            self.trim_samples(i, &points[0])?,
+            self.trim_samples(j, &points[1])?,
+        ];
+        Ok(ids
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(k, row)| VertexCapLayers {
+                face: strip.faces[usize::from(k >= strip.split)],
+                uvs: row
+                    .iter()
+                    .filter_map(|&(s, p)| samples[s].uvs.get(p).copied())
+                    .collect(),
+                colors: row
+                    .iter()
+                    .filter_map(|&(s, p)| samples[s].colors.get(p).copied())
+                    .collect(),
+            })
+            .collect())
     }
 
     /// Return None for a continuous fan, where each cut can keep its own corner.
@@ -1420,17 +1549,7 @@ impl<'a> VertexCapCharts<'a> {
         if !self.seams.contains(&v) {
             return Ok(None);
         }
-        let rank = |i: usize| {
-            let p = self.centers[i];
-            (
-                self.components[i],
-                self.mesh.faces[i].mat_id,
-                p.z,
-                p.x,
-                p.y,
-                i,
-            )
-        };
+        let rank = |i| self.rank(i);
         let mut winners = HashMap::new();
         for &(i, k) in fan {
             let q = &self.mesh.faces[i].verts;
@@ -4387,6 +4506,10 @@ fn bevel_general_polyhedron(
     let mut sorted_sel: Vec<(usize, usize)> = sel_set.iter().copied().collect();
     sorted_sel.sort_unstable();
     let mut strips_emitted = 0usize;
+    let charts = (scale.profile.is_some()
+        && mesh.faces.iter().any(|f| f.mat_id != mesh.faces[0].mat_id))
+        .then(|| VertexCapCharts::new(mesh))
+        .transpose()?;
     let mut profiles = std::collections::BTreeMap::<usize, Vec<(Vec<usize>, usize)>>::new();
     for (u, v) in sorted_sel {
         let Some(inc_faces) = adj.edge_faces.get(&(u, v)) else {
@@ -4397,7 +4520,6 @@ fn bevel_general_polyhedron(
         }
         let f0 = inc_faces[0];
         let f1 = inc_faces[1];
-        let strip_mat = mesh.faces[f0].mat_id;
         let fv0 = &mesh.faces[f0].verts;
         let mut forward = false;
         for i in 0..fv0.len() {
@@ -4407,6 +4529,14 @@ fn bevel_general_polyhedron(
             }
         }
         let (a, b) = if forward { (u, v) } else { (v, u) };
+        let strip = charts
+            .as_ref()
+            .map(|c| c.edge_strip(a, b, segments))
+            .transpose()?;
+        let strip_mat = |k| {
+            let donor = strip.as_ref().and_then(|s| s.donor(k)).unwrap_or(f0);
+            mesh.faces[donor].mat_id
+        };
         let a0 = face_corner_map
             .get(&(f0, a))
             .and_then(|v| v.last().copied());
@@ -4432,7 +4562,7 @@ fn bevel_general_polyhedron(
                 }
                 if quad.len() >= 3 {
                     let bfi = out.add_face(quad, op_id, Some("bevel"));
-                    out.faces[bfi].mat_id = strip_mat;
+                    out.faces[bfi].mat_id = strip_mat(0);
                     strips_emitted += 1;
                 }
             } else {
@@ -4462,7 +4592,7 @@ fn bevel_general_polyhedron(
                     }
                     if quad.len() >= 3 {
                         let bfi = out.add_face(quad, op_id, Some("bevel"));
-                        out.faces[bfi].mat_id = strip_mat;
+                        out.faces[bfi].mat_id = strip_mat(s);
                         strips_emitted += 1;
                     }
                 }
