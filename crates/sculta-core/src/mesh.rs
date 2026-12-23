@@ -1804,6 +1804,39 @@ impl PolyMesh {
             .collect()
     }
 
+    /// Fit the mesh's X interval to a horizontal segment without subdivision.
+    ///
+    /// Returns (X scale, Z rotation in degrees, translation), in application
+    /// order. Points on the X axis at the mesh bounds map to start and end.
+    /// Y offsets rotate with the segment and Z offsets stay upright. The
+    /// cross section is measured from the axis, not the bounding-box center.
+    /// This computes a transform only. It leaves the mesh and its layers intact.
+    ///
+    /// Reference: Blender Authors, GPL-2.0-or-later, Blender fbe6228777e7,
+    /// curve_deform.cc, positive X with bounds stretch and a straight path.
+    pub fn x_segment_transform(&self, start: Vec3, end: Vec3) -> Result<(f64, f64, Vec3), String> {
+        if !start.is_finite() || !end.is_finite() || start.z != end.z {
+            return Err("expected a finite horizontal segment".into());
+        }
+        if self.verts.is_empty() || self.verts.iter().any(|v| !v.is_finite()) {
+            return Err("expected finite mesh vertices".into());
+        }
+        let bounds = self.aabb();
+        let delta = end - start;
+        let span = bounds.size().x;
+        let length = delta.x.hypot(delta.y);
+        if !(span > 0.0 && span.is_finite() && length > 0.0 && length.is_finite()) {
+            return Err("expected a positive X span and segment length".into());
+        }
+        let scale = length / span;
+        let angle = delta.y.atan2(delta.x);
+        let shift = start - Vec3::new(bounds.min.x * scale, 0.0, 0.0).rotate_z(angle);
+        if scale <= 0.0 || !scale.is_finite() || !shift.is_finite() {
+            return Err("segment transform out of range".into());
+        }
+        Ok((scale, angle.to_degrees(), shift))
+    }
+
     /// Replace the shared edge of two compatible triangles by the opposite
     /// diagonal. Uses the same exclusive dihedral limit (radians) and seam
     /// rules as [Self::planar_triangle_joins]. The input stays unchanged.
