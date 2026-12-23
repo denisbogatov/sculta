@@ -1933,6 +1933,45 @@ impl PolyMesh {
             .collect()
     }
 
+    /// Scale about a bounds-relative anchor, then shift by a fraction of
+    /// the original extents. Returns positions in input order without
+    /// modifying the source mesh. All scales must be positive.
+    ///
+    /// An anchor of zero selects the bounds center. Use -0.5 or 0.5 on
+    /// an axis to keep the corresponding low or high end fixed before
+    /// translation. Flat inputs are allowed and have no shift on a flat axis.
+    pub fn bounds_positions(
+        &self,
+        anchor: Vec3,
+        scale: Vec3,
+        offset: Vec3,
+    ) -> Result<Vec<Vec3>, String> {
+        if !anchor.is_finite()
+            || !offset.is_finite()
+            || !scale.is_finite()
+            || scale.x.min(scale.y).min(scale.z) <= 0.0
+        {
+            return Err("expected finite bounds controls and positive scales".into());
+        }
+        let bounds = self.aabb();
+        if !bounds.is_valid() {
+            return Err("expected nonempty bounds".into());
+        }
+        let size = bounds.size();
+        let relative = |v: Vec3| Vec3::new(size.x * v.x, size.y * v.y, size.z * v.z);
+        let pivot = bounds.center() + relative(anchor);
+        let mut points = Self::new();
+        points.verts.clone_from(&self.verts);
+        points.translate(-pivot);
+        points.scale(scale);
+        points.translate(pivot);
+        points.translate(relative(offset));
+        if points.verts.iter().any(|v| !v.is_finite()) {
+            return Err("invalid transformed position".into());
+        }
+        Ok(points.verts)
+    }
+
     /// Replace the shared edge of two compatible triangles by the opposite
     /// diagonal. Uses the same exclusive dihedral limit (radians) and seam
     /// rules as [Self::planar_triangle_joins]. The input stays unchanged.
