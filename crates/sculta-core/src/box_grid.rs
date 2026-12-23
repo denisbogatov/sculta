@@ -217,3 +217,38 @@ pub fn box_frame(input: &PolyMesh, width: f64, op_id: u32) -> Result<BoxGrid, St
     }
     Ok(BoxGrid { mesh, source_faces })
 }
+
+/// Return (scale, translation) for one volume-preserving implicit smoothing
+/// step on all eight corners of an axis-aligned box. Apply scale first.
+/// The operation is independent of units and preserves the vertex centroid.
+///
+/// Reference: Blender Authors, GPL-2.0-or-later, Blender fbe6228777e7,
+/// MOD_laplaciansmooth.cc (normalized cotangent weights, all axes).
+/// Closed form for six rectangles only, with no sparse solver or mesh mutation.
+pub fn laplacian_box_transform(input: &PolyMesh, strength: f64) -> Result<(Vec3, Vec3), String> {
+    box_panels(input)?;
+    if !(0.0..=1.0).contains(&strength) {
+        return Err("box smoothing: expected strength in [0, 1]".into());
+    }
+    let bounds = input.aabb();
+    let [x, y, z] = bounds.size().to_array();
+    // Two adjacent rectangles contribute to each axis edge. The diagonals
+    // have zero cotangent weight because the opposite angle is right.
+    let weights = [(y + z) / x, (z + x) / y, (x + y) / z];
+    let sum = weights.iter().sum::<f64>();
+    if !sum.is_finite() || weights.iter().any(|&w| w <= 0.0) {
+        return Err("box smoothing: invalid aspect ratio".into());
+    }
+    // A centered coordinate flips sign only across its own axis edge.
+    // Invert its eigenvalue, then restore the determinant to one.
+    let shrink = weights.map(|w| (1.0 + 2.0 * strength * (w / sum)).recip());
+    let uniform = shrink.iter().product::<f64>().cbrt();
+    let scale = shrink.map(|s| s / uniform);
+    let center = bounds.center().to_array();
+    let offset = std::array::from_fn(|i| center[i] * (1.0 - scale[i]));
+    let translation = Vec3::from_array(offset);
+    if !translation.is_finite() {
+        return Err("box smoothing: non-finite translation".into());
+    }
+    Ok((Vec3::from_array(scale), translation))
+}
