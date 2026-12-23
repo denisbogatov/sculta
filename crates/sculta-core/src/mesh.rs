@@ -1837,6 +1837,47 @@ impl PolyMesh {
         Ok((scale, angle.to_degrees(), shift))
     }
 
+    /// Sample a directed mesh edge for a constant-radius skin or sweep.
+    ///
+    /// Both endpoints are included. Each complete diameter adds one interior
+    /// station, up to 128. Positions are interpolated in mesh precision.
+    /// The count uses single-precision coordinates and radii to match the
+    /// unbranched case in Blender's MOD_skin.cc, calc_edge_subdivisions
+    /// (Blender Authors, GPL-2.0-or-later, fbe6228777e7).
+    /// The caller chooses the section and joins via the sweep API.
+    pub fn skin_link_path(&self, edge: [usize; 2], radius: f64) -> Result<Vec<Vec3>, String> {
+        let [a, b] = edge;
+        let r = radius as f32;
+        if !(r > 0.0 && (r + r).is_finite()) {
+            return Err("expected a positive finite skin radius in single precision".into());
+        }
+        if a == b || a >= self.verts.len() || b >= self.verts.len() {
+            return Err("expected two distinct vertex indices in range".into());
+        }
+        if !self
+            .build_adjacency()
+            .edge_faces
+            .contains_key(&edge_key(a, b))
+        {
+            return Err("skin endpoints must share an edge".into());
+        }
+        let (start, end) = (self.verts[a], self.verts[b]);
+        let [x, y, z] =
+            std::array::from_fn(|i| end.to_array()[i] as f32 - start.to_array()[i] as f32);
+        let length = (x * x + y * y + z * z).sqrt();
+        if !(length > 0.0 && length.is_finite()) {
+            return Err("expected a positive finite edge length in single precision".into());
+        }
+        let intervals = 1 + (length / (r + r)).min(128.0) as usize;
+        let mut path = Vec::with_capacity(intervals + 1);
+        path.push(start);
+        for i in 1..intervals {
+            path.push(start.lerp(end, i as f64 / intervals as f64));
+        }
+        path.push(end);
+        Ok(path)
+    }
+
     /// Replace the shared edge of two compatible triangles by the opposite
     /// diagonal. Uses the same exclusive dihedral limit (radians) and seam
     /// rules as [Self::planar_triangle_joins]. The input stays unchanged.
