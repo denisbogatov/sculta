@@ -91,6 +91,55 @@ struct Chart {
     analytic_iso: bool,
 }
 
+/// Group indexed faces by continuous UVs in first-face order.
+///
+/// Both arrays follow face order, then corner order. A seam marks the edge
+/// from its corner to the next one. Either side can mark a cut. Both endpoint
+/// UVs must agree exactly, even when neither side has a seam. Open boundaries
+/// are allowed. Repeated vertices and duplicate directed edges are rejected.
+///
+/// Uses the two-endpoint test from Sculta's bevel charts (9a2e4ca) with
+/// exact samples and explicit seams, and the unwrap component traversal.
+pub fn indexed_islands(
+    mesh: &PolyMesh,
+    uv: &[[f32; 2]],
+    seams: &[bool],
+) -> Result<Vec<Vec<usize>>, String> {
+    let count: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
+    if uv.len() != count || seams.len() != count || !uv.iter().flatten().all(|v| v.is_finite()) {
+        return Err("expected one finite UV and one seam flag per corner".into());
+    }
+    let mut neighbors = vec![Vec::new(); mesh.faces.len()];
+    let mut directed = HashMap::with_capacity(count);
+    let mut seen = HashSet::new();
+    let mut base = 0;
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        let ring = &face.verts;
+        seen.clear();
+        if ring.len() < 3 || ring.iter().any(|&v| v >= mesh.verts.len() || !seen.insert(v)) {
+            return Err("invalid UV face indices".into());
+        }
+        for (i, &a) in ring.iter().enumerate() {
+            let j = (i + 1) % ring.len();
+            let b = ring[j];
+            let start = base + i;
+            let end = base + j;
+            if directed.insert((a, b), (fi, start, end)).is_some() {
+                return Err("duplicate directed UV edge".into());
+            }
+            if let Some(&(other, from, to)) = directed.get(&(b, a)) {
+                if !seams[start] && !seams[from] && uv[start] == uv[to] && uv[end] == uv[from] {
+                    neighbors[fi].push(other);
+                    neighbors[other].push(fi);
+                }
+            }
+        }
+        base += ring.len();
+    }
+    let faces: Vec<_> = (0..mesh.faces.len()).collect();
+    Ok(split_connected_components(&faces, &neighbors))
+}
+
 /// Split a face list into face-edge-connected components so no UV chart ever has disconnected islands.
 pub(crate) fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let set: HashSet<usize> = faces.iter().copied().collect();
