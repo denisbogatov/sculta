@@ -345,3 +345,53 @@ pub fn axial_loop_move(
         crate::math::Vec3::from_array(delta),
     ))
 }
+
+/// Recover the four UV corners after removing a straight cut through a planar
+/// quad. Positions are [a,b,c,d,m,n], with m on ab and n on dc. The two
+/// input charts follow [a,m,n,d] and [m,b,c,n]. The output follows [a,b,c,d].
+///
+/// Both copies of the shared edge must agree, the removed samples must equal
+/// the rail interpolation at f32 precision, and the outer chart must be affine
+/// so retriangulation does not change it. The caller checks topology, winding
+/// and other layers. See also Blender bmo_dissolve_edges_exec, bmo_dissolve.cc
+/// (Blender Authors, GPL-2.0-or-later, fbe6228777e7).
+pub fn dissolved_quad_uvs(
+    [a, b, c, d, m, n]: [crate::math::Vec3; 6],
+    left: [[f32; 2]; 4],
+    right: [[f32; 2]; 4],
+) -> Option<[[f32; 2]; 4]> {
+    if left[1] != right[0]
+        || left[2] != right[3]
+        || !left.iter().chain(&right).flatten().all(|v| v.is_finite())
+        || ![a, b, c, d, m, n].iter().all(|p| p.is_finite())
+    {
+        return None;
+    }
+    let chart = [left[0], right[1], right[2], left[3]];
+    for (p, edge, i, j, sample) in [(m - a, b - a, 0, 1, left[1]), (n - d, c - d, 3, 2, left[2])] {
+        let t = p.dot(edge) / edge.len_sq();
+        if !(t > 0.0 && t < 1.0 && (p - edge * t).len() <= edge.len() * 1e-10)
+            || interpolate(&chart, i, j, t) != sample
+        {
+            return None;
+        }
+    }
+    let (u, v, w) = (b - a, d - a, c - a);
+    let normal = u.cross(v);
+    let area_sq = normal.len_sq();
+    if !area_sq.is_finite() || area_sq <= 0.0 {
+        return None;
+    }
+    let s = w.cross(v).dot(normal) / area_sq;
+    let t = u.cross(w).dot(normal) / area_sq;
+    if !(s > 0.0 && t > 0.0 && s + t > 1.0 && (w - u * s - v * t).len() <= w.len() * 1e-10) {
+        return None;
+    }
+    for k in 0..2 {
+        let [a, b, c, d] = chart.map(|uv| f64::from(uv[k]));
+        if (a + s * (b - a) + t * (d - a)) as f32 != c as f32 {
+            return None;
+        }
+    }
+    Some(chart)
+}
