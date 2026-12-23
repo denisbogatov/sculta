@@ -584,6 +584,9 @@ pub struct EdgeAdjacency {
     pub directed_counts: HashMap<(usize, usize), usize>,
 }
 
+/// Upstream name for the same ordered triangle join plan.
+pub type PlanarTriangleJoin = TriangleJoin;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolyMesh {
     pub verts: Vec<Vec3>,

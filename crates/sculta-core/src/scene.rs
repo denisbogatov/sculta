@@ -178,7 +178,16 @@ pub struct SceneTransaction {
     pre_revision: u64,
     pre_warnings: Vec<String>,
     pre_notes: Vec<String>,
+    pre_sections: Vec<SectionObservation>,
     history: Box<SceneHistory>,
+}
+
+/// Structured cross-section record emitted into [`Observation::sections`] by `section(...)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SectionObservation {
+    pub part: String,
+    #[serde(flatten)]
+    pub report: crate::spatial::SectionReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +200,9 @@ pub struct Observation {
     pub parts: BTreeMap<String, MeshInvariants>,
     pub diff: String,
     pub warnings: Vec<String>,
+    /// Structured cross-section reports recorded during this evaluation (omitted from JSON when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<SectionObservation>,
     pub text: String,
 }
 
@@ -203,6 +215,7 @@ struct SceneMeta {
     consumed_operands: BTreeSet<String>,
     fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     script_dir: Option<std::path::PathBuf>,
+    section_reports: Vec<SectionObservation>,
 }
 
 #[derive(Debug, Clone)]
@@ -734,7 +747,17 @@ impl Scene {
         self.query_notes.push(note.into());
     }
 
+    /// Record a `section(...)` query result both as a text note and as a structured JSON entry.
+    pub fn push_section(&mut self, part: impl Into<String>, report: crate::spatial::SectionReport) {
+        let part = part.into();
+        self.query_notes.push(report.summary(&part));
+        self.meta
+            .section_reports
+            .push(SectionObservation { part, report });
+    }
+
     pub fn take_notes(&mut self) -> Vec<String> {
+        self.meta.section_reports.clear();
         std::mem::take(&mut self.query_notes)
     }
 
@@ -1730,6 +1753,7 @@ impl Scene {
             pre_revision: self.revision,
             pre_warnings: self.eval_warnings.clone(),
             pre_notes: self.query_notes.clone(),
+            pre_sections: self.meta.section_reports.clone(),
             history: self.history.clone(),
         }
     }
@@ -1771,6 +1795,7 @@ impl Scene {
         self.revision = tx.pre_revision;
         self.history = tx.history;
         self.query_notes = tx.pre_notes;
+        self.meta.section_reports = tx.pre_sections;
         self.eval_warnings = tx.pre_warnings;
     }
 
@@ -1840,6 +1865,7 @@ impl Scene {
         self.restore_snapshot(snap);
         self.revision += 1;
         self.query_notes.clear();
+        self.meta.section_reports.clear();
         self.eval_warnings.clear();
         self.subsurf_seam_warnings.clear();
         Ok(())
@@ -1854,6 +1880,7 @@ impl Scene {
         self.restore_snapshot(snap);
         self.revision += 1;
         self.query_notes.clear();
+        self.meta.section_reports.clear();
         self.eval_warnings.clear();
         self.subsurf_seam_warnings.clear();
         Ok(())
@@ -3162,6 +3189,7 @@ impl Scene {
             parts: invs,
             diff,
             warnings,
+            sections: self.meta.section_reports.clone(),
             text: lines.join("\n"),
         }
     }

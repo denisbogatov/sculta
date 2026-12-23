@@ -595,7 +595,190 @@ pub fn make_extrude_2d_with_holes(
         m.faces[fi].surface = Some(SurfaceRef::new(s_bot, true));
     }
     m.ensure_outward_winding();
-    for fi in 0..side_count {
+    let mut face_cursor = 0usize;
+    tag_extrude_2d_loop_surfaces(&mut m, &outer, face_cursor, z_lo, z_hi);
+    face_cursor += outer.len();
+    for h in &holes {
+        tag_extrude_2d_loop_surfaces(&mut m, h, face_cursor, z_lo, z_hi);
+        face_cursor += h.len();
+    }
+    debug_assert_eq!(face_cursor, side_count);
+    Ok(m)
+}
+
+/// Circumcircle `(cx, cy, r)` of three 2D points, or `None` if nearly collinear.
+fn circumcircle_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> Option<(f64, f64, f64)> {
+    let ax = b.0 - a.0;
+    let ay = b.1 - a.1;
+    let bx = c.0 - a.0;
+    let by = c.1 - a.1;
+    let d = 2.0 * (ax * by - ay * bx);
+    if d.abs() <= 1e-12 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let ux = (by * a2 - ay * b2) / d;
+    let uy = (ax * b2 - bx * a2) / d;
+    let r = ux.hypot(uy);
+    if !r.is_finite() || r <= 1e-6 {
+        return None;
+    }
+    Some((a.0 + ux, a.1 + uy, r))
+}
+
+/// Recognize full circles and circular arc runs (`>= 3` consecutive edges) on an extruded 2D loop
+/// and tag their side quads with exact [`AnalyticSurface::Cylinder`] records, tagging remaining
+/// straight walls as [`AnalyticSurface::Plane`] (#879).
+pub(crate) fn tag_extrude_2d_loop_surfaces(
+    m: &mut PolyMesh,
+    pts: &[(f64, f64)],
+    face_start: usize,
+    z_lo: f64,
+    z_hi: f64,
+) {
+    let k = pts.len();
+    if k < 3 || face_start + k > m.faces.len() {
+        return;
+    }
+    let z_mid = 0.5 * (z_lo + z_hi);
+    let mut tagged = vec![false; k];
+
+    // Fast path: full closed circular loop (e.g. circle2d with >= 8 segments).
+    if k >= 8 {
+        if let Some((cx, cy, r)) = circumcircle_2d(pts[0], pts[k / 3], pts[(2 * k) / 3]) {
+            let tol = 1e-5 * r.max(1.0);
+            let all_on = pts
+                .iter()
+                .all(|&(x, y)| ((x - cx).hypot(y - cy) - r).abs() <= tol);
+            if all_on {
+                let area = poly_area_2d(pts);
+                let same_sense = area > 0.0;
+                let sid = m.add_surface(AnalyticSurface::cylinder(
+                    Vec3::new(cx, cy, z_mid),
+                    Vec3::Z,
+                    r,
+                ));
+                let sr = SurfaceRef::new(sid, same_sense);
+                for f in m.faces.iter_mut().skip(face_start).take(k) {
+                    f.surface = Some(sr);
+                }
+                return;
+            }
+        }
+    }
+
+    // General path: detect maximal circular arc runs of >= 3 consecutive chords (e.g. rect2d(r=),
+    // fillet2d, slot2d, or cut2d(circle2d) notches).
+    let edge_dir = |i: usize| -> (f64, f64, f64) {
+        let a = pts[i];
+        let b = pts[(i + 1) % k];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let l = dx.hypot(dy);
+        if l > 1e-12 {
+            (dx / l, dy / l, l)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    };
+    let turn_angle = |v: usize| -> f64 {
+        let (x0, y0, l0) = edge_dir((v + k - 1) % k);
+        let (x1, y1, l1) = edge_dir(v);
+        if l0 <= 1e-12 || l1 <= 1e-12 {
+            return 0.0;
+        }
+        (x0 * y1 - y0 * x1).atan2(x0 * x1 + y0 * y1)
+    };
+
+    let min_ang = 0.5_f64.to_radians();
+    let max_ang = 30.0_f64.to_radians();
+
+    for seed in 0..k {
+        if tagged[seed] {
+            continue;
+        }
+        let v_mid = (seed + 1) % k;
+        let ang = turn_angle(v_mid);
+        if ang.abs() < min_ang || ang.abs() > max_ang {
+            continue;
+        }
+        let (_, _, len_a) = edge_dir(seed);
+        let (_, _, len_b) = edge_dir(v_mid);
+        if len_a <= 1e-12 || len_b <= 1e-12 {
+            continue;
+        }
+        let ratio = len_a.max(len_b) / len_a.min(len_b);
+        if ratio > 1.25 {
+            continue;
+        }
+        let p_prev = pts[seed];
+        let p_cur = pts[v_mid];
+        let p_next = pts[(v_mid + 1) % k];
+        let Some((cx, cy, r)) = circumcircle_2d(p_prev, p_cur, p_next) else {
+            continue;
+        };
+        let tol = 1e-5 * r.max(1.0);
+        let turn_sign = ang.signum();
+        let ref_len = 0.5 * (len_a + len_b);
+        let ref_ang = ang.abs();
+        let on_circle = |vi: usize| -> bool {
+            let (x, y) = pts[vi];
+            ((x - cx).hypot(y - cy) - r).abs() <= tol
+        };
+        let chord_ok = |clen: f64| -> bool {
+            clen >= 0.75 * ref_len && clen <= 1.25 * ref_len
+        };
+        let turn_ok = |ta: f64| -> bool {
+            ta * turn_sign > 0.0 && ta.abs() >= 0.75 * ref_ang && ta.abs() <= 1.25 * ref_ang
+        };
+
+        // Extend edge run backward and forward from `seed` while vertices stay on `(cx, cy, r)`,
+        // chord lengths stay uniform, and consecutive chords turn consistently in `turn_sign`.
+        let mut run: Vec<usize> = vec![seed];
+        let mut cur_e = (seed + 1) % k;
+        while run.len() < k && !tagged[cur_e] {
+            let v_start = cur_e;
+            let v_end = (cur_e + 1) % k;
+            let (_, _, clen) = edge_dir(cur_e);
+            if !on_circle(v_end) || !chord_ok(clen) || !turn_ok(turn_angle(v_start)) {
+                break;
+            }
+            run.push(cur_e);
+            cur_e = (cur_e + 1) % k;
+        }
+        let mut prev_e = (seed + k - 1) % k;
+        while run.len() < k && !tagged[prev_e] && !run.contains(&prev_e) {
+            let v_start = prev_e;
+            let v_end = (prev_e + 1) % k;
+            let (_, _, clen) = edge_dir(prev_e);
+            if !on_circle(v_start) || !chord_ok(clen) || !turn_ok(turn_angle(v_end)) {
+                break;
+            }
+            run.insert(0, prev_e);
+            prev_e = (prev_e + k - 1) % k;
+        }
+
+        if run.len() >= 3 {
+            let same_sense = turn_sign > 0.0;
+            let sid = m.add_surface(AnalyticSurface::cylinder(
+                Vec3::new(cx, cy, z_mid),
+                Vec3::Z,
+                r,
+            ));
+            let sr = SurfaceRef::new(sid, same_sense);
+            for ei in run {
+                tagged[ei] = true;
+                m.faces[face_start + ei].surface = Some(sr);
+            }
+        }
+    }
+
+    for (ei, &is_tagged) in tagged.iter().enumerate() {
+        if is_tagged {
+            continue;
+        }
+        let fi = face_start + ei;
         let n = m.face_normal(fi);
         if n.len_sq() > 0.5 {
             let p0 = m.verts[m.faces[fi].verts[0]];
@@ -603,7 +786,6 @@ pub fn make_extrude_2d_with_holes(
             m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
         }
     }
-    Ok(m)
 }
 
 /// End-cap style for open [`make_sweep_advanced_ex`] and [`make_tube_tapered`] solids.

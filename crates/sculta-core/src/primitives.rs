@@ -1339,7 +1339,9 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     let top_f: smallvec::SmallVec<[usize; 4]> = top.iter().copied().collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
-    for fi in 0..m.faces.len() {
+    let (z_lo, z_hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
+    crate::curves::tag_extrude_2d_loop_surfaces(&mut m, &pts, 0, z_lo, z_hi);
+    for fi in n..m.faces.len() {
         let fnrm = m.face_normal(fi);
         if fnrm.len_sq() > 0.5 {
             let p0 = m.verts[m.faces[fi].verts[0]];
@@ -2789,4 +2791,310 @@ pub(crate) fn add_sweep_rings(
 fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
+}
+
+/// Solve a 3x3 linear system `A x = b` when well-conditioned (`|det| > 1e-8`).
+fn solve_3x3(a: [[f64; 3]; 3], b: Vec3) -> Option<Vec3> {
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return None;
+    }
+    let det_x = b.x * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (b.y * a[2][2] - a[1][2] * b.z)
+        + a[0][2] * (b.y * a[2][1] - a[1][1] * b.z);
+    let det_y = a[0][0] * (b.y * a[2][2] - a[1][2] * b.z)
+        - b.x * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * b.z - b.y * a[2][0]);
+    let det_z = a[0][0] * (a[1][1] * b.z - b.y * a[2][1])
+        - a[0][1] * (a[1][0] * b.z - b.y * a[2][0])
+        + b.x * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let sol = Vec3::new(det_x / det, det_y / det, det_z / det);
+    sol.is_finite().then_some(sol)
+}
+
+/// Exact mitred unit-thickness offset direction at a corner shared by one or more facets.
+fn facet_miter_dir(unique_normals: &[Vec3], weighted_normal: Vec3) -> Vec3 {
+    const MAX_MITER: f64 = 2.5;
+    let fallback = || {
+        let n = weighted_normal.normalized();
+        if n.len_sq() < 1e-12 {
+            return Vec3::Z;
+        }
+        let mut min_dot = 1.0f64;
+        for &fnrm in unique_normals {
+            let d = n.dot(fnrm);
+            if d > 0.1 {
+                min_dot = min_dot.min(d);
+            }
+        }
+        let miter = (1.0 / min_dot.max(0.4)).clamp(1.0, MAX_MITER);
+        n * miter
+    };
+    match unique_normals {
+        [] => Vec3::Z,
+        [n0] => *n0,
+        [n0, n1] => {
+            let denom = 1.0 + n0.dot(*n1);
+            if denom > 0.2 {
+                let d = (*n0 + *n1) / denom;
+                let len = d.len();
+                if len <= MAX_MITER {
+                    d
+                } else {
+                    d * (MAX_MITER / len)
+                }
+            } else {
+                fallback()
+            }
+        }
+        normals => {
+            // Least-squares plane intersection: minimize sum_i (d . n_i - 1)^2.
+            let mut ata = [[0.0f64; 3]; 3];
+            let mut atb = Vec3::ZERO;
+            for &n in normals {
+                let c = [n.x, n.y, n.z];
+                for r in 0..3 {
+                    for col in 0..3 {
+                        ata[r][col] += c[r] * c[col];
+                    }
+                }
+                atb += n;
+            }
+            if let Some(d) = solve_3x3(ata, atb) {
+                let len = d.len();
+                if len <= MAX_MITER && normals.iter().all(|&n| d.dot(n) > 0.25) {
+                    return d;
+                }
+            }
+            fallback()
+        }
+    }
+}
+
+/// Watertight faceted polyhedral shell built from explicit corner coordinates and polygon faces.
+///
+/// Validates manifold adjacency and consistent winding across every shared edge (naming the
+/// disagreeing face on error). When `thickness` is `Some(t)`, offsets shared corners along exact
+/// mitred fold bisectors and seals open rim edges into a watertight solid; when `thickness` is
+/// `None`, requires the input faces to already form a closed manifold shell. Optional `face_tags`
+/// attach one tag per input face (propagated to both outer and inner sides of thickened shells).
+pub fn make_facets(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    thickness: Option<f64>,
+    offset: f64,
+    face_tags: Option<&[String]>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if points.len() < 3 {
+        return Err(format!(
+            "facets requires at least 3 corner points (got {})",
+            points.len()
+        ));
+    }
+    if faces.is_empty() {
+        return Err("facets requires at least 1 face".into());
+    }
+    if faces.len() > 65_536 {
+        return Err(format!(
+            "facets has too many faces ({} > 65536)",
+            faces.len()
+        ));
+    }
+    if let Some(tags) = face_tags {
+        if tags.len() != faces.len() {
+            return Err(format!(
+                "facets: tags length ({}) must match faces length ({})",
+                tags.len(),
+                faces.len()
+            ));
+        }
+    }
+    for (pi, p) in points.iter().enumerate() {
+        if !p.is_finite() {
+            return Err(format!(
+                "facets: point {pi} contains non-finite coordinates"
+            ));
+        }
+    }
+    if let Some(t) = thickness {
+        if !t.is_finite() || t <= 1e-6 {
+            return Err(format!(
+                "facets: thickness 't' must be finite and > 0 (got {t})"
+            ));
+        }
+    }
+    if !offset.is_finite() {
+        return Err(format!("facets: offset must be finite (got {offset})"));
+    }
+
+    let nv = points.len();
+    let mut face_normals: Vec<Vec3> = Vec::with_capacity(faces.len());
+    let mut dir_edges: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+    let mut undir_counts: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+        std::collections::BTreeMap::new();
+
+    for (fi, fv) in faces.iter().enumerate() {
+        if fv.len() < 3 {
+            return Err(format!(
+                "facets: face {fi} has {} vertices (need at least 3)",
+                fv.len()
+            ));
+        }
+        for (ci, &vi) in fv.iter().enumerate() {
+            if vi >= nv {
+                return Err(format!(
+                    "facets: face {fi} references point index {vi}, but only {nv} points were provided"
+                ));
+            }
+            if fv[..ci].contains(&vi) {
+                return Err(format!(
+                    "facets: face {fi} repeats vertex index {vi}"
+                ));
+            }
+        }
+        // Newell normal handles arbitrary convex/concave polygons robustly.
+        let mut n = Vec3::ZERO;
+        let k = fv.len();
+        for i in 0..k {
+            let a = points[fv[i]];
+            let b = points[fv[(i + 1) % k]];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if n.len_sq() < 1e-20 {
+            return Err(format!(
+                "facets: face {fi} is degenerate (zero area or collinear vertices)"
+            ));
+        }
+        face_normals.push(n.normalized());
+
+        for i in 0..k {
+            let u = fv[i];
+            let v = fv[(i + 1) % k];
+            let undir = if u < v { (u, v) } else { (v, u) };
+            let entry = undir_counts.entry(undir).or_default();
+            entry.push(fi);
+            if entry.len() > 2 {
+                return Err(format!(
+                    "facets: non-manifold edge ({}, {}) shared by faces {:?}",
+                    undir.0, undir.1, entry
+                ));
+            }
+            if let Some(&prev_fi) = dir_edges.get(&(u, v)) {
+                return Err(format!(
+                    "facets: face {fi} has inconsistent winding relative to face {prev_fi} across shared edge ({u}, {v}); reverse face {fi}'s vertex order"
+                ));
+            }
+            dir_edges.insert((u, v), fi);
+        }
+    }
+
+    let boundary_edges: Vec<(usize, usize)> = dir_edges
+        .keys()
+        .copied()
+        .filter(|&(u, v)| !dir_edges.contains_key(&(v, u)))
+        .collect();
+
+    let Some(t) = thickness else {
+        if !boundary_edges.is_empty() {
+            return Err(format!(
+                "facets: open surface with {} boundary edge(s) requires thickness 't' (e.g. t=0.2)",
+                boundary_edges.len()
+            ));
+        }
+        let mut m = PolyMesh::new();
+        let mut vmap: Vec<Option<usize>> = vec![None; nv];
+        for (fi, fv) in faces.iter().enumerate() {
+            let mut mapped = smallvec::SmallVec::<[usize; 4]>::with_capacity(fv.len());
+            for &vi in fv {
+                let idx = *vmap[vi].get_or_insert_with(|| m.add_vert(points[vi]));
+                mapped.push(idx);
+            }
+            let tag = face_tags.map(|tags| tags[fi].as_str());
+            m.add_face(mapped, op_id, tag);
+        }
+        if m.signed_volume() < 0.0 {
+            for f in &mut m.faces {
+                f.verts.reverse();
+            }
+        }
+        return Ok(m);
+    };
+
+    // Collect angle-weighted normal + unique incident face normals per corner for exact mitring.
+    let mut v_weighted = vec![Vec3::ZERO; nv];
+    let mut v_unique: Vec<Vec<Vec3>> = vec![Vec::new(); nv];
+    for (fi, fv) in faces.iter().enumerate() {
+        let fnrm = face_normals[fi];
+        let k = fv.len();
+        for ci in 0..k {
+            let vi = fv[ci];
+            let p = points[vi];
+            let prev = points[fv[(ci + k - 1) % k]];
+            let next = points[fv[(ci + 1) % k]];
+            let e1 = (prev - p).normalized();
+            let e2 = (next - p).normalized();
+            let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+            v_weighted[vi] += fnrm * ang;
+            if !v_unique[vi].iter().any(|u| u.dot(fnrm) > 1.0 - 1e-6) {
+                v_unique[vi].push(fnrm);
+            }
+        }
+    }
+
+    let off = offset.clamp(-1.0, 1.0);
+    let outer_fac = (off + 1.0) * 0.5;
+    let inner_fac = (off - 1.0) * 0.5;
+
+    let mut out = PolyMesh::new();
+    let mut outer_map: Vec<Option<usize>> = vec![None; nv];
+    let mut inner_map: Vec<Option<usize>> = vec![None; nv];
+    for fv in faces {
+        for &vi in fv {
+            if outer_map[vi].is_none() {
+                let disp = facet_miter_dir(&v_unique[vi], v_weighted[vi]) * t;
+                outer_map[vi] = Some(out.add_vert(points[vi] + disp * outer_fac));
+                inner_map[vi] = Some(out.add_vert(points[vi] + disp * inner_fac));
+            }
+        }
+    }
+
+    for (fi, fv) in faces.iter().enumerate() {
+        let mut ov = smallvec::SmallVec::<[usize; 4]>::with_capacity(fv.len());
+        let mut iv = smallvec::SmallVec::<[usize; 4]>::with_capacity(fv.len());
+        for &vi in fv {
+            ov.push(outer_map[vi].expect("facet vertex mapped to outer shell"));
+            iv.push(inner_map[vi].expect("facet vertex mapped to inner shell"));
+        }
+        iv.reverse();
+        let ofi = out.add_face(ov, op_id, Some("outer"));
+        let ifi = out.add_face(iv, op_id, Some("inner"));
+        if let Some(tags) = face_tags {
+            let tag = tags[fi].as_str();
+            if !tag.is_empty() {
+                out.faces[ofi].add_tag(tag);
+                out.faces[ifi].add_tag(tag);
+            }
+        }
+    }
+
+    for (u, v) in boundary_edges {
+        let ou = outer_map[u].expect("boundary vertex mapped to outer shell");
+        let ov = outer_map[v].expect("boundary vertex mapped to outer shell");
+        let iu = inner_map[u].expect("boundary vertex mapped to inner shell");
+        let iv = inner_map[v].expect("boundary vertex mapped to inner shell");
+        out.add_face(smallvec::smallvec![ov, ou, iu, iv], op_id, Some("rim"));
+    }
+
+    if out.signed_volume() < 0.0 {
+        for f in &mut out.faces {
+            f.verts.reverse();
+        }
+    }
+    Ok(out)
 }
