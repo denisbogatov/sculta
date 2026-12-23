@@ -2857,6 +2857,65 @@ impl PolyMesh {
         Some(remap)
     }
 
+    /// Keep a nonempty proper subset of whole vertex-connected components.
+    ///
+    /// The binary mask is indexed by source vertex. A face crossing the selection
+    /// is an error, never a request to clip or cap it. Returns the new mesh and
+    /// its vertex and face indices into the input, both in original order.
+    /// Requires indexed polygons without isolated vertices. This is a selection
+    /// operation, not a check for watertightness or self-intersections.
+    pub fn masked_shells(&self, keep: &[bool]) -> Result<(Self, Vec<usize>, Vec<usize>), String> {
+        if keep.len() != self.verts.len() {
+            return Err("expected one mask value per vertex".into());
+        }
+        let mut used = vec![false; keep.len()];
+        let mut faces = Vec::new();
+        for (i, face) in self.faces.iter().enumerate() {
+            if face.verts.len() < 3 || face.verts.iter().any(|&v| v >= keep.len()) {
+                return Err(format!("invalid polygon at face {i}"));
+            }
+            let selected = keep[face.verts[0]];
+            for &v in &face.verts {
+                if keep[v] != selected {
+                    return Err(format!("mask crosses face {i}"));
+                }
+                used[v] = true;
+            }
+            if selected {
+                faces.push(i);
+            }
+        }
+        if used.contains(&false) || faces.is_empty() || faces.len() == self.faces.len() {
+            return Err("select whole components of a mesh without isolated vertices".into());
+        }
+        let mut out = self.clone();
+        out.faces.retain(|f| keep[f.verts[0]]);
+        out.placement_count = 1;
+        // Face boundaries move with the mask, including across removed runs.
+        if !self.smooth_spans().is_empty() {
+            let mut end = 0;
+            let mut spans = Vec::new();
+            for span in self.smooth_spans() {
+                let next = faces.partition_point(|&i| i < span.face_end);
+                if next > end {
+                    spans.push(SmoothSpan {
+                        face_end: next,
+                        ..*span
+                    });
+                    end = next;
+                }
+            }
+            out.set_smooth_spans(spans);
+        }
+        let remap = out.compact_vertex_map().ok_or("mask removed no vertices")?;
+        let vertices = remap
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v != usize::MAX).then_some(i))
+            .collect();
+        Ok((out, vertices, faces))
+    }
+
     /// Merge another mesh's geometry, materials, and analytic surfaces into self (disjoint append, no boolean).
     pub fn append_mesh(&mut self, other: &PolyMesh) {
         let base_faces = self.faces.len();
