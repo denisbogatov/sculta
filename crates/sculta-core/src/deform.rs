@@ -9,6 +9,69 @@ use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
 
+/// Propagation direction in the local XY plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveMotion {
+    X,
+    Y,
+    Radial,
+}
+
+/// Sample a bounded Gaussian pulse at each point, without changing topology.
+/// The caller can apply these signed heights along Z or a chosen direction.
+/// `travel` is the crest distance from `origin` (time times speed).
+/// The pulse is zero at both edges of its half-width. Repetition uses a
+/// symmetric period of two half-widths, including for negative distances.
+///
+/// The single pulse follows Blender's MOD_wave.cc, waveModifier_do, with
+/// narrowness 1.5 (Blender Authors, GPL-2.0-or-later, fbe6228777e7).
+/// Coordinates are rounded before subtraction to match single-precision input.
+pub fn wave_heights(
+    points: &[Vec3],
+    motion: WaveMotion,
+    origin: Vec3,
+    travel: f32,
+    half_width: f32,
+    height: f32,
+    repeat: bool,
+) -> Result<Vec<f32>, String> {
+    let period = 2.0 * half_width;
+    let [ox, oy, _] = origin.to_f32_array();
+    if !origin.is_finite()
+        || !(half_width > 0.0 && period.is_finite())
+        || ![ox, oy, travel, height].iter().all(|v| v.is_finite())
+    {
+        return Err("expected finite wave parameters and positive half-width".into());
+    }
+    let pulse = |s: f32| (-(s * 1.5).powi(2)).exp();
+    let boundary = pulse(half_width);
+    points
+        .iter()
+        .map(|p| {
+            let [x, y, _] = p.to_f32_array();
+            let (dx, dy) = (x - ox, y - oy);
+            let phase = match motion {
+                WaveMotion::X => dx,
+                WaveMotion::Y => dy,
+                WaveMotion::Radial => (dx * dx + dy * dy).sqrt(),
+            } - travel;
+            let s = if repeat {
+                (phase + half_width).rem_euclid(period) - half_width
+            } else {
+                phase
+            };
+            if !p.is_finite() || !s.is_finite() {
+                return Err("invalid wave sample".into());
+            }
+            Ok(if s.abs() >= half_width {
+                0.0
+            } else {
+                height * (pulse(s) - boundary)
+            })
+        })
+        .collect()
+}
+
 fn triangulate_for_deform(mesh: &PolyMesh, op_id: u32) -> PolyMesh {
     let mut cur = PolyMesh::new();
     cur.verts = mesh.verts.clone();
