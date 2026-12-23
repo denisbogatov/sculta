@@ -1878,6 +1878,61 @@ impl PolyMesh {
         Ok(path)
     }
 
+    /// One unit normal per vertex, with each incident polygon contributing
+    /// its full area once. No patch grouping, angle cutoffs or shading splits.
+    /// This is the neutral face-area case of Blender's MOD_weighted_normal.cc
+    /// (wn_face_area, Blender Authors, GPL-2.0-or-later, fbe6228777e7).
+    /// Reject isolated vertices and resultant areas at or below 1e-6.
+    pub fn area_weighted_vertex_normals(&self) -> Result<Vec<Vec3>, String> {
+        let mut field = vec![Vec3::ZERO; self.verts.len()];
+        for (index, polygon) in self.faces.iter().enumerate() {
+            if polygon.verts.len() < 3 || polygon.verts.iter().any(|&v| v >= field.len()) {
+                return Err(format!("invalid polygon {index} in normal field"));
+            }
+            let vector = self.face_normal(index) * self.face_area(index);
+            if !vector.is_finite() || vector.len_sq() == 0.0 {
+                return Err(format!("undefined normal on polygon {index}"));
+            }
+            for &vertex in &polygon.verts {
+                field[vertex] += vector;
+            }
+        }
+        for (index, vector) in field.iter_mut().enumerate() {
+            let square = vector.len_sq();
+            if !square.is_finite() || square <= 1e-12 {
+                return Err(format!("undefined area normal at vertex {index}"));
+            }
+            *vector = vector.normalized();
+        }
+        Ok(field)
+    }
+
+    /// Unit normals to concentric ellipsoids with the mesh bounds' aspect ratio.
+    /// Uses the radial construction in Blender's MOD_normal_edit.cc
+    /// (normalEditModifier_do_radial, Blender Authors, GPL-2.0-or-later, fbe6228777e7).
+    /// The shortest extent must be at least 1e-6. A point at the center
+    /// has no direction and fails the whole operation.
+    pub fn radial_vertex_normals(&self, center: Vec3) -> Result<Vec<Vec3>, String> {
+        let span = self.aabb().size();
+        if !center.is_finite() || !span.is_finite() || span.x.min(span.y).min(span.z) < 1e-6 {
+            return Err("expected a finite center and three positive extents".into());
+        }
+        let [xx, yy, zz] = span.to_array().map(|s| s * s);
+        self.verts
+            .iter()
+            .enumerate()
+            .map(|(index, &position)| {
+                let offset = position - center;
+                let gradient = Vec3::new(offset.x / xx, offset.y / yy, offset.z / zz);
+                let square = gradient.len_sq();
+                if !square.is_finite() || square < 1e-18 {
+                    return Err(format!("undefined radial normal at vertex {index}"));
+                }
+                Ok(gradient.normalized())
+            })
+            .collect()
+    }
+
     /// Replace the shared edge of two compatible triangles by the opposite
     /// diagonal. Uses the same exclusive dihedral limit (radians) and seam
     /// rules as [Self::planar_triangle_joins]. The input stays unchanged.
