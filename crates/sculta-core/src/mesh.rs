@@ -10,6 +10,80 @@ use std::sync::Arc;
 
 pub type LineageId = u64;
 
+/// Distance test for recovering vertex identities after coordinate rounding.
+#[derive(Clone, Copy, Debug)]
+pub enum PointTolerance {
+    /// A separate absolute bound on each coordinate.
+    PerAxis(f64),
+    /// A bound on the Euclidean distance.
+    Radius(f64),
+}
+
+/// Find unique source indices for targets in the same coordinate system.
+/// Unlike a weld this never chooses a representative or changes geometry.
+/// Missing and multiply matched targets return `None`. If multiple targets
+/// claim the same unique source, all of those claims are discarded.
+/// Callers still need to verify the directed faces before moving corner data.
+pub fn unique_point_matches(
+    source: &[[f64; 3]],
+    target: &[[f64; 3]],
+    tolerance: PointTolerance,
+) -> Result<Vec<Option<usize>>, &'static str> {
+    let (PointTolerance::PerAxis(eps) | PointTolerance::Radius(eps)) = tolerance;
+    if !(eps > 0.0 && eps.is_finite()) {
+        return Err("Expected a finite positive point tolerance");
+    }
+    // Leave room for rounding on both sides of a cell boundary. At large
+    // magnitudes distinct representable coordinates are already farther
+    // apart than eps, so a larger cell does not broaden the distance test.
+    let cell = |p: &[f64; 3]| {
+        let q = p.map(|x| (x / eps * 0.25).floor());
+        if q.iter().all(|v| v.abs() < (1u64 << 62) as f64) {
+            Ok(q.map(|v| v as i64))
+        } else {
+            Err("Non-finite point or coordinates too large for the tolerance")
+        }
+    };
+    let mut bins = HashMap::<_, SmallVec<[usize; 1]>>::with_capacity(source.len());
+    for (i, p) in source.iter().enumerate() {
+        bins.entry(cell(p)?).or_default().push(i);
+    }
+    let mut claims = vec![0u8; source.len()];
+    let mut result = Vec::with_capacity(target.len());
+    for p in target {
+        let [x, y, z] = cell(p)?;
+        let mut donor = None;
+        'search: for a in x - 1..=x + 1 {
+            for b in y - 1..=y + 1 {
+                for c in z - 1..=z + 1 {
+                    let Some(ids) = bins.get(&[a, b, c]) else {
+                        continue;
+                    };
+                    for &id in ids {
+                        let [dx, dy, dz] = std::array::from_fn(|k| (source[id][k] - p[k]).abs());
+                        let close = match tolerance {
+                            PointTolerance::PerAxis(_) => dx.max(dy).max(dz) <= eps,
+                            PointTolerance::Radius(_) => dx.hypot(dy).hypot(dz) <= eps,
+                        };
+                        if close && donor.replace(id).is_some() {
+                            donor = None;
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(i) = donor {
+            claims[i] = claims[i].saturating_add(1);
+        }
+        result.push(donor);
+    }
+    for entry in &mut result {
+        *entry = entry.filter(|&i| claims[i] == 1);
+    }
+    Ok(result)
+}
+
 /// Single-use face donors for transferring per-corner data between meshes
 /// whose vertex indices have already been brought into the same index space.
 ///
