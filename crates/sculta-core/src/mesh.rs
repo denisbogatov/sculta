@@ -716,6 +716,92 @@ pub struct EdgeAdjacency {
     pub directed_counts: HashMap<(usize, usize), usize>,
 }
 
+/// Topology of indexed open or closed polygons, independent of coordinates.
+/// Counts apply to the supplied indices, without welding or triangulation.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SurfaceReport {
+    /// Edges incident to exactly one face.
+    pub boundary_edges: usize,
+    /// Edges with more than two uses.
+    pub overused_edges: usize,
+    /// Twice-used edges where both traversals run in the same direction.
+    pub inconsistent_edges: usize,
+    /// Sorted vertex indices with multiple edge-connected fans.
+    pub disconnected_fans: Vec<usize>,
+}
+
+impl EdgeAdjacency {
+    /// Index polygon loops in input order without allocating positions or face attributes.
+    /// As in PolyMesh::build_adjacency, zero-length index pairs are skipped.
+    pub fn from_loops<'a>(loops: impl IntoIterator<Item = &'a [usize]>) -> Self {
+        let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
+        let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for (fi, f) in loops.into_iter().enumerate() {
+            let n = f.len();
+            for i in 0..n {
+                let u = f[i];
+                let v = f[(i + 1) % n];
+                if u == v {
+                    continue;
+                }
+                edge_faces.entry(edge_key(u, v)).or_default().push(fi);
+                *directed_counts.entry((u, v)).or_insert(0) += 1;
+            }
+        }
+        EdgeAdjacency {
+            edge_faces,
+            directed_counts,
+        }
+    }
+
+    /// Inspect simple polygon loops. Two incident faces belong to the same fan
+    /// at a vertex when connected through edges containing that vertex.
+    /// Open boundaries are allowed. This is not a solid validity certificate.
+    pub fn surface_report(&self) -> Result<SurfaceReport, &'static str> {
+        use crate::invariants::{dsu_find, dsu_union};
+
+        let mut report = SurfaceReport::default();
+        let mut corners = HashMap::new();
+        let mut parent = Vec::new();
+        for (&(a, b), faces) in &self.edge_faces {
+            match faces.len() {
+                1 => report.boundary_edges += 1,
+                2 if self.directed_counts.get(&(a, b)) != Some(&1) => {
+                    report.inconsistent_edges += 1;
+                }
+                2 => {}
+                _ => report.overused_edges += 1,
+            }
+            for v in [a, b] {
+                let mut first = None;
+                for &face in faces {
+                    let next = u32::try_from(parent.len()).map_err(|_| "too many corners")?;
+                    let corner = *corners.entry((v, face)).or_insert_with(|| {
+                        parent.push(next);
+                        next
+                    });
+                    if let Some(other) = first {
+                        dsu_union(&mut parent, other, corner);
+                    } else {
+                        first = Some(corner);
+                    }
+                }
+            }
+        }
+        let mut roots = HashMap::new();
+        for ((v, _), corner) in corners {
+            let root = dsu_find(&mut parent, corner);
+            let first = roots.entry(v).or_insert(Some(root));
+            if first.is_some() && *first != Some(root) {
+                report.disconnected_fans.push(v);
+                *first = None;
+            }
+        }
+        report.disconnected_fans.sort_unstable();
+        Ok(report)
+    }
+}
+
 /// Upstream name for the same ordered triangle join plan.
 pub type PlanarTriangleJoin = TriangleJoin;
 
@@ -1627,24 +1713,7 @@ impl PolyMesh {
     }
 
     pub fn build_adjacency(&self) -> EdgeAdjacency {
-        let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-        let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
-        for (fi, f) in self.faces.iter().enumerate() {
-            let n = f.verts.len();
-            for i in 0..n {
-                let u = f.verts[i];
-                let v = f.verts[(i + 1) % n];
-                if u == v {
-                    continue;
-                }
-                edge_faces.entry(edge_key(u, v)).or_default().push(fi);
-                *directed_counts.entry((u, v)).or_insert(0) += 1;
-            }
-        }
-        EdgeAdjacency {
-            edge_faces,
-            directed_counts,
-        }
+        EdgeAdjacency::from_loops(self.faces.iter().map(|f| f.verts.as_slice()))
     }
 
     /// Dihedral angle (in radians, 0 = coplanar, pi/2 = 90deg corner) between two incident faces.
