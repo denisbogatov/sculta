@@ -10,6 +10,64 @@ use std::sync::Arc;
 
 pub type LineageId = u64;
 
+/// Single-use face donors for transferring per-corner data between meshes
+/// whose vertex indices have already been brought into the same index space.
+///
+/// A face is identified by its directed boundary, up to cyclic rotation.
+/// Opposite windings are distinct. An ambiguous source boundary or a ring
+/// containing a repeated vertex cannot supply an unambiguous corner map.
+#[derive(Default)]
+pub struct DirectedFaceIndex {
+    donors: HashMap<SmallVec<[usize; 4]>, Option<(usize, usize)>>,
+}
+
+impl DirectedFaceIndex {
+    fn boundary(vertices: &[usize]) -> Option<(SmallVec<[usize; 4]>, usize)> {
+        if vertices.len() < 3 {
+            return None;
+        }
+        let mut ring = SmallVec::<[usize; 4]>::from_slice(vertices);
+        if ring.len() <= 4 {
+            if ring.iter().enumerate().any(|(i, v)| ring[..i].contains(v)) {
+                return None;
+            }
+        } else {
+            let mut sorted = ring.clone();
+            sorted.sort_unstable();
+            if sorted.windows(2).any(|p| p[0] == p[1]) {
+                return None;
+            }
+        }
+        let start = vertices.iter().enumerate().min_by_key(|(_, v)| *v)?.0;
+        ring.rotate_left(start);
+        Some((ring, start))
+    }
+
+    /// Build once from the source faces in their original order.
+    pub fn new<'a>(faces: impl IntoIterator<Item = &'a [usize]>) -> Self {
+        let faces = faces.into_iter();
+        let mut donors = HashMap::with_capacity(faces.size_hint().0);
+        for (face, vertices) in faces.enumerate() {
+            if let Some((ring, start)) = Self::boundary(vertices) {
+                donors
+                    .entry(ring)
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some((face, start)));
+            }
+        }
+        Self { donors }
+    }
+
+    /// Consume the unique donor and return (source face, source corner
+    /// corresponding to target corner zero). Rotate source attributes left
+    /// by the returned corner count. A second request for that face fails.
+    pub fn take(&mut self, target: &[usize]) -> Option<(usize, usize)> {
+        let (ring, start) = Self::boundary(target)?;
+        let (face, origin) = self.donors.remove(&ring)??;
+        Some((face, (origin + ring.len() - start) % ring.len()))
+    }
+}
+
 /// A glTF image kept as its encoded PNG or JPEG bytes (never decoded), with the sampler it was
 /// read with. Clones share the bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
