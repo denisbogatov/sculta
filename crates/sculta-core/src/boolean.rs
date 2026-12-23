@@ -5136,6 +5136,42 @@ pub struct CornerSample {
     pub weights: [f64; 3],
 }
 
+impl CornerSample {
+    fn blend<const N: usize>(&self, corners: &[[f32; N]]) -> Option<[f64; N]> {
+        let [i, j, k] = self.indices;
+        let values = [*corners.get(i)?, *corners.get(j)?, *corners.get(k)?];
+        if self.weights.iter().any(|w| !w.is_finite() || !(0.0..=1.0).contains(w))
+            || (self.weights.iter().sum::<f64>() - 1.0).abs() > 1e-12
+            || values.iter().flatten().any(|v| !v.is_finite())
+        {
+            return None;
+        }
+        Some(crate::spatial::mix_corner_values(self.weights, &values))
+    }
+
+    /// Interpolate one face-local layer (e.g. UV or RGBA) without crossing a seam.
+    /// Missing corners, non-finite inputs and invalid barycentric weights return None.
+    pub fn interpolate<const N: usize>(&self, corners: &[[f32; N]]) -> Option<[f32; N]> {
+        let values = self.blend(corners)?.map(|v| v as f32);
+        values.iter().all(|v| v.is_finite()).then_some(values)
+    }
+
+    /// Blend authored unit normals in the source face's orientation. Exact
+    /// hits retain their original bits. Opposing normals that cancel have no
+    /// unique direction. The caller handles any reversal of tool faces.
+    pub fn interpolate_normal(&self, normals: &[[f32; 3]]) -> Option<[f32; 3]> {
+        let n = Vec3::from_array(self.blend(normals)?);
+        let length = n.len();
+        if length <= 1e-8 {
+            return None;
+        }
+        if let Some(i) = self.weights.iter().position(|&w| w == 1.0) {
+            return Some(normals[self.indices[i]]);
+        }
+        Some((n / length).to_array().map(|x| x as f32))
+    }
+}
+
 /// Boolean operation returning each output face's originating operand face and retaining
 /// interpolated per-corner UVs for mapped source faces.
 ///
@@ -5319,15 +5355,11 @@ where
                     ));
                 }
                 if has_uvs {
-                    let u0 = src_face.uvs[sample.indices[0]];
-                    let u1 = src_face.uvs[sample.indices[1]];
-                    let u2 = src_face.uvs[sample.indices[2]];
-                    let w = sample.weights;
-                    let u =
-                        (w[0] * u0[0] as f64 + w[1] * u1[0] as f64 + w[2] * u2[0] as f64) as f32;
-                    let v =
-                        (w[0] * u0[1] as f64 + w[1] * u1[1] as f64 + w[2] * u2[1] as f64) as f32;
-                    face_uvs.push([u, v]);
+                    face_uvs.push(
+                        sample
+                            .interpolate(&src_face.uvs)
+                            .ok_or_else(|| format!("invalid UV sample on source face {src_idx}"))?,
+                    );
                 }
                 pending_samples.push((src, sample));
             }

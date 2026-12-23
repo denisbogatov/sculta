@@ -306,10 +306,13 @@ pub(crate) fn closest_barycentric_on_tri(p: Vec3, t: &[Vec3; 3]) -> Option<(f64,
 /// The display sRGB + alpha colors at a triangle's three corners.
 pub(crate) type CornerColors = [[f32; 4]; 3];
 
-/// The color at barycentric weights `w` of a triangle with corner colors `c`.
+/// Mix a triangle's corner values in double precision before narrowing or normalizing.
+pub(crate) fn mix_corner_values<const N: usize>(w: [f64; 3], c: &[[f32; N]; 3]) -> [f64; N] {
+    std::array::from_fn(|k| w[0] * c[0][k] as f64 + w[1] * c[1][k] as f64 + w[2] * c[2][k] as f64)
+}
+
 fn mix_corner_colors(w: [f64; 3], c: &CornerColors) -> [f32; 4] {
-    let mix = |k: usize| (w[0] * c[0][k] as f64 + w[1] * c[1][k] as f64 + w[2] * c[2][k] as f64) as f32;
-    [mix(0), mix(1), mix(2), mix(3)]
+    mix_corner_values(w, c).map(|v| v as f32)
 }
 
 /// The color at `p` of the triangle of `tris` nearest to it, interpolated from its corner colors.
