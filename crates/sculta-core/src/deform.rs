@@ -72,6 +72,47 @@ pub fn wave_heights(
         .collect()
 }
 
+fn taper_point(v: Vec3, axis: char, c: Vec3, sc: f64) -> Vec3 {
+    let rel = v - c;
+    match axis {
+        'x' | 'X' => Vec3::new(v.x, c.y + rel.y * sc, c.z + rel.z * sc),
+        'y' | 'Y' => Vec3::new(c.x + rel.x * sc, v.y, c.z + rel.z * sc),
+        _ => Vec3::new(c.x + rel.x * sc, c.y + rel.y * sc, v.z),
+    }
+}
+
+/// Full-range taper about the local origin, one position per original vertex.
+/// The factor is the change in transverse scale across the axial span.
+/// Scale is one at axial coordinate zero, even when the mesh is translated.
+/// Follows Blender MOD_simpledeform.cc simpleDeform_taper (Blender Authors,
+/// GPL-2.0-or-later, fbe6228777e7). Rejects collapsed or reversed sections.
+///
+/// No subdivision or attribute changes. The caller must validate the resulting
+/// faces before applying these positions to a mesh.
+pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<Vec3>, String> {
+    check_axis(axis)?;
+    let along = |p: Vec3| match axis {
+        'x' | 'X' => p.x,
+        'y' | 'Y' => p.y,
+        _ => p.z,
+    };
+    let span = along(mesh.aabb().size());
+    if !factor.is_finite() || !span.is_finite() || span <= 0.0 {
+        return Err("taper requires a finite factor and positive axial span".into());
+    }
+    mesh.verts
+        .iter()
+        .map(|&v| {
+            let scale = 1.0 + factor * along(v) / span;
+            let position = taper_point(v, axis, Vec3::ZERO, scale);
+            if scale <= 0.0 || !position.is_finite() {
+                return Err("invalid or collapsed taper section".into());
+            }
+            Ok(position)
+        })
+        .collect()
+}
+
 fn triangulate_for_deform(mesh: &PolyMesh, op_id: u32) -> PolyMesh {
     let mut cur = PolyMesh::new();
     cur.verts = mesh.verts.clone();
@@ -1185,18 +1226,13 @@ pub fn deform_simple(
         "taper" => {
             let k = factor.clamp(-0.95, 4.0);
             for v in &mut out.verts {
-                let rel = *v - c;
                 let u = match axis {
                     'x' | 'X' => (v.x - min_t) / span_t,
                     'y' | 'Y' => (v.y - min_t) / span_t,
                     _ => (v.z - min_t) / span_t,
                 };
                 let sc = (1.0 + k * u).max(0.05);
-                *v = match axis {
-                    'x' | 'X' => Vec3::new(v.x, c.y + rel.y * sc, c.z + rel.z * sc),
-                    'y' | 'Y' => Vec3::new(c.x + rel.x * sc, v.y, c.z + rel.z * sc),
-                    _ => Vec3::new(c.x + rel.x * sc, c.y + rel.y * sc, v.z),
-                };
+                *v = taper_point(*v, axis, c, sc);
             }
         }
         "bend" => {
