@@ -214,6 +214,54 @@ fn issue_897_obj_export_writes_normals_and_uvs() {
 }
 
 #[test]
+fn issue_897_obj_export_honors_scene_smooth_and_flat_defaults() {
+    let mut s_smooth = Scene::new();
+    eval_script(
+        &mut s_smooth,
+        Dialect::Pipe,
+        r#"
+smooth(60)
+a = cyl(0.5, 1.0, segs=12)
+"#,
+    )
+    .expect("eval smooth");
+    let mut s_flat = Scene::new();
+    eval_script(
+        &mut s_flat,
+        Dialect::Pipe,
+        r#"
+flat()
+a = cyl(0.5, 1.0, segs=12)
+"#,
+    )
+    .expect("eval flat");
+
+    let obj_smooth = String::from_utf8(s_smooth.export_scene_bytes("obj").expect("smooth obj"))
+        .expect("utf8");
+    let obj_flat =
+        String::from_utf8(s_flat.export_scene_bytes("obj").expect("flat obj")).expect("utf8");
+    assert_ne!(
+        obj_smooth, obj_flat,
+        "scene-level smooth(60) vs flat() must change exported OBJ vn records"
+    );
+
+    // Single-part export_mesh_bytes_opts also honors scene ExportSettings.
+    let p_smooth = s_smooth.get_part("a").expect("part");
+    let opts_smooth = s_smooth.glb_options(true);
+    let opts_flat = s_flat.glb_options(true);
+    let single_smooth =
+        sculta_core::export_opts::export_mesh_bytes_opts(p_smooth, "obj", &opts_smooth)
+            .expect("single smooth obj");
+    let single_flat =
+        sculta_core::export_opts::export_mesh_bytes_opts(p_smooth, "obj", &opts_flat)
+            .expect("single flat obj");
+    assert_ne!(
+        single_smooth, single_flat,
+        "export_mesh_bytes_opts(obj) must honor ExportSettings smoothing"
+    );
+}
+
+#[test]
 fn issue_879_extrude2d_preserves_circular_arcs_in_analytic_step() {
     // 1. rect2d(40,30) | cut2d(circle2d(3,at=(5,4))) | extrude2d(0,6) -> 6 planes + 1 cylinder (Ø6 at (5,4)) + 2 circles.
     let mut s1 = Scene::new();

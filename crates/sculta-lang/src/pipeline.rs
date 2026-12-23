@@ -689,6 +689,31 @@ fn check_allowed_kwargs(
     }
 }
 
+fn resolve_circular_segs(
+    scene: &mut Scene,
+    op: &str,
+    radius: f64,
+    requested: usize,
+    lo: usize,
+    default_hi: usize,
+) -> usize {
+    if let Some(tol) = scene.chord_tol() {
+        let max_segs = sculta_core::primitives::MAX_CHORD_SEGS;
+        let (segs, capped) =
+            sculta_core::primitives::segs_for_chord_tol(radius, tol, requested, max_segs);
+        if capped {
+            let achieved = radius * (1.0 - (std::f64::consts::PI / (max_segs as f64)).cos());
+            scene.record_chord_cap_exceeded(format!(
+                "{op}: chord_tol={tol} on r={radius:.4} requires > {max_segs} segs (capped at {max_segs}, achieved deviation {achieved:.6})"
+            ));
+        }
+        segs.max(lo)
+    } else {
+        warn_if_clamped(scene, op, "segs", requested, lo, default_hi);
+        requested.clamp(lo, default_hi)
+    }
+}
+
 fn warn_if_clamped(
     scene: &mut Scene,
     op: &str,
@@ -775,7 +800,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => 4,
         "repair" => 4,
         "features" | "facts" => 1,
-        "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
+        "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" | "chord_tol" => 1,
         "undo" => 0,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
@@ -820,7 +845,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "offset2d" => 3,
         "union2d" | "cut2d" | "intersect2d" => 1,
         "extrude2d" => 2,
-        "bevel" => 3,
+        "bevel" => 4,
         "shell" | "extrude" | "subsurf" | "subdiv" => 2,
         "inset" => 3,
         "move" | "translate" | "rot" | "rotate" | "scale" => 3,
@@ -953,6 +978,7 @@ const CALL_NAMES: &[&str] = &[
     "undo",
     "units",
     "unit",
+    "chord_tol",
     "del",
     "remove",
     "group",
@@ -1174,6 +1200,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "name",
         ],
         "units" | "unit" => &["name", "unit"],
+        "chord_tol" => &["tol", "tolerance", "error"],
         "undo" | "range" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -1222,7 +1249,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "offset2d" => &["d", "delta", "dist", "join", "segs", "segments"],
         "union2d" | "cut2d" | "intersect2d" => &["other", "b"],
         "extrude2d" => &["z0", "z1", "holes", "rot", "rotate", "at", "center"],
-        "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
+        "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments", "shape"],
         "shell" => &["t", "thickness", "wall", "open_top"],
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
@@ -3156,6 +3183,22 @@ impl<'a> Parser<'a> {
                     sculta_core::Unit::parse(name).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
+            "chord_tol" => {
+                let tol = pos
+                    .first()
+                    .or_else(|| kw.get("tol"))
+                    .or_else(|| kw.get("tolerance"))
+                    .or_else(|| kw.get("error"))
+                    .ok_or(format!("{ctx}: missing chord error budget"))?
+                    .as_num(&ctx)?;
+                if !tol.is_finite() || tol <= 0.0 {
+                    return Err(format!(
+                        "{ctx}: chord_tol requires a positive finite tolerance (got {tol})"
+                    ));
+                }
+                self.scene.set_chord_tol(Some(tol));
+                return Ok(Val::Bool(true));
+            }
             "undo" => {
                 self.scene.undo().map_err(|e| match e {
                     sculta_core::SceneError::NothingToUndo => format!(
@@ -3528,11 +3571,11 @@ impl<'a> Parser<'a> {
                         "{ctx}: cyl requires positive radius and height (r={r}, h={h})"
                     ));
                 }
-                let segs = whole_count(
+                let segs_req = whole_count(
                     get_num_any(2, &["segs", "segments", "sides"], Some(32.0))?,
                     &ctx,
                 )?;
-                warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
+                let segs = resolve_circular_segs(self.scene, "cyl", r, segs_req, 3, 128);
                 let mut m = sculta_core::primitives::make_cylinder(r, h, segs, op_id);
                 orient_along_axis(&mut m, kw.get("axis").or_else(|| pos.get(3)), &ctx)?;
                 m
@@ -3551,8 +3594,9 @@ impl<'a> Parser<'a> {
                 {
                     return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={r0}, r1={r1}, h={h})"));
                 }
-                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
+                let segs_req =
+                    whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let segs = resolve_circular_segs(self.scene, "cone", r0.max(r1), segs_req, 3, 128);
                 let mut m = sculta_core::primitives::make_cone(r0, r1, h, segs, op_id);
                 orient_along_axis(&mut m, kw.get("axis"), &ctx)?;
                 m
@@ -3562,8 +3606,9 @@ impl<'a> Parser<'a> {
                 if !r.is_finite() || r <= 1e-9 {
                     return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
                 }
-                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "sphere", "segs", segs, 4, 96);
+                let segs_req =
+                    whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let segs = resolve_circular_segs(self.scene, "sphere", r, segs_req, 4, 96);
                 // rings= sets the latitude bands explicitly, so a low-poly ball
                 // (e.g. segs=6, rings=4) is possible; the default keeps at least 12.
                 let rings = match kw.get("rings") {
@@ -3585,8 +3630,9 @@ impl<'a> Parser<'a> {
                 let maj = get_num_any(0, &["R", "major"], None)?;
                 let min = get_num_any(1, &["r", "minor"], None)?;
                 sculta_core::primitives::validate_torus_radii(maj, min).map_err(|e| format!("{ctx}: {e}"))?;
-                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "torus", "segs", segs, 3, 96);
+                let segs_req =
+                    whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let segs = resolve_circular_segs(self.scene, "torus", maj + min, segs_req, 3, 96);
                 // rings= sets the tube's cross-section segments explicitly, so a
                 // low-poly ring (e.g. segs=8, rings=4) is possible; the default keeps at least 12.
                 let rings = match kw.get("rings") {
@@ -4401,7 +4447,7 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn eval_sketch2d_prim_call(
-        &self,
+        &mut self,
         name: &str,
         pos: &[Val],
         kw: &HashMap<String, Val>,
@@ -4443,12 +4489,21 @@ impl<'a> Parser<'a> {
                 let w = get_num_any(0, &["w", "width"], None)?;
                 let h = get_num_any(1, &["h", "height"], Some(w))?;
                 let r = get_num_any(2, &["r", "radius"], Some(0.0))?;
-                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(8.0))?, ctx)?;
+                let segs_req =
+                    whole_count(get_num_any(3, &["segs", "segments"], Some(8.0))?, ctx)?;
+                let segs = if r > 1e-9 && self.scene.chord_tol().is_some() {
+                    let full = resolve_circular_segs(self.scene, "rect2d", r, segs_req * 4, 8, 256);
+                    full.div_ceil(4).clamp(2, 256)
+                } else {
+                    segs_req
+                };
                 sculta_core::sketch2d::rect_2d(w, h, at, r, segs)
             }
             "circle2d" => {
                 let r = get_num_any(0, &["r", "radius"], None)?;
-                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, ctx)?;
+                let segs_req =
+                    whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, ctx)?;
+                let segs = resolve_circular_segs(self.scene, "circle2d", r, segs_req, 3, 256);
                 sculta_core::sketch2d::circle_2d(r, at, segs)
             }
             "ellipse2d" => {
@@ -4984,9 +5039,16 @@ impl<'a> Parser<'a> {
                         .unwrap_or(1.0),
                     &ctx,
                 )?;
-                let (out, warn) =
-                    sculta_core::ops::bevel_edges_with_warning(&mesh, &sel, w, segs, op_id)
-                        .map_err(|e| format!("{ctx}: {e}"))?;
+                let shape = kw
+                    .get("shape")
+                    .or_else(|| pos.get(3))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.5);
+                let (out, warn) = sculta_core::ops::bevel_edges_with_shape(
+                    &mesh, &sel, w, segs, shape, op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
                 if let Some(msg) = warn {
                     let loc = match self.current_target.as_deref() {
                         Some(part) => format!("line {line} ('{part}'): {msg}"),
@@ -5593,7 +5655,7 @@ impl<'a> Parser<'a> {
                 // the angle for bend and twist and the factor for taper. Any other mode is left unchecked
                 // so that deform_simple reports it as unknown.
                 let slots: Option<&[&str]> = match mode.to_lowercase().as_str() {
-                    "curve" => Some(&["mode", "path", "axis", "subdivs"]),
+                    "curve" => Some(&["mode", "path", "axis"]),
                     "lattice" => Some(&["mode", "corners"]),
                     "bend" | "twist" => Some(&["mode", "axis", "angle"]),
                     "taper" => Some(&["mode", "axis", "factor"]),
@@ -5610,7 +5672,7 @@ impl<'a> Parser<'a> {
                             .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?
                             .as_vec3_list(&ctx)?;
                         let axis = axis_letter(kw.get("axis").or_else(|| pos.get(2)), &ctx)?;
-                        let subdivs = if let Some(v) = kw.get("subdivs").or_else(|| pos.get(3)) {
+                        let subdivs = if let Some(v) = kw.get("subdivs") {
                             let n = v.as_num(&ctx)?;
                             if !n.is_finite() || n < 1.0 {
                                 return Err(format!(

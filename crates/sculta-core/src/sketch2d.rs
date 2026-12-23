@@ -147,7 +147,7 @@ pub fn rect_2d(w: f64, h: f64, center: Pt2, radius: f64, segs: usize) -> Result<
         (cx - hw, cy + hh),
     ];
     if radius > 1e-9 {
-        fillet_2d(&base, radius, segs.clamp(2, 64))
+        fillet_2d(&base, radius, segs.clamp(2, 256))
     } else {
         Ok(base)
     }
@@ -164,7 +164,7 @@ pub fn circle_2d(r: f64, center: Pt2, segs: usize) -> Result<Vec<Pt2>, String> {
     if !center.0.is_finite() || !center.1.is_finite() {
         return Err("circle2d: center must be finite".into());
     }
-    let n = segs.clamp(3, 256);
+    let n = segs.clamp(3, crate::primitives::MAX_CHORD_SEGS);
     Ok((0..n)
         .map(|i| {
             let a = 2.0 * PI * (i as f64) / (n as f64);
@@ -186,7 +186,7 @@ pub fn ellipse_2d(rx: f64, ry: f64, center: Pt2, segs: usize) -> Result<Vec<Pt2>
     if !center.0.is_finite() || !center.1.is_finite() {
         return Err("ellipse2d: center must be finite".into());
     }
-    let n = segs.clamp(6, 256);
+    let n = segs.clamp(6, crate::primitives::MAX_CHORD_SEGS);
     Ok((0..n)
         .map(|i| {
             let a = 2.0 * PI * (i as f64) / (n as f64);
@@ -284,7 +284,7 @@ pub fn fillet_2d(pts: &[Pt2], radius: f64, segs: usize) -> Result<Vec<Pt2>, Stri
         return Ok(loop_pts);
     }
 
-    let arc_segs = segs.clamp(2, 48);
+    let arc_segs = segs.clamp(2, 256);
     let mut out = Vec::with_capacity(n * (arc_segs + 1));
 
     for i in 0..n {
