@@ -169,3 +169,105 @@ impl crate::mesh::PolyMesh {
         Ok(QuadJoin { vertices, corners })
     }
 }
+
+/// Relative face orientation for one edge-connected component.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WindingComponent {
+    /// Input face indices in ascending order.
+    pub faces: Vec<usize>,
+    /// True when every edge in this component has two incident faces.
+    pub closed: bool,
+}
+
+/// A topology-only plan. No point, face or corner data is rewritten.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WindingPlan {
+    pub components: Vec<WindingComponent>,
+    /// Indexed by input face. The lowest face in each component stays fixed.
+    pub flip: Vec<bool>,
+}
+
+/// Plan consistent polygon winding without welding, filling or changing indices.
+///
+/// Pass each polygon once, without a repeated closing vertex. The caller chooses
+/// the final polarity of each component (e.g. by signed volume for closed solids).
+/// Rejects repeated vertices, edges with more than two owners and contradictory
+/// orientations. Does not check geometry or vertex fan connectivity.
+pub fn winding_plan(rings: &[&[usize]]) -> Result<WindingPlan, String> {
+    let mut seen = std::collections::HashSet::new();
+    for ring in rings {
+        seen.clear();
+        if ring.len() < 3 || ring.iter().any(|&v| !seen.insert(v)) {
+            return Err("winding requires simple polygons".into());
+        }
+    }
+    let (mut plan, conflict) = propagate_winding(rings);
+    if let Some(message) = conflict {
+        return Err(message.into());
+    }
+    for component in &mut plan.components {
+        component.faces.sort_unstable();
+    }
+    Ok(plan)
+}
+
+// Shared with repair_mesh stage 5, which keeps its best-effort traversal
+// even when a strict topology query would reject the input.
+pub(crate) fn propagate_winding(rings: &[&[usize]]) -> (WindingPlan, Option<&'static str>) {
+    use crate::mesh::edge_key;
+    use std::collections::{HashMap, VecDeque};
+
+    let mut edges = HashMap::<_, Vec<_>>::new();
+    for (fi, &ring) in rings.iter().enumerate() {
+        for (i, &u) in ring.iter().enumerate() {
+            let v = ring[(i + 1) % ring.len()];
+            edges.entry(edge_key(u, v)).or_default().push((fi, u < v));
+        }
+    }
+    let mut neighbors = vec![Vec::new(); rings.len()];
+    let mut border = vec![false; rings.len()];
+    let mut conflict = None;
+    for owners in edges.values() {
+        if let &[(a, da), (b, db)] = owners.as_slice() {
+            // Adjacent faces must traverse their common edge in opposite directions.
+            neighbors[a].push((b, da == db));
+            neighbors[b].push((a, da == db));
+        } else {
+            if owners.len() > 2 {
+                conflict = Some("winding requires at most two faces per edge");
+            }
+            for &(i, _) in owners {
+                border[i] = true;
+            }
+        }
+    }
+
+    let mut components = Vec::new();
+    let mut visited = vec![false; rings.len()];
+    let mut flip = vec![false; rings.len()];
+    for start in 0..rings.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut faces = Vec::new();
+        let mut closed = true;
+        let mut queue = VecDeque::from([start]);
+        visited[start] = true;
+        while let Some(u) = queue.pop_front() {
+            faces.push(u);
+            closed &= !border[u];
+            for &(v, same) in &neighbors[u] {
+                let required = flip[u] ^ same;
+                if !visited[v] {
+                    visited[v] = true;
+                    flip[v] = required;
+                    queue.push_back(v);
+                } else if flip[v] != required {
+                    conflict = Some("contradictory winding around a face cycle");
+                }
+            }
+        }
+        components.push(WindingComponent { faces, closed });
+    }
+    (WindingPlan { components, flip }, conflict)
+}

@@ -14,7 +14,7 @@ use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 /// Configuration for [`repair_mesh`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -372,53 +372,13 @@ pub fn repair_mesh(mesh: &PolyMesh, opts: &RepairOptions) -> (PolyMesh, RepairRe
 
     // Stage 5: Connected-component BFS winding propagation & outward shell orientation.
     if opts.fix_winding && !out.faces.is_empty() {
-        let nf = out.faces.len();
-        let mut adj_edges: HashMap<(usize, usize), Vec<(usize, bool)>> = HashMap::new();
-        for (fi, f) in out.faces.iter().enumerate() {
-            let n = f.verts.len();
-            for i in 0..n {
-                let u = f.verts[i];
-                let v = f.verts[(i + 1) % n];
-                let key = undir_edge(u, v);
-                let forward = u < v;
-                adj_edges.entry(key).or_default().push((fi, forward));
-            }
-        }
-        let mut face_adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); nf];
-        for list in adj_edges.values() {
-            if list.len() == 2 {
-                let (f0, d0) = list[0];
-                let (f1, d1) = list[1];
-                // Adjacent faces are consistently oriented iff they traverse the shared edge in OPPOSITE directions.
-                let same_dir = d0 == d1;
-                face_adj[f0].push((f1, same_dir));
-                face_adj[f1].push((f0, same_dir));
-            }
-        }
-
-        let mut visited = vec![false; nf];
-        let mut flipped = vec![false; nf];
-        for start in 0..nf {
-            if visited[start] {
-                continue;
-            }
-            let mut comp = Vec::new();
-            let mut q = VecDeque::new();
-            visited[start] = true;
-            q.push_back(start);
-            while let Some(u) = q.pop_front() {
-                comp.push(u);
-                for &(v, need_flip_rel) in &face_adj[u] {
-                    if !visited[v] {
-                        visited[v] = true;
-                        flipped[v] = flipped[u] ^ need_flip_rel;
-                        q.push_back(v);
-                    }
-                }
-            }
+        let rings: Vec<_> = out.faces.iter().map(|f| f.verts.as_slice()).collect();
+        let (plan, _) = crate::boundary::propagate_winding(&rings);
+        for component in plan.components {
+            let comp = component.faces;
             // Apply relative flips inside component first.
             for &fi in &comp {
-                if flipped[fi] {
+                if plan.flip[fi] {
                     out.faces[fi].verts.reverse();
                     rep.flipped_faces += 1;
                 }
