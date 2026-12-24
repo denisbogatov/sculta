@@ -7856,3 +7856,184 @@ pub fn grid_on_faces(
             .into()
     })
 }
+
+// Backported from wrong-nebula/sculta e7f914b (#354), GPL-3.0-or-later.
+/// Compute the watertight 3D convex hull of a point set (incremental horizon-ridge algorithm, #354).
+pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, String> {
+    if points.len() < 4 {
+        return Err("hull: requires at least 4 non-coplanar 3D points".into());
+    }
+    let mut bb = crate::math::Aabb::empty();
+    for &p in points {
+        if !p.is_finite() {
+            return Err("hull: input contains non-finite vertex coordinates".into());
+        }
+        bb.include(p);
+    }
+    let scale = bb.size().len().max(1.0);
+    let eps = 1e-9 * scale;
+    let eps_sq = eps * eps;
+
+    // Deterministic spatial deduplication via quantized grid + exact check.
+    let mut pts: Vec<Vec3> = Vec::with_capacity(points.len().min(65_536));
+    let inv_q = 1.0 / (eps.max(1e-12));
+    let mut seen: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    for &p in points {
+        let key = (
+            (p.x * inv_q).round() as i64,
+            (p.y * inv_q).round() as i64,
+            (p.z * inv_q).round() as i64,
+        );
+        let mut dup = false;
+        if let Some(bucket) = seen.get(&key) {
+            for &idx in bucket {
+                if (pts[idx] - p).len_sq() <= eps_sq {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if !dup {
+            let idx = pts.len();
+            pts.push(p);
+            seen.entry(key).or_default().push(idx);
+        }
+    }
+    if pts.len() < 4 {
+        return Err("hull: requires at least 4 distinct non-coplanar points".into());
+    }
+
+    // 1. Seed initial non-degenerate tetrahedron from extreme points.
+    let i0 = (0..pts.len())
+        .min_by(|&a, &b| {
+            pts[a]
+                .x
+                .total_cmp(&pts[b].x)
+                .then_with(|| pts[a].y.total_cmp(&pts[b].y))
+                .then_with(|| pts[a].z.total_cmp(&pts[b].z))
+        })
+        .ok_or_else(|| "hull: empty point set".to_string())?;
+    let i1 = (0..pts.len())
+        .max_by(|&a, &b| (pts[a] - pts[i0]).len_sq().total_cmp(&(pts[b] - pts[i0]).len_sq()))
+        .ok_or_else(|| "hull: empty point set".to_string())?;
+    let e01 = pts[i1] - pts[i0];
+    if e01.len() <= eps {
+        return Err("hull: input points collapse to a single point".into());
+    }
+    let i2 = (0..pts.len())
+        .max_by(|&a, &b| {
+            let da = (pts[a] - pts[i0]).cross(e01).len_sq();
+            let db = (pts[b] - pts[i0]).cross(e01).len_sq();
+            da.total_cmp(&db)
+        })
+        .ok_or_else(|| "hull: empty point set".to_string())?;
+    let base_n = e01.cross(pts[i2] - pts[i0]);
+    if base_n.len() <= eps * e01.len() {
+        return Err("hull: input points are collinear (zero volume)".into());
+    }
+    let base_unit = base_n.normalized();
+    let i3 = (0..pts.len())
+        .max_by(|&a, &b| {
+            let da = (pts[a] - pts[i0]).dot(base_unit).abs();
+            let db = (pts[b] - pts[i0]).dot(base_unit).abs();
+            da.total_cmp(&db)
+        })
+        .ok_or_else(|| "hull: empty point set".to_string())?;
+    if (pts[i3] - pts[i0]).dot(base_unit).abs() <= eps {
+        return Err("hull: input points are coplanar (zero volume)".into());
+    }
+
+    let center = (pts[i0] + pts[i1] + pts[i2] + pts[i3]) * 0.25;
+    let make_face = |a: usize, b: usize, c: usize| -> ([usize; 3], Vec3, f64) {
+        let mut tri = [a, b, c];
+        let mut n = (pts[tri[1]] - pts[tri[0]]).cross(pts[tri[2]] - pts[tri[0]]);
+        if n.dot(pts[tri[0]] - center) < 0.0 {
+            tri.swap(1, 2);
+            n = -n;
+        }
+        let nu = n.normalized();
+        let d = nu.dot(pts[tri[0]]);
+        (tri, nu, d)
+    };
+
+    let mut faces: Vec<([usize; 3], Vec3, f64)> = vec![
+        make_face(i0, i1, i2),
+        make_face(i0, i1, i3),
+        make_face(i1, i2, i3),
+        make_face(i2, i0, i3),
+    ];
+
+    // 2. Incremental insertion with exact horizon-edge extraction.
+    let plane_eps = 1e-8 * scale;
+    let mut visible = Vec::new();
+    let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    for (pi, &p) in pts.iter().enumerate() {
+        if pi == i0 || pi == i1 || pi == i2 || pi == i3 {
+            continue;
+        }
+        visible.clear();
+        for (fi, &(_, n, d)) in faces.iter().enumerate() {
+            if n.dot(p) - d > plane_eps {
+                visible.push(fi);
+            }
+        }
+        if visible.is_empty() {
+            continue;
+        }
+        edge_counts.clear();
+        for &fi in &visible {
+            let [a, b, c] = faces[fi].0;
+            *edge_counts.entry((a, b)).or_insert(0) += 1;
+            *edge_counts.entry((b, c)).or_insert(0) += 1;
+            *edge_counts.entry((c, a)).or_insert(0) += 1;
+        }
+        let mut horizon: Vec<(usize, usize)> = Vec::new();
+        for (&(u, v), &cnt) in &edge_counts {
+            if cnt == 1 && !edge_counts.contains_key(&(v, u)) {
+                horizon.push((u, v));
+            }
+        }
+        if horizon.is_empty() {
+            continue;
+        }
+        // Hash iteration order would change subsequent swap_remove positions
+        // and the final first-use vertex indices for the same input.
+        horizon.sort_unstable();
+        // Remove visible faces (descending index order to keep indices valid).
+        for &fi in visible.iter().rev() {
+            faces.swap_remove(fi);
+        }
+        for (u, v) in horizon {
+            let n = (pts[v] - pts[u]).cross(p - pts[u]);
+            let nlen = n.len();
+            if nlen <= 1e-12 * scale * scale {
+                continue;
+            }
+            let nu = n * (1.0 / nlen);
+            let d = nu.dot(pts[u]);
+            faces.push(([u, v, pi], nu, d));
+        }
+    }
+
+    // 3. Compact active vertices into a watertight PolyMesh.
+    let mut mesh = PolyMesh::new();
+    let mut vmap: HashMap<usize, usize> = HashMap::new();
+    for &(tri, _, _) in &faces {
+        let mut fv = smallvec::SmallVec::<[usize; 4]>::with_capacity(3);
+        for &vi in &tri {
+            let ni = *vmap.entry(vi).or_insert_with(|| mesh.add_vert(pts[vi]));
+            fv.push(ni);
+        }
+        mesh.add_face(fv, op_id, Some("hull"));
+    }
+    mesh.ensure_outward_winding();
+    let inv = MeshInvariants::compute(&mesh);
+    if !inv.is_valid_solid() {
+        return Err(format!(
+            "hull: resulting convex hull failed manifold check (B={}, NM={}, V={}, F={})",
+            inv.boundary_edges, inv.non_manifold_edges, inv.verts, inv.faces
+        ));
+    }
+    mesh.add_certificates(true, true);
+    Ok(mesh)
+}
