@@ -647,6 +647,58 @@ impl CrossingFilter {
     }
 }
 
+/// Accumulate a finite point set without rounding. Empty input yields
+/// the empty box used for an absent side of a contact query.
+pub fn point_bounds(points: impl IntoIterator<Item = Vec3>) -> Result<Aabb, String> {
+    let mut bb = Aabb::empty();
+    for p in points {
+        if !p.is_finite() {
+            return Err("nonfinite bounds input".into());
+        }
+        bb.include(p);
+    }
+    Ok(bb)
+}
+
+/// Summary of the envelope of a nonempty point set in model units.
+pub struct Envelope {
+    pub bounds: Aabb,
+    pub center: Vec3,
+    pub size: Vec3,
+    pub longest: f64,
+    pub shortest: f64,
+    pub volume: f64,
+    pub is_point: bool,
+}
+
+impl Envelope {
+    /// A zero-volume box can still contain an extended line or plane.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::Envelope, math::Vec3};
+    /// let e = Envelope::measure([Vec3::ZERO, Vec3::X]).unwrap();
+    /// assert_eq!((e.longest, e.volume, e.is_point), (1., 0., false));
+    /// ```
+    pub fn measure(points: impl IntoIterator<Item = Vec3>) -> Result<Self, String> {
+        let bounds = point_bounds(points)?;
+        let center = bounds.center();
+        let size = bounds.size();
+        let volume = size.x * size.y * size.z;
+        if !bounds.is_valid() || !center.is_finite() || !volume.is_finite() {
+            return Err("empty or unrepresentable envelope".into());
+        }
+        Ok(Self {
+            bounds,
+            center,
+            size,
+            longest: size.x.max(size.y).max(size.z),
+            shortest: size.x.min(size.y).min(size.z),
+            volume,
+            is_point: bounds.min == bounds.max,
+        })
+    }
+}
+
 /// Distance thresholds used by the contact classifier for an AABB pair.
 /// A missing set contributes no span to the scale.
 #[derive(Clone, Copy, Debug)]
@@ -660,17 +712,7 @@ impl ContactScale {
         a: impl IntoIterator<Item = Vec3>,
         b: impl IntoIterator<Item = Vec3>,
     ) -> Result<Self, String> {
-        fn bounds(points: impl IntoIterator<Item = Vec3>) -> Result<Aabb, String> {
-            let mut bb = Aabb::empty();
-            for p in points {
-                if !p.is_finite() {
-                    return Err("nonfinite contact point".into());
-                }
-                bb.include(p);
-            }
-            Ok(bb)
-        }
-        let scale = Self::from_bounds(bounds(a)?, bounds(b)?);
+        let scale = Self::from_bounds(point_bounds(a)?, point_bounds(b)?);
         if !scale.flush.is_finite() {
             return Err("contact scale overflow".into());
         }
