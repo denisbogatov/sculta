@@ -1356,6 +1356,204 @@ impl BoxAlignment {
     }
 }
 
+/// Prepared surface for repeated closest-point and surface distance queries.
+/// Updates retain the ordering of a fresh build, including ties.
+pub struct TriangleQuery {
+    tris: Vec<FastTri>,
+    tree: SpatialBvh,
+    partitions: std::sync::Arc<[u32]>,
+}
+
+/// Count of rows reused during an incremental build.
+#[derive(Debug, PartialEq)]
+pub enum IndexChange {
+    Rebuilt,
+    Refit,
+    Partial(usize),
+}
+
+impl TriangleQuery {
+    fn prepare(rows: impl ExactSizeIterator<Item = [Vec3; 3]>) -> Option<Vec<FastTri>> {
+        if rows.len() == 0 || rows.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut result = Vec::with_capacity(rows.len());
+        for v in rows {
+            let [a, b, c] = v;
+            let area = (b - a).cross(c - a).len_sq();
+            let aabb = Aabb {
+                min: a.min(b).min(c),
+                max: a.max(b).max(c),
+            };
+            if !area.is_finite() || area <= 1e-28 || !(aabb.min + aabb.max).is_finite() {
+                return None;
+            }
+            result.push(FastTri { v, aabb });
+        }
+        Some(result)
+    }
+
+    fn key(t: &FastTri) -> Vec3 {
+        t.aabb.min + t.aabb.max
+    }
+
+    fn compatible(&self, next: &[Vec3]) -> bool {
+        if next.len() <= 4 {
+            return true;
+        }
+        let delta = next[0] - Self::key(&self.tris[0]);
+        // Prove the key shift is exact using the residual of each sum.
+        // Signed zero needs special treatment because partitioning uses total_cmp.
+        self.tris.iter().zip(next).rev().all(|(t, key)| {
+            let prev = Self::key(t).to_array();
+            let after = key.to_array();
+            delta.to_array().into_iter().enumerate().all(|(i, d)| {
+                let x = prev[i];
+                let y = after[i];
+                if d == 0. {
+                    return x.to_bits() == y.to_bits();
+                }
+                let u = y - x;
+                x + d == y
+                    && (x - (y - u)) + (d - u) == 0.
+                    && [x, y].iter().all(|v| v.to_bits() != (-0.0f64).to_bits())
+            })
+        })
+    }
+
+    /// Prepare a nonempty surface, optionally using earlier versions. Distances
+    /// use model units. Reject squared cross product lengths <= 1e-28.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::{TriangleQuery,IndexChange},math::Vec3};
+    /// let tri=[Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// let (a,_)=TriangleQuery::build([tri;80].into_iter(),&[]).unwrap();
+    /// let (b,status)=TriangleQuery::build([tri.map(|p|p+Vec3::Z);80].into_iter(),&[&a]).unwrap();
+    /// assert_eq!(status,IndexChange::Refit);
+    /// assert_eq!(b.project(Vec3::ZERO).unwrap().1,Vec3::Z);
+    /// ```
+    pub fn build(
+        rows: impl ExactSizeIterator<Item = [Vec3; 3]>,
+        previous: &[&Self],
+    ) -> Option<(Self, IndexChange)> {
+        let tris = Self::prepare(rows)?;
+        let n = tris.len();
+        let keys: Vec<_> = tris.iter().map(Self::key).collect();
+        let mut best = None;
+        let mut score = 0;
+        for &prior in previous.iter().filter(|q| q.tris.len() == n) {
+            if prior.compatible(&keys) {
+                let mut index = prior.tree.0.clone();
+                index.update_bounds(|i| tris[i].aabb);
+                return Some((
+                    Self {
+                        tris,
+                        tree: SpatialBvh(index),
+                        partitions: prior.partitions.clone(),
+                    },
+                    IndexChange::Refit,
+                ));
+            }
+            if n < 64 {
+                continue;
+            }
+            // Sampling only selects a candidate. Every reused row is checked below.
+            let similarity = (0..16)
+                .filter(|k| {
+                    let i = k * (n - 1) / 15;
+                    prior.tris[i].aabb.min == tris[i].aabb.min
+                        && prior.tris[i].aabb.max == tris[i].aabb.max
+                })
+                .count();
+            if similarity > score {
+                score = similarity;
+                best = Some(prior);
+            }
+        }
+
+        let mut partitions = Vec::new();
+        let mut reused = 0;
+        let index = if n < 64 {
+            Bvh4::build(n, |i| tris[i].aabb, |i| keys[i])
+        } else {
+            // Median splits fix the node offsets. Record the incoming permutation
+            // before any further unstable partition can reorder equally near rows.
+            let branches = if n < 1024 { 4 } else { 16 };
+            partitions.resize(n, 0);
+            Bvh4::build_cached(
+                n,
+                |i| tris[i].aabb,
+                |i| keys[i],
+                |nodes, ids, start, end| {
+                    if !(n / branches..=n.div_ceil(branches)).contains(&(end - start)) {
+                        return None;
+                    }
+                    let span = start..end;
+                    partitions[span.clone()].copy_from_slice(&ids[span.clone()]);
+                    let prev = best?;
+                    let bb_bits = |t: &FastTri| {
+                        [t.aabb.min, t.aabb.max].map(|p| p.to_array().map(f64::to_bits))
+                    };
+                    if ids[span.clone()] != prev.partitions[span.clone()]
+                        || ids[span.clone()]
+                            .iter()
+                            .any(|&i| bb_bits(&tris[i as usize]) != bb_bits(&prev.tris[i as usize]))
+                    {
+                        return None;
+                    }
+                    let prior = &prev.tree.0;
+                    let root = nodes.len();
+                    nodes.extend_from_slice(&prior.nodes[root..prior.subtree_end(root)]);
+                    ids[span.clone()].copy_from_slice(&prior.indices[span]);
+                    reused += end - start;
+                    let mut bb = Aabb::empty();
+                    for &i in &ids[start..end] {
+                        bb.include(tris[i as usize].aabb.min);
+                        bb.include(tris[i as usize].aabb.max);
+                    }
+                    Some(bb)
+                },
+            )
+        };
+        let change = if reused > 0 {
+            IndexChange::Partial(reused)
+        } else {
+            IndexChange::Rebuilt
+        };
+        Some((
+            Self {
+                tris,
+                tree: SpatialBvh(index),
+                partitions: partitions.into(),
+            },
+            change,
+        ))
+    }
+
+    /// Return the source row and nearest surface point.
+    pub fn project(&self, p: Vec3) -> Option<(usize, Vec3)> {
+        if !p.is_finite() {
+            return None;
+        }
+        let i = self.tree.nearest_tri(&self.tris, p)?;
+        let [a, b, c] = self.tris[i].v;
+        let hit = closest_pt_on_tri(p, a, b, c);
+        hit.is_finite().then_some((i, hit))
+    }
+
+    /// Closest pair in input surface, indexed surface order.
+    pub fn witnesses(&self, rows: impl ExactSizeIterator<Item = [Vec3; 3]>) -> Option<[Vec3; 2]> {
+        let source = Self::prepare(rows)?;
+        let (d, p, q) = closest_surfaces_with_bvh(
+            &source,
+            &self.tris,
+            Some(&self.tree),
+            &self.tree.0.root_aabb,
+        );
+        d.is_finite().then_some([p, q])
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;

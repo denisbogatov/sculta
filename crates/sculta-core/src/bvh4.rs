@@ -161,13 +161,22 @@ impl Bvh4 {
         aabb_of: impl Fn(usize) -> Aabb,
         center_key_of: impl Fn(usize) -> Vec3,
     ) -> Self {
+        Self::build_cached(len, aabb_of, center_key_of, |_, _, _, _| None)
+    }
+
+    pub(crate) fn build_cached(
+        len: usize,
+        aabb_of: impl Fn(usize) -> Aabb,
+        center_key_of: impl Fn(usize) -> Vec3,
+        mut cache: impl FnMut(&mut Vec<BvhNode4>, &mut [u32], usize, usize) -> Option<Aabb>,
+    ) -> Self {
         if len == 0 {
             return Self::empty();
         }
         let mut indices: Vec<u32> = (0..len as u32).collect();
         let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
         let (_, root_aabb) =
-            Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &center_key_of);
+            Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &center_key_of, &mut cache);
         let f32_dist_safe = aabb_fits_f32(&root_aabb);
         Self {
             nodes,
@@ -229,8 +238,12 @@ impl Bvh4 {
         end: usize,
         aabb_of: &impl Fn(usize) -> Aabb,
         center_key_of: &impl Fn(usize) -> Vec3,
+        cache: &mut impl FnMut(&mut Vec<BvhNode4>, &mut [u32], usize, usize) -> Option<Aabb>,
     ) -> (u32, Aabb) {
         let node_idx = nodes.len() as u32;
+        if let Some(bb) = cache(nodes, indices, start, end) {
+            return (node_idx, bb);
+        }
         nodes.push(BvhNode4::EMPTY);
 
         let count = end - start;
@@ -267,7 +280,7 @@ impl Bvh4 {
                 Self::range_aabb(indices, lo, hi, aabb_of)
             } else {
                 let (c_idx, c_bb) =
-                    Self::build_rec(nodes, indices, lo, hi, aabb_of, center_key_of);
+                    Self::build_rec(nodes, indices, lo, hi, aabb_of, center_key_of, cache);
                 node.child[lane] = c_idx;
                 node.count[lane] = 0;
                 c_bb
@@ -279,6 +292,47 @@ impl Bvh4 {
 
         nodes[node_idx as usize] = node;
         (node_idx, union_bb)
+    }
+
+    /// Recompute exact unions bottom-up. Rounded child lanes are unsuitable
+    /// for the parent union, especially after repeated changes of scale.
+    pub(crate) fn update_bounds(&mut self, bounds: impl Fn(usize) -> Aabb) {
+        fn visit(tree: &mut Bvh4, id: usize, bounds: &impl Fn(usize) -> Aabb) -> Aabb {
+            let mut node = tree.nodes[id];
+            let mut result = Aabb::empty();
+            for (lane, child) in node.child.into_iter().enumerate() {
+                if child == EMPTY_CHILD {
+                    continue;
+                }
+                let begin = child as usize;
+                let end = begin + node.count[lane] as usize;
+                let bb = if begin == end {
+                    visit(tree, begin, bounds)
+                } else {
+                    Bvh4::range_aabb(&tree.indices, begin, end, bounds)
+                };
+                node.set_bounds(lane, &bb);
+                result.include(bb.min);
+                result.include(bb.max);
+            }
+            tree.nodes[id] = node;
+            result
+        }
+        if !self.nodes.is_empty() {
+            self.root_aabb = visit(self, 0, &bounds);
+            self.f32_dist_safe = aabb_fits_f32(&self.root_aabb);
+        }
+    }
+
+    /// Nodes are emitted in preorder. Find the end of one contiguous subtree.
+    pub(crate) fn subtree_end(&self, mut i: usize) -> usize {
+        loop {
+            let n = &self.nodes[i];
+            match n.child.iter().zip(n.count).rev().find(|&(c, k)| *c != EMPTY_CHILD && k == 0) {
+                Some((&child, _)) => i = child as usize,
+                None => return i + 1,
+            }
+        }
     }
 
     /// Visit every leaf slice whose parent lane AABB overlaps `query` padded by `eps`.
