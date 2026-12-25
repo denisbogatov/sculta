@@ -515,6 +515,17 @@ pub fn band_layout(
     edges: &[[usize; 2]],
     cuts: Option<usize>,
 ) -> Result<BandLayout, String> {
+    Ok(indexed_layout(input, output, children, selected, edges, cuts)?.0)
+}
+
+fn indexed_layout(
+    input: &PolyMesh,
+    output: &PolyMesh,
+    children: &[Vec<usize>],
+    selected: &[usize],
+    edges: &[[usize; 2]],
+    cuts: Option<usize>,
+) -> Result<(BandLayout, Vec<usize>), String> {
     if children.len() != input.faces.len()
         || edges.is_empty()
         || selected.is_empty()
@@ -597,12 +608,15 @@ pub fn band_layout(
         Some(n) => ring_cycles(&edges, n)?,
         None => vec![],
     };
-    Ok(BandLayout {
-        points,
-        faces,
-        edges,
-        cycles,
-    })
+    Ok((
+        BandLayout {
+            points,
+            faces,
+            edges,
+            cycles,
+        },
+        index,
+    ))
 }
 
 /// Even spacing with an optional common displacement in units of one interval.
@@ -763,6 +777,15 @@ pub fn cut_quad_ring(
     fractions: &[f64],
     op_id: u32,
 ) -> Result<RingCut, String> {
+    Ok(cut_with_lanes(input, seed, fractions, op_id)?.0)
+}
+
+fn cut_with_lanes(
+    input: &PolyMesh,
+    seed: [usize; 2],
+    fractions: &[f64],
+    op_id: u32,
+) -> Result<(RingCut, Vec<[usize; 2]>), String> {
     if fractions.is_empty()
         || !fractions.iter().all(|&t| 0.0 < t && t < 1.0)
         || fractions.windows(2).any(|p| p[0] >= p[1])
@@ -779,7 +802,7 @@ pub fn cut_quad_ring(
     let mut mesh = input.clone();
     mesh.faces.clear();
     let mut samples = Vec::with_capacity(lanes.len());
-    for [a, b] in lanes {
+    for &[a, b] in &lanes {
         let mut row = vec![a];
         for &t in fractions {
             row.push(mesh.add_vert(input.verts[a].lerp(input.verts[b], t)));
@@ -846,10 +869,146 @@ pub fn cut_quad_ring(
     {
         return Err("ring cut: invalid result topology".into());
     }
-    Ok(RingCut {
-        mesh,
-        source_faces,
+    Ok((
+        RingCut {
+            mesh,
+            source_faces,
+            edges,
+        },
+        lanes,
+    ))
+}
+
+/// First-use correspondence and directed chart samples of a centered loop.
+pub struct CenteredRing {
+    /// Output index by original vertex.
+    pub retained: Vec<usize>,
+    /// (Output face, input face) for unchanged polygons.
+    pub intact: Vec<(usize, usize)>,
+    pub points: Vec<usize>,
+    pub edges: Vec<[usize; 2]>,
+    pub faces: Vec<usize>,
+    pub uvs: Vec<[f32; 2]>,
+    /// Number of input edges and faces replaced by two selected children.
+    pub expanded: usize,
+}
+
+/// Verify a centered cut on a single-precision mesh with first-use numbering.
+/// A complete edge-only selection of the ring becomes the new loop. Other
+/// selections retain their descendants, in input selection order. Requires
+/// exact midpoint coordinates and no reordering of polygon corners.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::*};
+/// let b = make_box(2.,4.,6.,1);
+/// let q = &b.faces[0].verts;
+/// let seed = [q[0], q[1]];
+/// let mut m = cut_quad_ring(&b, seed, &[0.5], 1).unwrap().mesh;
+/// let mut p = Vec::new();
+/// let mut map = std::collections::HashMap::new();
+/// for f in &mut m.faces {
+///     for v in &mut f.verts {
+///         let i = *v;
+///         *v = *map.entry(i).or_insert_with(|| {p.push(m.verts[i]); p.len()-1});
+///     }
+/// }
+/// m.verts = p;
+/// let proof = centered_ring(&b, &m, seed, &[], &[seed], &[]).unwrap();
+/// assert_eq!(proof.edges.len(), 2);
+/// let ring = [[4,5],[6,7],[0,1],[2,3]];
+/// let full = centered_ring(&b, &m, seed, &[], &ring, &[]).unwrap();
+/// assert_eq!((full.edges.len(), full.expanded), (4,0));
+/// let mixed = centered_ring(&b, &m, seed, &[1], &ring, &[0]).unwrap();
+/// assert_eq!((mixed.edges.len(),mixed.faces.len(),mixed.expanded), (8,2,5));
+/// m.faces[0].verts.rotate_left(1);
+/// assert!(centered_ring(&b, &m, seed, &[], &[seed], &[]).is_err());
+/// ```
+pub fn centered_ring(
+    input: &PolyMesh,
+    target: &PolyMesh,
+    seed: [usize; 2],
+    points: &[usize],
+    selected: &[[usize; 2]],
+    faces: &[usize],
+) -> Result<CenteredRing, String> {
+    let (cut, lanes) = cut_with_lanes(input, seed, &[0.5], 1)?;
+    let mut groups = vec![Vec::new(); input.faces.len()];
+    for (j, &i) in cut.source_faces.iter().enumerate() {
+        groups[i].push(j);
+    }
+    let affected: Vec<_> = groups
+        .iter()
+        .filter(|g| g.len() == 2)
+        .flatten()
+        .copied()
+        .collect();
+    let (layout, mut index) =
+        indexed_layout(input, &cut.mesh, &groups, &affected, &cut.edges, Some(1))?;
+    let mut distinct = HashSet::new();
+    if target.verts != layout.points
+        || !target
+            .faces
+            .iter()
+            .map(|f| f.verts.as_slice())
+            .eq(layout.faces.iter().map(Vec::as_slice))
+        || target.verts.iter().any(|p| {
+            let v = p.to_f32_array();
+            v.map(f64::from) != p.to_array() || !distinct.insert(v.map(|x| (x + 0.).to_bits()))
+        })
+    {
+        return Err("changed centered ring positions or corners".into());
+    }
+    let mids = index.split_off(input.verts.len());
+    let by_edge: HashMap<_, _> = lanes
+        .iter()
+        .map(|&[a, b]| edge_key(a, b))
+        .zip(mids)
+        .collect();
+    let adjacency = input.build_adjacency();
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
+    let pair = |a: usize, b: usize| [a.min(b), a.max(b)];
+    let mut splits = 0;
+    for &[a, b] in selected {
+        let key = edge_key(a, b);
+        if !seen.insert(key) || !adjacency.edge_faces.contains_key(&key) {
+            return Err("missing or repeated selected ring edge".into());
+        }
+        let (u, v) = (index[key.0], index[key.1]);
+        if let Some(&mid) = by_edge.get(&key) {
+            edges.extend([pair(u, mid), pair(mid, v)]);
+            splits += 1;
+        } else {
+            edges.push(pair(u, v));
+        }
+    }
+    if points.is_empty() && faces.is_empty() && splits == lanes.len() && splits == selected.len() {
+        edges = layout.edges.into_iter().map(|[a, b]| pair(a, b)).collect();
+        splits = 0;
+    }
+    let mut polygons = Vec::new();
+    let mut picked = HashSet::new();
+    for &id in faces {
+        if !picked.insert(id) {
+            return Err("repeated selected ring face".into());
+        }
+        polygons.extend_from_slice(groups.get(id).ok_or("missing selected ring face")?);
+    }
+    let retained: Vec<_> = index.iter().enumerate().map(|(i, &j)| (j, i)).collect();
+    let map = crate::boundary::ComponentRemap::new(index.len(), target.verts.len(), &retained)?;
+    Ok(CenteredRing {
+        points: map.picks(points)?,
+        retained: index,
+        intact: groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.len() == 1)
+            .map(|(i, g)| (g[0], i))
+            .collect(),
         edges,
+        expanded: splits + polygons.len() - faces.len(),
+        faces: polygons,
+        uvs: cut.mesh.faces.into_iter().flat_map(|f| f.uvs).collect(),
     })
 }
 
