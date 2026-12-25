@@ -1490,6 +1490,129 @@ impl PolygonEdges {
     }
 }
 
+/// Return the outgoing corners on both sides of the interface between
+/// marked and unmarked faces. Marked faces require manifold neighbors.
+/// Ignore free borders of unmarked faces. Winding must be consistent.
+///
+/// ```
+/// use sculta_core::boundary::interface_corners;
+/// let rows=[&[0,1,2][..], &[1,0,3], &[2,1,3], &[0,2,3]];
+/// assert_eq!(interface_corners(&rows,&[true,false,false,false]).unwrap(),[0,1,2,3,6,9]);
+/// ```
+pub fn interface_corners(rows: &[&[usize]], marked: &[bool]) -> Result<Vec<usize>, String> {
+    if rows.len() != marked.len() {
+        return Err("missing face marks".into());
+    }
+    let mut at = std::collections::HashMap::new();
+    let mut index = 0;
+    for (row, &mark) in rows.iter().zip(marked) {
+        if row.len() < 3 {
+            return Err("incomplete interface polygon".into());
+        }
+        for (u, v) in sides(row) {
+            if u == v || at.insert((u, v), (index, mark)).is_some() {
+                return Err("ambiguous directed edge".into());
+            }
+            index += 1;
+        }
+    }
+    let mut result = Vec::new();
+    for (&(u, v), &(i, inside)) in &at {
+        if inside {
+            let &(j, other) = at.get(&(v, u)).ok_or("missing interface neighbor")?;
+            if !other {
+                result.extend([i, j]);
+            }
+        }
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+/// Check a complete ordered triangulation of quads. Each pair of consecutive
+/// triangles must preserve all four outgoing edges of its parent exactly once.
+/// The inserted diagonal is represented by two empty slots. The input labels
+/// address the original flat corner array, not mesh vertices.
+///
+/// ```
+/// use sculta_core::boundary::quad_split_sides;
+/// let map=quad_split_sides(&[0,1,3,3,1,2]).unwrap();
+/// assert_eq!(map,[Some(0),None,Some(3),None,Some(1),Some(2)]);
+/// assert!(quad_split_sides(&[0,1,3,3,2,1]).is_err());
+/// ```
+pub fn quad_split_sides(corners: &[usize]) -> Result<Vec<Option<usize>>, String> {
+    if corners.len() % 6 != 0 {
+        return Err("missing triangle pair".into());
+    }
+    let mut out = Vec::with_capacity(corners.len());
+    for (i, pair) in corners.chunks_exact(6).enumerate() {
+        let mut used = [false; 4];
+        if pair.iter().any(|k| k / 4 != i) {
+            return Err("corner outside its quad".into());
+        }
+        for tri in pair.chunks_exact(3) {
+            let mut diagonal = false;
+            for (a, b) in sides(tri) {
+                match (b % 4 + 4 - a % 4) % 4 {
+                    1 if !used[a % 4] => {
+                        used[a % 4] = true;
+                        out.push(Some(a));
+                    }
+                    2 if !diagonal => {
+                        diagonal = true;
+                        out.push(None);
+                    }
+                    _ => return Err("inconsistent quad triangulation".into()),
+                }
+            }
+            if !diagonal {
+                return Err("missing diagonal".into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl ComponentRemap {
+    /// Verify the supplied corner labels against both meshes and the
+    /// unchanged vertex correspondence before transferring edge values.
+    pub fn split_side_sources(
+        &self,
+        before: &crate::mesh::PolyMesh,
+        after: &crate::mesh::PolyMesh,
+        corners: &[usize],
+    ) -> Result<Vec<Option<usize>>, String> {
+        if self.before != before.verts.len()
+            || self.sources.len() != after.verts.len()
+            || self.targets.len() != self.before
+            || self.before != self.sources.len()
+            || before.faces.len() * 2 != after.faces.len()
+            || corners.len() != after.faces.len() * 3
+            || before.faces.iter().any(|q| q.verts.len() != 4)
+            || after.faces.iter().any(|q| q.verts.len() != 3)
+        {
+            return Err("expected a complete quad split".into());
+        }
+        for (&src, &dst) in &self.targets {
+            let p = before.verts[src];
+            if !p.is_finite() || p.to_array() != after.verts[dst].to_array() {
+                return Err("split moved a vertex".into());
+            }
+        }
+        let sides = quad_split_sides(corners)?;
+        for (&id, &v) in corners
+            .iter()
+            .zip(after.faces.iter().flat_map(|f| f.verts.iter()))
+        {
+            let original = before.faces[id / 4].verts[id % 4];
+            if self.sources.get(v) != Some(&Some(original)) {
+                return Err("changed corner source".into());
+            }
+        }
+        Ok(sides)
+    }
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
