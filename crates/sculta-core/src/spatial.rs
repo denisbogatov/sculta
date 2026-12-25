@@ -2117,6 +2117,88 @@ pub fn mirror_plane(
     Ok(Some((plane, tol)))
 }
 
+impl Envelope {
+    /// Convert measurements to this box's local fractions. A positive floor
+    /// keeps thin axes usable. With clamping disabled points may lie outside.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::Envelope,math::Vec3};
+    /// let e=Envelope::measure([Vec3::ZERO,Vec3::X*2.]).unwrap();
+    /// let p=e.unit_points(&[Vec3::X,Vec3::X*4.],1e-9,true).unwrap();
+    /// assert_eq!(p,[Vec3::X*0.5,Vec3::X]);
+    /// ```
+    pub fn unit_points(
+        &self,
+        points: &[Vec3],
+        floor: f64,
+        clamp: bool,
+    ) -> Result<Vec<Vec3>, String> {
+        if !floor.is_finite() || floor <= 0. {
+            return Err("invalid axis floor".into());
+        }
+        let widths = self.size.to_array().map(|d| d.max(floor));
+        points
+            .iter()
+            .map(|&p| {
+                let delta = (p - self.bounds.min).to_array();
+                let mut row = std::array::from_fn(|i| delta[i] / widths[i]);
+                if !row.iter().all(|v| v.is_finite()) {
+                    return Err("nonfinite local coordinate".into());
+                }
+                if clamp {
+                    row = row.map(|v| v.clamp(0., 1.));
+                }
+                Ok(Vec3::from_array(row))
+            })
+            .collect()
+    }
+
+    /// Strict volume coordinates require all three extents to reach the given minimum.
+    pub fn volume_points(&self, points: &[Vec3], minimum: f64) -> Result<Vec<Vec3>, String> {
+        if self.shortest < minimum {
+            return Err("insufficient volume extent".into());
+        }
+        self.unit_points(points, minimum, false)
+    }
+
+    /// Local box for the sample bounds, padded in model units before conversion.
+    pub fn unit_region(&self, points: &[Vec3], floor: f64, padding: f64) -> Result<Aabb, String> {
+        if !padding.is_finite() || padding < 0. {
+            return Err("invalid region padding".into());
+        }
+        let bounds = Self::measure(points.iter().copied())?.bounds;
+        let pad = Vec3::new(padding, padding, padding);
+        let ends = self.unit_points(&[bounds.min - pad, bounds.max + pad], floor, false)?;
+        Ok(Aabb {
+            min: ends[0],
+            max: ends[1],
+        })
+    }
+}
+
+/// Inclusive union mask for points and boxes in a common frame.
+/// Margin is expressed in the same units as the points.
+pub fn region_mask(points: &[Vec3], boxes: &[Aabb], margin: f64) -> Result<Vec<bool>, String> {
+    if !margin.is_finite()
+        || margin < 0.
+        || boxes
+            .iter()
+            .any(|b| !b.is_valid() || !b.min.is_finite() || !b.max.is_finite())
+    {
+        return Err("invalid region".into());
+    }
+    points
+        .iter()
+        .map(|&p| {
+            if !p.is_finite() {
+                return Err("nonfinite sample".into());
+            }
+            let sample = Aabb { min: p, max: p };
+            Ok(boxes.iter().any(|b| sample.overlaps(b, margin)))
+        })
+        .collect()
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
