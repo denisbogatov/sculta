@@ -1164,27 +1164,221 @@ fn ray_hits_aabb(orig: Vec3, dir: Vec3, aabb: &Aabb, t_max: f64) -> bool {
 
 #[inline]
 fn ray_tri_hit(orig: Vec3, dir: Vec3, tri: &RayTri, t_min: f64, t_max: f64) -> Option<f64> {
+    ray_tri_parameter(orig, dir, tri, 0.).filter(|&t| t > t_min && t < t_max)
+}
+
+#[inline]
+fn ray_tri_parameter(orig: Vec3, dir: Vec3, tri: &RayTri, margin: f64) -> Option<f64> {
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
-    if det.abs() < 1e-12 {
+    if det.abs() < 1e-12 || (margin > 0. && det.abs() == 1e-12) {
         return None;
     }
     let inv_det = 1.0 / det;
     let tvec = orig - tri.v0;
     let u = tvec.dot(pvec) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    if !u.is_finite() || u < -margin || (margin == 0. && u > 1.) {
         return None;
     }
     let qvec = tvec.cross(tri.e1);
     let v = dir.dot(qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    if !v.is_finite() || v < -margin || u + v > 1.0 + margin {
         return None;
     }
     let t = tri.e2.dot(qvec) * inv_det;
-    if t > t_min && t < t_max {
-        Some(t)
-    } else {
-        None
+    t.is_finite().then_some(t)
+}
+
+/// Index of two-sided triangles in caller order. A tie resolves to the first
+/// input triangle, independently of BVH traversal order.
+pub struct SurfaceRays {
+    facets: Vec<RayTri>,
+    tree: crate::bvh4::Bvh4,
+    extent: f64,
+}
+
+/// Inclusive inspection rays and open clearance intervals have different
+/// endpoint semantics. The edge margin is dimensionless (barycentric).
+#[derive(Clone, Copy)]
+pub enum RayRange {
+    Inclusive {
+        far: f64,
+    },
+    Open {
+        near: f64,
+        far: f64,
+        edge_margin: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceHit {
+    pub triangle: usize,
+    pub point: Vec3,
+    pub distance: f64,
+}
+
+impl SurfaceRays {
+    pub fn new(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Result<Self, String> {
+        let mut facets = Vec::new();
+        let mut extent = 0_f64;
+        for [v0, b, c] in triangles {
+            let e1 = b - v0;
+            let e2 = c - v0;
+            let normal = e1.cross(e2);
+            if facets.len() >= u32::MAX as usize
+                || !v0.is_finite()
+                || !b.is_finite()
+                || !c.is_finite()
+                || !normal.is_finite()
+                || normal.len() < 1e-12
+            {
+                return Err("unusable triangle for ray queries".into());
+            }
+            let aabb = Aabb {
+                min: v0.min(b).min(c),
+                max: v0.max(b).max(c),
+            };
+            for s in aabb.size().to_array() {
+                extent = extent.max(s);
+            }
+            facets.push(RayTri {
+                v0,
+                e1,
+                e2,
+                normal: normal.normalized(),
+                aabb,
+            });
+        }
+        let tree = crate::bvh4::Bvh4::build(
+            facets.len(),
+            |i| facets[i].aabb,
+            |i| facets[i].aabb.center(),
+        );
+        Ok(Self {
+            facets,
+            tree,
+            extent,
+        })
+    }
+
+    /// Find a nearest intersection along a nonzero direction. Distances
+    /// are lengths in model units, independent of direction magnitude.
+    ///
+    /// ```
+    /// use sculta_core::{features::{SurfaceRays,RayRange},math::Vec3};
+    /// let tri = [Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// let rays = SurfaceRays::new([tri,tri]).unwrap();
+    /// let closed = RayRange::Inclusive { far: 1. };
+    /// let open = RayRange::Open { near:0., far:1., edge_margin:1e-8 };
+    /// assert_eq!(rays.first(Vec3::Z, -Vec3::Z, closed).unwrap().unwrap().triangle,0);
+    /// assert!(rays.first(Vec3::Z, -Vec3::Z, open).unwrap().is_none());
+    /// ```
+    pub fn first(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        range: RayRange,
+    ) -> Result<Option<SurfaceHit>, String> {
+        let scale = direction
+            .x
+            .abs()
+            .max(direction.y.abs())
+            .max(direction.z.abs());
+        if !origin.is_finite() || !direction.is_finite() || scale == 0. {
+            return Err("invalid ray".into());
+        }
+        let dir = (direction / scale).normalized();
+        let (near, far, margin, closed) = match range {
+            RayRange::Inclusive { far } => (0., far, 0., true),
+            RayRange::Open {
+                near,
+                far,
+                edge_margin,
+            } => (near, far, edge_margin, false),
+        };
+        if !near.is_finite()
+            || near < 0.
+            || !far.is_finite()
+            || far < near
+            || !margin.is_finite()
+            || margin < 0.
+        {
+            return Err("invalid ray interval".into());
+        }
+        let eps = 8. * f64::EPSILON;
+        let low = eps * origin.len().max(1.);
+        let high = eps * far;
+        let pad = low.max(high).max(self.extent * margin * 4.);
+        let mut bound = far + pad;
+        if !bound.is_finite() {
+            return Err("unrepresentable ray bounds".into());
+        }
+        let mut nearest = None;
+        let mut best = (far, usize::MAX);
+        self.tree
+            .traverse_ray_ordered(origin, dir, pad, &mut bound, |batch, limit| {
+                for &index in batch {
+                    let i = index as usize;
+                    let Some(t) = ray_tri_parameter(origin, dir, &self.facets[i], margin) else {
+                        continue;
+                    };
+                    let distance = if closed {
+                        if t < -low || t > far + high {
+                            continue;
+                        }
+                        t.clamp(0., far)
+                    } else {
+                        if t <= near || t >= far {
+                            continue;
+                        }
+                        t
+                    };
+                    if (distance, i) < best {
+                        best = (distance, i);
+                        *limit = distance + pad;
+                        nearest = Some(SurfaceHit {
+                            triangle: i,
+                            point: origin + dir * distance,
+                            distance,
+                        });
+                    }
+                }
+            });
+        Ok(nearest)
+    }
+
+    /// Probe an open segment after reserving a distance at each endpoint.
+    pub fn first_on_path(
+        &self,
+        start: Vec3,
+        movement: Vec3,
+        start_gap: f64,
+        end_gap: f64,
+        margin: f64,
+    ) -> Result<Option<SurfaceHit>, String> {
+        let length = movement.len();
+        if !start.is_finite()
+            || !length.is_finite()
+            || [start_gap, end_gap, margin]
+                .iter()
+                .any(|&v| !v.is_finite() || v < 0.)
+        {
+            return Err("invalid segment query".into());
+        }
+        let far = length - end_gap;
+        if far <= start_gap {
+            return Ok(None);
+        }
+        self.first(
+            start,
+            movement,
+            RayRange::Open {
+                near: start_gap,
+                far,
+                edge_margin: margin,
+            },
+        )
     }
 }
 
