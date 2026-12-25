@@ -2231,3 +2231,60 @@ pub fn soup_charts(
         row
     }))
 }
+
+/// Compute a flat normal per polygon for a packed draw stream. Check each
+/// constituent triangle against both the full and packed face normal.
+/// The area floor is measured in squared length units on the cross product.
+/// Supply triangle indices into contiguous face corners, in polygon winding.
+///
+/// ```
+/// use sculta_core::boundary::checked_flat_normals;
+/// let mut p = [[0.,0.,0.], [2.,0.,0.], [2.,1.,0.], [0.,1.,0.]];
+/// let t = [[0,1,2], [0,2,3]];
+/// let run = |p: &[[f32;3]]| checked_flat_normals(p, &[4], &[0,1,2,3], &t, 1e-12);
+/// assert_eq!(run(&p).unwrap(), [[0.,0.,1.]]);
+/// p[3] = [1.,0.5,0.]; // only the second triangle collapses
+/// assert!(run(&p).is_err());
+/// p[3] = [1.,0.25,0.]; // positive total area, second triangle reversed
+/// assert!(run(&p).is_err());
+/// ```
+pub fn checked_flat_normals(
+    points: &[[f32; 3]],
+    sizes: &[u32],
+    labels: &[u32],
+    triangles: &[[u32; 3]],
+    min_cross: f64,
+) -> Result<Vec<[f32; 3]>, String> {
+    use crate::{PolyMesh, math::Vec3};
+    if sizes.is_empty() || !min_cross.is_finite() || min_cross < 0. {
+        return Err("expected faces and a nonnegative area threshold".into());
+    }
+    let corners = labels.iter().map(|&id| {
+        points.get(id as usize).copied().ok_or("invalid point index")
+    }).collect::<Result<Vec<_>, _>>()?;
+    let rows = draw_corner_order(points, sizes, labels, &corners, triangles)?;
+    let mut mesh = PolyMesh::new();
+    mesh.verts = points.iter().map(|p| Vec3::from_array(p.map(f64::from))).collect();
+    let mut normals = Vec::with_capacity(rows.len());
+    let mut start = 0;
+    for (row, &n) in rows.iter().zip(sizes) {
+        let end = start + n as usize;
+        let ring: smallvec::SmallVec<[usize; 4]> =
+            labels[start..end].iter().map(|&id| id as usize).collect();
+        let face = mesh.add_face(ring, 0, None);
+        let unit = mesh.face_normal(face);
+        let packed = unit.to_array().map(|x| x as f32);
+        let rounded = Vec3::from_array(packed.map(f64::from));
+        let position = |i: u32| mesh.verts[labels[start + i as usize] as usize];
+        for t in row.chunks_exact(3) {
+            let a = position(t[0]);
+            let cross = (position(t[1]) - a).cross(position(t[2]) - a);
+            if cross.len() < min_cross || cross.dot(unit) <= 0. || cross.dot(rounded) <= 0. {
+                return Err("degenerate or reversed triangle in flat face".into());
+            }
+        }
+        normals.push(packed);
+        start = end;
+    }
+    Ok(normals)
+}
