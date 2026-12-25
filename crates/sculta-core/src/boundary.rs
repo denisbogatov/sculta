@@ -286,6 +286,145 @@ impl crate::mesh::PolyMesh {
     }
 }
 
+/// A partial one-to-one map between the dense indices of two revisions.
+/// Only explicit survivors carry persistent IDs. Selection mappings and
+/// survivor mappings may differ (e.g. selecting a newly extruded cap).
+pub struct ComponentRemap {
+    sources: Vec<Option<usize>>,
+    targets: std::collections::HashMap<usize, usize>,
+    before: usize,
+}
+
+impl ComponentRemap {
+    /// Each pair is (target index, source index).
+    pub fn new(before: usize, after: usize, retained: &[(usize, usize)]) -> Result<Self, String> {
+        let mut sources = vec![None; after];
+        let mut targets = std::collections::HashMap::new();
+        for &(j, i) in retained {
+            if sources
+                .get_mut(j)
+                .ok_or("invalid target index")?
+                .replace(i)
+                .is_some()
+                || i >= before
+                || targets.insert(i, j).is_some()
+            {
+                return Err("ambiguous component mapping".into());
+            }
+        }
+        Ok(Self {
+            sources,
+            targets,
+            before,
+        })
+    }
+
+    /// Keep surviving picks in input order. Unknown input IDs are errors,
+    /// while deleted components are omitted.
+    pub fn picks(&self, ids: &[usize]) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        for &i in ids {
+            if i >= self.before {
+                return Err("invalid source selection".into());
+            }
+            if let Some(&j) = self.targets.get(&i) {
+                out.push(j);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Given a vertex map, keep a selected edge only if its endpoints
+    /// survive and still share a side. Return canonical endpoint pairs.
+    pub fn edges(
+        &self,
+        before: &[Vec<usize>],
+        after: &[Vec<usize>],
+        ids: &[[usize; 2]],
+    ) -> Result<Vec<[usize; 2]>, String> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let edges = |rows: &[Vec<usize>]| -> Result<std::collections::HashSet<_>, String> {
+            Ok(ordered_pairs(rows.iter().map(Vec::as_slice), |_, _, _| {})?
+                .into_iter()
+                .collect())
+        };
+        let (old, new) = (edges(before)?, edges(after)?);
+        let mut out = Vec::new();
+        for &[a, b] in ids {
+            if !old.contains(&[a.min(b), a.max(b)]) || a >= self.before || b >= self.before {
+                return Err("missing original edge".into());
+            }
+            if let (Some(&u), Some(&v)) = (self.targets.get(&a), self.targets.get(&b)) {
+                let pair = [u.min(v), u.max(v)];
+                if new.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Recover a revision from a sparse set of retained labels when dense
+    /// source positions are unavailable. Supply the original counter so
+    /// retired labels cannot be reused.
+    pub fn from_labels(
+        after: usize,
+        retained: &[(usize, usize)],
+        next: u64,
+    ) -> Result<(Vec<u64>, u64), String> {
+        let before = usize::try_from(next).map_err(|_| "counter outside index range")?;
+        Self::new(before, after, retained)?.labels(None, Some(next))
+    }
+
+    /// Retain the supplied labels or use original indices on the first
+    /// revision. The returned counter is the next unused label, even if a
+    /// high-numbered component has disappeared.
+    ///
+    /// ```
+    /// use sculta_core::boundary::ComponentRemap;
+    /// let map=ComponentRemap::new(4,4,&[(2,0),(0,1),(3,3)]).unwrap();
+    /// assert_eq!(map.picks(&[3,2,1]).unwrap(),[3,0]);
+    /// assert_eq!(map.labels(Some(&[3,1,7,5]),Some(8)).unwrap(),(vec![1,8,3,5],9));
+    /// assert_eq!(map.edges(&[vec![0,1,2,3]],&[vec![2,0,1,3]],&[[3,0],[1,2]]).unwrap(),[[2,3]]);
+    /// assert_eq!(ComponentRemap::from_labels(2,&[(1,70)],82).unwrap(),(vec![82,70],83));
+    /// assert!(ComponentRemap::new(4,4,&[(0,1),(2,1)]).is_err());
+    /// ```
+    pub fn labels(
+        &self,
+        previous: Option<&[u64]>,
+        next: Option<u64>,
+    ) -> Result<(Vec<u64>, u64), String> {
+        let mut next = next.unwrap_or(self.before as u64);
+        if let Some(old) = previous {
+            if old.len() != self.before
+                || old.iter().any(|&v| v >= next)
+                || old
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != old.len()
+            {
+                return Err("invalid previous labels or counter".into());
+            }
+        } else if next < self.before as u64 {
+            return Err("invalid initial counter".into());
+        }
+        let mut ids = Vec::with_capacity(self.sources.len());
+        for &src in &self.sources {
+            if let Some(i) = src {
+                ids.push(previous.map_or(i as u64, |row| row[i]));
+            } else {
+                ids.push(next);
+                next = next.checked_add(1).ok_or("label overflow")?;
+            }
+        }
+        Ok((ids, next))
+    }
+}
+
 /// Ordered component IDs, retaining the supplied direction of each edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentIds {
