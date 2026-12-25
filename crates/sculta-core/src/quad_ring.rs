@@ -1689,3 +1689,110 @@ pub fn measured_offsets(
     }
     Ok(result)
 }
+
+impl PointFrame {
+    /// Transform a starting point and displacement into mesh space.
+    pub fn placed_path(&self, p: Vec3, delta: Vec3) -> Result<[Vec3; 2], String> {
+        let start = self.placed_point(p);
+        let shift = delta.mul_mat3(&self.axes);
+        if !start.is_finite() || !shift.is_finite() {
+            return Err("nonfinite movement path".into());
+        }
+        Ok([start, shift])
+    }
+
+    /// Probe landmarks and edge midpoints on the original input, in request order.
+    pub fn landmark_paths(
+        &self,
+        moves: &[[Vec3; 2]],
+        cuts: &[[Vec3; 3]],
+    ) -> Result<Vec<[Vec3; 2]>, String> {
+        moves
+            .iter()
+            .map(|&[p, d]| self.placed_path(p, d))
+            .chain(
+                cuts.iter()
+                    .map(|&[a, b, d]| self.placed_path((a + b) * 0.5, d)),
+            )
+            .collect()
+    }
+}
+
+/// Sample displacement segments from the same bounds transform as the
+/// resulting mesh. Sample indices refer to the unchanged local vertex order.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, math::Vec3, quad_ring::{PointFrame,resize_paths}};
+/// let b = make_box(2.,4.,6.,1);
+/// let frame = PointFrame::new(Vec3::Y, [[0.,-1.,0.],[1.,0.,0.],[0.,0.,1.]]).unwrap();
+/// let paths = resize_paths(&b, &frame, Vec3::X * -0.5,
+///     Vec3::new(1.5,1.,1.), Vec3::Y * 0.25, 1).unwrap();
+/// assert_eq!(paths.len(),8);
+/// for (&p, [start,delta]) in b.verts.iter().zip(paths) {
+///     assert_eq!(start,frame.placed_point(p));
+///     assert_eq!(delta,Vec3::new(-1.,(p.x+1.)*0.5,0.));
+/// }
+/// ```
+pub fn resize_paths(
+    mesh: &PolyMesh,
+    frame: &PointFrame,
+    anchor: Vec3,
+    scale: Vec3,
+    offset: Vec3,
+    stride: usize,
+) -> Result<Vec<[Vec3; 2]>, String> {
+    if stride == 0 {
+        return Err("invalid sample stride".into());
+    }
+    let transformed = mesh.bounds_positions(anchor, scale, offset)?;
+    mesh.verts
+        .iter()
+        .zip(transformed)
+        .step_by(stride)
+        .map(|(&p, q)| frame.placed_path(p, q - p))
+        .collect()
+}
+
+/// Convert an inspection box to clipped fractions of a mesh's bounds.
+/// The minimum span only controls reporting on thin axes. Actual membership
+/// uses the expanded input box, without enlarging the mesh.
+pub fn inspection_region(
+    mesh: &PolyMesh,
+    region: [Vec3; 2],
+    margin: f64,
+    minimum_span: f64,
+) -> Result<Option<[[f64; 3]; 2]>, String> {
+    let bounds = mesh.aabb();
+    if !bounds.is_valid()
+        || mesh.verts.iter().any(|p| !p.is_finite())
+        || !margin.is_finite()
+        || margin < 0.
+        || !minimum_span.is_finite()
+        || minimum_span <= 0.
+        || region.iter().any(|p| !p.is_finite())
+    {
+        return Err("invalid inspection bounds".into());
+    }
+    let pad = Vec3::new(margin, margin, margin);
+    let lo = region[0] - pad;
+    let hi = region[1] + pad;
+    if !lo.is_finite()
+        || !hi.is_finite()
+        || !bounds.size().is_finite()
+        || region[0].min(region[1]) != region[0]
+    {
+        return Err("invalid inspection interval".into());
+    }
+    if !mesh
+        .verts
+        .iter()
+        .any(|&p| p.min(lo) == lo && p.max(hi) == hi)
+    {
+        return Ok(None);
+    }
+    let size = bounds.size().to_array();
+    Ok(Some([lo, hi].map(|p| {
+        let v = (p - bounds.min).to_array();
+        std::array::from_fn(|i| (v[i] / size[i].max(minimum_span)).clamp(0., 1.))
+    })))
+}
