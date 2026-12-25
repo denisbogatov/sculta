@@ -1382,6 +1382,84 @@ impl SurfaceRays {
     }
 }
 
+/// Clearance for geometry expressed in metres. The interval stays open so
+/// resting contacts do not stop motion. For a finite displacement also
+/// reserve a gap at the destination.
+#[derive(Clone, Copy)]
+pub struct Clearance {
+    pub near: f64,
+    pub end_gap: f64,
+    pub edge_margin: f64,
+}
+
+impl Clearance {
+    pub const METRES: Self = Self {
+        near: 1e-5,
+        end_gap: 5e-5,
+        edge_margin: 1e-8,
+    };
+
+    pub fn path(
+        self,
+        index: &SurfaceRays,
+        start: Vec3,
+        movement: Vec3,
+    ) -> Result<Option<SurfaceHit>, String> {
+        index.first_on_path(start, movement, self.near, self.end_gap, self.edge_margin)
+    }
+
+    pub fn ahead(
+        self,
+        index: &SurfaceRays,
+        start: Vec3,
+        direction: Vec3,
+        distance: f64,
+    ) -> Result<Option<SurfaceHit>, String> {
+        if !distance.is_finite() || distance < 0. {
+            return Err("invalid clearance distance".into());
+        }
+        let range = RayRange::Open {
+            near: self.near,
+            far: distance.max(self.near),
+            edge_margin: self.edge_margin,
+        };
+        index.first(start, direction, range)
+    }
+
+    /// Nearest source and obstacle for +X, -X, +Y, -Y, +Z, -Z.
+    /// Strict upper bounds preserve the first input point on distance ties.
+    ///
+    /// ```
+    /// use sculta_core::{features::{Clearance,SurfaceRays}, math::Vec3};
+    /// let tri = [Vec3::ZERO,Vec3::Y,Vec3::Z];
+    /// let rays = SurfaceRays::new([tri,tri]).unwrap();
+    /// let p = -Vec3::X + Vec3::Y * 0.25;
+    /// let hits = Clearance::METRES.axis_limits(&rays, &[p,p], 2.).unwrap();
+    /// let (source,hit) = hits[0].unwrap();
+    /// assert_eq!((source,hit.triangle,hit.distance),(0,0,1.));
+    /// assert!(hits[1].is_none());
+    /// ```
+    pub fn axis_limits(
+        self,
+        index: &SurfaceRays,
+        points: &[Vec3],
+        distance: f64,
+    ) -> Result<[Option<(usize, SurfaceHit)>; 6], String> {
+        let mut result = [None; 6];
+        let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        for (row, dir) in result.iter_mut().zip(axes) {
+            let mut limit = distance;
+            for (i, &p) in points.iter().enumerate() {
+                if let Some(hit) = self.ahead(index, p, dir, limit)? {
+                    limit = hit.distance;
+                    *row = Some((i, hit));
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 fn estimate_wall_thickness(
     mesh: &PolyMesh,
     face_valid: &[bool],
