@@ -1164,14 +1164,14 @@ fn ray_hits_aabb(orig: Vec3, dir: Vec3, aabb: &Aabb, t_max: f64) -> bool {
 
 #[inline]
 fn ray_tri_hit(orig: Vec3, dir: Vec3, tri: &RayTri, t_min: f64, t_max: f64) -> Option<f64> {
-    ray_tri_parameter(orig, dir, tri, 0.).filter(|&t| t > t_min && t < t_max)
+    ray_tri_parameter(orig, dir, tri, 0., 1e-12, false).filter(|&t| t > t_min && t < t_max)
 }
 
 #[inline]
-fn ray_tri_parameter(orig: Vec3, dir: Vec3, tri: &RayTri, margin: f64) -> Option<f64> {
+fn ray_tri_parameter(orig: Vec3, dir: Vec3, tri: &RayTri, margin: f64, floor: f64, strict: bool) -> Option<f64> {
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
-    if det.abs() < 1e-12 || (margin > 0. && det.abs() == 1e-12) {
+    if det.abs() < floor || (strict && det.abs() == floor) {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -1220,6 +1220,10 @@ pub struct SurfaceHit {
 
 impl SurfaceRays {
     pub fn new(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Result<Self, String> {
+        Self::build(triangles, 1e-12)
+    }
+
+    fn build(triangles: impl IntoIterator<Item = [Vec3; 3]>, minimum_area: f64) -> Result<Self, String> {
         let mut facets = Vec::new();
         let mut extent = 0_f64;
         for [v0, b, c] in triangles {
@@ -1231,7 +1235,7 @@ impl SurfaceRays {
                 || !b.is_finite()
                 || !c.is_finite()
                 || !normal.is_finite()
-                || normal.len() < 1e-12
+                || normal.len() < minimum_area
             {
                 return Err("unusable triangle for ray queries".into());
             }
@@ -1280,6 +1284,13 @@ impl SurfaceRays {
         direction: Vec3,
         range: RayRange,
     ) -> Result<Option<SurfaceHit>, String> {
+        let strict = matches!(range, RayRange::Open { edge_margin, .. } if edge_margin > 0.);
+        self.first_with_threshold(origin, direction, range, 1e-12, strict)
+    }
+
+    fn first_with_threshold(
+        &self, origin: Vec3, direction: Vec3, range: RayRange, floor: f64, strict: bool,
+    ) -> Result<Option<SurfaceHit>, String> {
         let scale = direction
             .x
             .abs()
@@ -1320,7 +1331,7 @@ impl SurfaceRays {
             .traverse_ray_ordered(origin, dir, pad, &mut bound, |batch, limit| {
                 for &index in batch {
                     let i = index as usize;
-                    let Some(t) = ray_tri_parameter(origin, dir, &self.facets[i], margin) else {
+                    let Some(t) = ray_tri_parameter(origin, dir, &self.facets[i], margin, floor, strict) else {
                         continue;
                     };
                     let distance = if closed {
@@ -1456,6 +1467,174 @@ impl Clearance {
                 }
             }
         }
+        Ok(result)
+    }
+}
+
+/// Axial surface sections. A probe without a starting height requests
+/// the outermost intersection. With a height it requests the next distinct
+/// surface in the chosen direction. Coordinates stay in the input frame.
+impl SurfaceRays {
+    /// Build a section index. Include small faces that would not be
+    /// reliable for general oblique clearance tests.
+    pub fn sections(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Result<Self, String> {
+        Self::build(triangles, 0.)
+    }
+
+    /// Probe coordinates follow X,Y,Z order with the chosen axis omitted.
+    /// Zero clearance includes contact at the starting plane.
+    /// The absolute determinant floor is 1e-14 in squared model units.
+    ///
+    /// ```
+    /// use sculta_core::{features::SurfaceRays,math::Vec3};
+    /// let tri=[Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// let q=SurfaceRays::sections([tri,tri.map(|p|p+Vec3::Z)]).unwrap();
+    /// let top=q.section(2,[0.25,0.25],true,None,1e-6).unwrap().unwrap();
+    /// assert_eq!(top.triangle,1);
+    /// assert_eq!(q.section(2,[0.25,0.25],false,Some(top.point.z),1e-6).unwrap().unwrap().triangle,0);
+    /// ```
+    pub fn section(
+        &self,
+        axis: usize,
+        uv: [f64; 2],
+        positive: bool,
+        start: Option<f64>,
+        clearance: f64,
+    ) -> Result<Option<SurfaceHit>, String> {
+        if axis > 2
+            || !clearance.is_finite()
+            || clearance < 0.
+            || !uv.iter().all(|v| v.is_finite())
+            || start.is_some_and(|s| !s.is_finite())
+        {
+            return Err("invalid section probe".into());
+        }
+        if self.facets.is_empty() {
+            return Ok(None);
+        }
+        let sign = if positive { 1. } else { -1. };
+        let bb = self.tree.root_aabb;
+        let lo = bb.min.to_array()[axis];
+        let hi = bb.max.to_array()[axis];
+        let margin = 1e-7;
+        let pad =
+            (self.extent * margin * 4.).max(32. * f64::EPSILON * lo.abs().max(hi.abs()).max(1.));
+        let outside = if positive { hi + pad } else { lo - pad };
+        let other = if positive { lo - pad } else { hi + pad };
+        let h = start.unwrap_or(outside);
+        let direction = if start.is_some() { sign } else { -sign };
+        let far = ((if start.is_some() { outside } else { other }) - h) * direction;
+        let near = if start.is_some() { clearance } else { 0. };
+        if far <= near {
+            return Ok(None);
+        }
+        let [a, b] = uv;
+        let origin = Vec3::from_array(match axis {
+            0 => [h, a, b],
+            1 => [a, h, b],
+            _ => [a, b, h],
+        });
+        let dir = [Vec3::X, Vec3::Y, Vec3::Z][axis] * direction;
+        let range = if start.is_some() && near == 0. {
+            RayRange::Inclusive { far }
+        } else {
+            RayRange::Open {
+                near,
+                far,
+                edge_margin: margin,
+            }
+        };
+        self.first_with_threshold(origin, dir, range, 1e-14, false)
+    }
+}
+
+/// Measurements taken along the two broad axes of a thin panel.
+pub struct PanelSample {
+    pub axis: usize,
+    pub positive: bool,
+    pub edge: SurfaceHit,
+    pub lip: SurfaceHit,
+    pub gap: f64,
+    pub midpoint: Vec3,
+}
+
+pub struct PanelGaps {
+    pub samples: Vec<PanelSample>,
+    pub min: f64,
+    pub max: f64,
+    pub spread: f64,
+    pub widest: usize,
+}
+
+impl SurfaceRays {
+    /// Measure from each outer edge to the facing surface, including flush
+    /// contact. Missing sections are errors, never samples of zero width.
+    pub fn panel_gaps(
+        &self,
+        surround: &Self,
+        samples: usize,
+        inset: f64,
+        thickness_ratio: f64,
+    ) -> Result<PanelGaps, String> {
+        if self.facets.is_empty()
+            || samples < 2
+            || !inset.is_finite()
+            || !(0.0..0.5).contains(&inset)
+            || !thickness_ratio.is_finite()
+            || thickness_ratio <= 0.
+        {
+            return Err("invalid panel query".into());
+        }
+        let bounds = self.tree.root_aabb;
+        let size = bounds.size().to_array();
+        let mid = bounds.center().to_array();
+        let mut order = [0, 1, 2];
+        order.sort_by(|&i, &j| size[i].total_cmp(&size[j]));
+        let [normal, u, v] = order;
+        if size[u] <= 0. || size[normal] > thickness_ratio * size[u] {
+            return Err("no clear panel plane".into());
+        }
+        let mut result = PanelGaps {
+            samples: Vec::new(),
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            spread: 0.,
+            widest: 0,
+        };
+        for (axis, along) in [(u, v), (v, u)] {
+            for positive in [true, false] {
+                for i in 0..samples {
+                    let mut xyz = mid;
+                    xyz[along] +=
+                        size[along] * (0.5 - inset) * (2. * (i as f64 / (samples - 1) as f64) - 1.);
+                    let uv = [
+                        xyz[usize::from(axis == 0)],
+                        xyz[if axis == 2 { 1 } else { 2 }],
+                    ];
+                    let edge = self
+                        .section(axis, uv, positive, None, 0.)?
+                        .ok_or("missing panel section")?;
+                    let lip = surround
+                        .section(axis, uv, positive, Some(edge.point.to_array()[axis]), 0.)?
+                        .ok_or("incomplete panel surround")?;
+                    let gap = lip.distance;
+                    result.min = result.min.min(gap);
+                    if gap > result.max {
+                        result.max = gap;
+                        result.widest = result.samples.len();
+                    }
+                    result.samples.push(PanelSample {
+                        axis,
+                        positive,
+                        edge,
+                        lip,
+                        gap,
+                        midpoint: (edge.point + lip.point) * 0.5,
+                    });
+                }
+            }
+        }
+        result.spread = result.max - result.min;
         Ok(result)
     }
 }
