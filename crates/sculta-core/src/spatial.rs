@@ -1173,6 +1173,72 @@ impl PatchFit {
     }
 }
 
+/// Index and squared Euclidean distance of the first nearest target.
+/// An exact tie retains input order. The horizontal XZ contribution is
+/// accumulated before height so a batch and its individual rows agree.
+///
+/// ```
+/// use sculta_core::{spatial::nearest_points,math::Vec3};
+/// assert_eq!(nearest_points(&[Vec3::ZERO], &[Vec3::X,-Vec3::X]).unwrap(), [(0,1.)]);
+/// ```
+pub fn nearest_points(source: &[Vec3], targets: &[Vec3]) -> Result<Vec<(usize, f64)>, String> {
+    if targets.is_empty() || !source.iter().chain(targets).all(|p| p.is_finite()) {
+        return Err("invalid nearest point input".into());
+    }
+    source
+        .iter()
+        .map(|&p| {
+            let mut nearest = (0, f64::INFINITY);
+            for (i, &other) in targets.iter().enumerate() {
+                let d = p - other;
+                let squared = d.x * d.x + d.z * d.z + d.y * d.y;
+                if squared < nearest.1 {
+                    nearest = (i, squared);
+                }
+            }
+            if !nearest.1.is_finite() {
+                return Err("point distance overflow".into());
+            }
+            Ok(nearest)
+        })
+        .collect()
+}
+
+/// Separation between two ordered surface witnesses, independent of solid
+/// containment. Direction is always from the first to the second point.
+#[derive(Clone, Copy, Debug)]
+pub struct WitnessGap {
+    pub delta: Vec3,
+    pub distance: f64,
+    pub within: bool,
+}
+impl WitnessGap {
+    pub fn measure(a: Vec3, b: Vec3, tolerance: f64) -> Result<Self, String> {
+        let delta = b - a;
+        let distance = delta.len();
+        if !distance.is_finite() || !tolerance.is_finite() || tolerance < 0. {
+            return Err("invalid witness distance".into());
+        }
+        Ok(Self {
+            delta,
+            distance,
+            within: distance <= tolerance,
+        })
+    }
+
+    /// Reduce ordered candidates, preserving the earlier pair at equal distance.
+    pub fn closest(pairs: &[[Vec3; 2]], tolerance: f64) -> Result<(usize, Self), String> {
+        let mut best: Option<(usize, Self)> = None;
+        for (i, &[a, b]) in pairs.iter().enumerate() {
+            let gap = Self::measure(a, b, tolerance)?;
+            if best.is_none_or(|(_, prior)| gap.distance < prior.distance) {
+                best = Some((i, gap));
+            }
+        }
+        best.ok_or_else(|| "missing witness pair".into())
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
