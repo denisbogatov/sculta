@@ -220,6 +220,70 @@ impl QuadRingIndex {
         Ok(Self { mesh, adjacency })
     }
 
+    /// Unoriented sides of a closed ring in deterministic strip order. Start
+    /// at the supplied edge and cross its higher-numbered face first. The
+    /// endpoints of each side are sorted by vertex index. When a selection
+    /// is supplied it must cover the entire ring exactly once, in any order.
+    /// Position-addressed strips require unique coordinates.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,quad_ring::QuadRingIndex};
+    /// let index = QuadRingIndex::new(make_box(2.,4.,6.,1)).unwrap();
+    /// let edges = [[4,5],[6,7],[0,1],[2,3]];
+    /// let rows = index.strip([5,4], 4, Some(&edges)).unwrap();
+    /// assert_eq!(rows, [[4,5],[0,1],[2,3],[6,7]]);
+    /// assert!(index.strip([4,5], 4, Some(&edges[..3])).is_err());
+    /// ```
+    pub fn strip(
+        &self,
+        seed: [usize; 2],
+        limit: usize,
+        selected: Option<&[[usize; 2]]>,
+    ) -> Result<Vec<[usize; 2]>, String> {
+        let [a, b] = seed;
+        let owners = self
+            .adjacency
+            .edge_faces
+            .get(&edge_key(a, b))
+            .ok_or("missing ring seed")?;
+        let &[i, j] = owners.as_slice() else {
+            return Err("expected two faces at ring seed".into());
+        };
+        let q = &self.mesh.faces[i.max(j)].verts;
+        let first = if q
+            .iter()
+            .zip(q.iter().cycle().skip(1))
+            .any(|(&u, &v)| [u, v] == seed)
+        {
+            seed
+        } else {
+            [b, a]
+        };
+        let mut lanes = trace_ring(&self.mesh, &self.adjacency, first, limit)?.lanes;
+        for lane in &mut lanes {
+            lane.sort_unstable();
+        }
+        if let Some(edges) = selected {
+            let set: HashSet<_> = edges.iter().map(|&[u, v]| edge_key(u, v)).collect();
+            if edges.len() != lanes.len()
+                || set.len() != edges.len()
+                || lanes.iter().any(|&[u, v]| !set.contains(&(u, v)))
+            {
+                return Err("select exactly one complete ring".into());
+            }
+        }
+        let mut distinct = HashSet::new();
+        if self
+            .mesh
+            .verts
+            .iter()
+            .any(|p| !distinct.insert(p.to_array().map(|x| (x + 0.).to_bits())))
+        {
+            return Err("ring strip requires unique positions".into());
+        }
+        Ok(lanes)
+    }
+
     /// Ordered directed sides, with the seed first. Stop at the sample budget.
     pub fn guide(&self, seed: [usize; 2], limit: usize) -> Result<Vec<[Vec3; 2]>, String> {
         let trace = trace_ring(&self.mesh, &self.adjacency, seed, limit)?;
