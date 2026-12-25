@@ -1827,14 +1827,7 @@ impl MirrorDistance {
         if axis >= 3 || !plane.is_finite() || left.is_empty() || right.is_empty() {
             return Err("invalid mirror query".into());
         }
-        let reflected = left
-            .iter()
-            .map(|p| {
-                let mut xyz = p.to_array();
-                xyz[axis] = 2. * plane - xyz[axis];
-                Vec3::from_array(xyz)
-            })
-            .collect::<Vec<_>>();
+        let reflected = reflected_points(left, axis, plane)?;
         let mut maximum = 0_f64;
         let mut directed = |source: &[Vec3], target: &[Vec3]| -> Result<_, String> {
             let mut out = Vec::with_capacity(source.len());
@@ -1909,6 +1902,104 @@ pub fn grid_labels(points: &[Vec3], scale: f64) -> Result<Vec<usize>, String> {
             Ok(*cells.entry(key).or_insert(next))
         })
         .collect()
+}
+
+/// Reflect an ordered set without changing its indexing.
+pub fn reflected_points(points: &[Vec3], axis: usize, plane: f64) -> Result<Vec<Vec3>, String> {
+    if axis >= 3 || !plane.is_finite() {
+        return Err("invalid mirror plane".into());
+    }
+    points
+        .iter()
+        .map(|p| {
+            let mut xyz = p.to_array();
+            xyz[axis] = 2. * plane - xyz[axis];
+            let q = Vec3::from_array(xyz);
+            if !q.is_finite() {
+                return Err("non-finite reflection".into());
+            }
+            Ok(q)
+        })
+        .collect()
+}
+
+/// Count unmatched directed polygons after reflection using temporary grid labels.
+/// Each side supplies local point indices. Cyclic rotations match. Duplicates
+/// consume one partner each, including rings with coincident samples.
+///
+/// ```
+/// use sculta_core::{spatial::mirror_ring_difference,math::Vec3};
+/// let a=[Vec3::ZERO,Vec3::X,Vec3::Y];
+/// let b=[Vec3::Y,Vec3::ZERO,-Vec3::X];
+/// let f=&[0,1,2][..];
+/// assert_eq!(mirror_ring_difference((&a,[f,f]),(&b,[&[1,0,2][..]]),0,0.,1.,||false).unwrap(),[1,0]);
+/// ```
+pub fn mirror_ring_difference<'a, 'b>(
+    left: (&[Vec3], impl IntoIterator<Item = &'a [usize]>),
+    right: (&[Vec3], impl IntoIterator<Item = &'b [usize]>),
+    axis: usize,
+    plane: f64,
+    scale: f64,
+    mut stop: impl FnMut() -> bool,
+) -> Result<[usize; 2], String> {
+    let mut points = reflected_points(left.0, axis, plane)?;
+    points.extend_from_slice(right.0);
+    let labels = grid_labels(&points, scale)?;
+    let (a, b) = labels.split_at(left.0.len());
+    let mut counts = std::collections::HashMap::<Vec<usize>, isize>::new();
+    let mut visit = |i: usize, face: &[usize], ids: &[usize], flip: bool| -> Result<(), String> {
+        if i % 1024 == 0 && stop() {
+            return Err("cancelled".into());
+        }
+        if face.len() < 3 {
+            return Err("short ring".into());
+        }
+        let mut row = Vec::with_capacity(face.len());
+        for &v in face {
+            row.push(*ids.get(v).ok_or("invalid ring vertex")?);
+        }
+        if flip {
+            row.reverse();
+        }
+        // Discard the larger rotation through its first unequal offset.
+        let n = row.len();
+        let (mut l, mut r, mut k) = (0, 1, 0);
+        while l < n && r < n && k < n {
+            match row[(l + k) % n].cmp(&row[(r + k) % n]) {
+                std::cmp::Ordering::Equal => {
+                    k += 1;
+                    continue;
+                }
+                std::cmp::Ordering::Greater => {
+                    l += k + 1;
+                    if l == r {
+                        l += 1;
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    r += k + 1;
+                    if r == l {
+                        r += 1;
+                    }
+                }
+            }
+            k = 0;
+        }
+        row.rotate_left(l.min(r));
+        *counts.entry(row).or_default() += if flip { 1 } else { -1 };
+        Ok(())
+    };
+    for (i, f) in left.1.into_iter().enumerate() {
+        visit(i, f, a, true)?;
+    }
+    for (i, f) in right.1.into_iter().enumerate() {
+        visit(i, f, b, false)?;
+    }
+    let mut diff = [0, 0];
+    for count in counts.into_values() {
+        diff[usize::from(count < 0)] += count.unsigned_abs();
+    }
+    Ok(diff)
 }
 
 #[inline]
