@@ -1879,6 +1879,38 @@ pub fn support_plane(boxes: &[Aabb], axis: usize) -> Result<(Vec<f64>, f64), Str
     Ok((heights, high * 0.5 - low * 0.5))
 }
 
+/// Dense first-occurrence labels for a regular grid, without mutating positions.
+/// Scale is cells per model unit. Each axis rounds independently, ties to even.
+/// This is cell equivalence, not a weld by Euclidean distance.
+///
+/// ```
+/// use sculta_core::{spatial::grid_labels, math::Vec3};
+/// let points = [-0.5, 0.5, 1.5, 2.5, 1.].map(|x| Vec3::X*x);
+/// assert_eq!(grid_labels(&points,1.).unwrap(),[0,0,1,1,2]);
+/// ```
+pub fn grid_labels(points: &[Vec3], scale: f64) -> Result<Vec<usize>, String> {
+    if !scale.is_finite() || scale <= 0. {
+        return Err("Expected positive finite grid scale".into());
+    }
+    let mut cells = std::collections::HashMap::new();
+    points
+        .iter()
+        .map(|&point| {
+            let scaled = point * scale;
+            if !scaled.is_finite() {
+                return Err("Non-finite grid coordinate".into());
+            }
+            let key = crate::import::exact_position_key(Vec3::new(
+                scaled.x.round_ties_even(),
+                scaled.y.round_ties_even(),
+                scaled.z.round_ties_even(),
+            ));
+            let next = cells.len();
+            Ok(*cells.entry(key).or_insert(next))
+        })
+        .collect()
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
