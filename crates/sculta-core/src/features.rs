@@ -1588,9 +1588,7 @@ impl SurfaceRays {
         let bounds = self.tree.root_aabb;
         let size = bounds.size().to_array();
         let mid = bounds.center().to_array();
-        let mut order = [0, 1, 2];
-        order.sort_by(|&i, &j| size[i].total_cmp(&size[j]));
-        let [normal, u, v] = order;
+        let [normal, u, v] = crate::spatial::axes_by_span(bounds);
         if size[u] <= 0. || size[normal] > thickness_ratio * size[u] {
             return Err("no clear panel plane".into());
         }

@@ -1653,6 +1653,148 @@ impl TriangleQuery {
     }
 }
 
+/// Distance samples in generation order. Keep target row IDs for attribution.
+pub struct BoundarySample {
+    pub point: Vec3,
+    pub target: usize,
+    pub distance: f64,
+}
+
+pub struct BoundaryMeasure {
+    pub samples: Vec<BoundarySample>,
+    pub min: f64,
+    pub max: f64,
+    pub spread: f64,
+}
+
+impl TriangleQuery {
+    fn boundary_measure(&self, points: Vec<Vec3>) -> Result<BoundaryMeasure, String> {
+        if points.is_empty() {
+            return Err("no boundary samples".into());
+        }
+        let mut min = f64::INFINITY;
+        let mut max = 0_f64;
+        let mut samples = Vec::with_capacity(points.len());
+        for point in points {
+            let (target, hit) = self.project(point).ok_or("boundary projection failed")?;
+            let distance = (hit - point).len();
+            if !distance.is_finite() {
+                return Err("invalid boundary distance".into());
+            }
+            min = min.min(distance);
+            max = max.max(distance);
+            samples.push(BoundarySample {
+                point,
+                target,
+                distance,
+            });
+        }
+        Ok(BoundaryMeasure {
+            samples,
+            min,
+            max,
+            spread: max - min,
+        })
+    }
+
+    /// Sample every corner of an ordered closed boundary and at least one
+    /// interior point per edge. A sample limit rejects the entire query.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::TriangleQuery,math::Vec3};
+    /// let tri=[Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// let (q,_)=TriangleQuery::build([tri].into_iter(),&[]).unwrap();
+    /// let ring=tri.map(|p|p+Vec3::Z);
+    /// let report=q.ring_clearance(&ring,1.,6).unwrap();
+    /// assert_eq!((report.samples.len(),report.min,report.spread),(6,1.,0.));
+    /// assert!(q.ring_clearance(&ring,1.,5).is_err());
+    /// ```
+    pub fn ring_clearance(
+        &self,
+        ring: &[Vec3],
+        spacing: f64,
+        limit: usize,
+    ) -> Result<BoundaryMeasure, String> {
+        if ring.len() < 3 || !spacing.is_finite() || spacing <= 0. {
+            return Err("invalid boundary".into());
+        }
+        let mut points = Vec::new();
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let length = (b - a).len();
+            if !length.is_finite() || length == 0. {
+                return Err("invalid boundary edge".into());
+            }
+            let steps = ((length / spacing).ceil() as usize).max(2);
+            if steps > limit - points.len() {
+                return Err("boundary sample limit exceeded".into());
+            }
+            points.extend((0..steps).map(|i| a.lerp(b, i as f64 / steps as f64)));
+        }
+        self.boundary_measure(points)
+    }
+
+    /// Estimate the projected outline by cutting across each broad axis and
+    /// retaining both extremes. Interior seams need a separate boundary query.
+    pub fn outline_clearance(
+        &self,
+        surface: &[[Vec3; 3]],
+        count: usize,
+        epsilon: f64,
+    ) -> Result<Option<BoundaryMeasure>, String> {
+        if count == 0 || !epsilon.is_finite() || epsilon <= 0. {
+            return Err("invalid outline query".into());
+        }
+        let e = Envelope::measure(surface.iter().flatten().copied())?;
+        let [_, u, v] = axes_by_span(e.bounds);
+        let mut result = Vec::new();
+        for (axis, along) in [(u, v), (v, u)] {
+            for j in 0..count {
+                let t = (j as f64 + 1.) / (count as f64 + 1.);
+                let cut = e.bounds.min.to_array()[along] + t * e.size.to_array()[along];
+                let mut low = f64::INFINITY;
+                let mut high = f64::NEG_INFINITY;
+                let mut pair = [Vec3::ZERO; 2];
+                for &[a, b, c] in surface {
+                    for (start, end) in [(a, b), (b, c), (c, a)] {
+                        let span = (end - start).to_array()[along];
+                        if span.abs() <= epsilon {
+                            continue;
+                        }
+                        let k = (cut - start.to_array()[along]) / span;
+                        if !(0.0..=1.0).contains(&k) {
+                            continue;
+                        }
+                        let p = start.lerp(end, k);
+                        let key = p.to_array()[axis];
+                        if key < low {
+                            pair[0] = p;
+                            low = key;
+                        }
+                        if key > high {
+                            pair[1] = p;
+                            high = key;
+                        }
+                    }
+                }
+                if low <= high {
+                    result.extend(pair);
+                }
+            }
+        }
+        if result.is_empty() {
+            return Ok(None);
+        }
+        self.boundary_measure(result).map(Some)
+    }
+}
+
+pub(crate) fn axes_by_span(bounds: Aabb) -> [usize; 3] {
+    let size = bounds.size().to_array();
+    let mut order = [0, 1, 2];
+    order.sort_by(|&i, &j| size[i].total_cmp(&size[j]));
+    order
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
