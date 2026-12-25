@@ -81,6 +81,133 @@ pub(crate) fn sides(row: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ 
     row.iter().copied().zip(row.iter().copied().cycle().skip(1))
 }
 
+/// None requests the entire domain. Explicit picks are deduplicated in
+/// caller order. Edge endpoints may be supplied in either direction.
+pub enum ComponentQuery<'a> {
+    Vertices(Option<&'a [usize]>),
+    Edges(Option<&'a [[usize; 2]]>),
+    Faces(Option<&'a [usize]>),
+}
+
+/// Index within the requested domain. For an edge, use the returned edge table.
+pub struct ComponentCenter {
+    pub index: usize,
+    pub normalized: [f64; 3],
+}
+
+impl crate::mesh::PolyMesh {
+    /// Select by component center in the closed normalized object bounds.
+    /// A flat axis maps to zero. A polygon center is the mean of its vertices.
+    /// No implicit triangulation or changes to the mesh.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,boundary::ComponentQuery};
+    /// let mesh=make_box(2.,2.,2.,1);
+    /// let filter=[[0.;3],[1.;3]];
+    /// let (edges,rows)=mesh.component_centers(ComponentQuery::Edges(Some(&[[1,0],[0,1]])),filter).unwrap();
+    /// assert_eq!(rows.len(),1);
+    /// assert_eq!(edges.edges[rows[0].index],[0,1]);
+    /// assert_eq!(rows[0].normalized.iter().filter(|&&c|c==0.5).count(),1);
+    /// assert!(mesh.component_centers(ComponentQuery::Vertices(Some(&[0,8])),filter).is_err());
+    /// ```
+    pub fn component_centers(
+        &self,
+        query: ComponentQuery<'_>,
+        bounds: [[f64; 3]; 2],
+    ) -> Result<(PolygonEdges, Vec<ComponentCenter>), String> {
+        use std::collections::{HashMap, HashSet};
+        let [lo, hi] = bounds;
+        if !(0..3).all(|k| 0. <= lo[k] && lo[k] <= hi[k] && hi[k] <= 1.) {
+            return Err("components: invalid normalized bounds".into());
+        }
+        if self.verts.is_empty()
+            || self.verts.iter().any(|p| !p.is_finite())
+            || self
+                .faces
+                .iter()
+                .any(|f| f.verts.iter().any(|&v| v >= self.verts.len()))
+        {
+            return Err("components: invalid mesh".into());
+        }
+        let edges = polygon_edges(self.faces.iter().map(|f| f.verts.as_slice()))?;
+        let aabb = self.aabb();
+        let size = aabb.size().to_array();
+        let min = aabb.min.to_array();
+        if size.iter().any(|s| !s.is_finite()) {
+            return Err("components: unrepresentable extent".into());
+        }
+        let mut rows = Vec::new();
+        let mut emit = |index, center: crate::math::Vec3| -> Result<(), String> {
+            let c = center.to_array();
+            if !center.is_finite() {
+                return Err("components: unrepresentable center".into());
+            }
+            let normalized = std::array::from_fn(|k| {
+                if size[k] == 0. {
+                    0.
+                } else {
+                    ((c[k] - min[k]) / size[k]).clamp(0., 1.)
+                }
+            });
+            if (0..3).all(|k| lo[k] <= normalized[k] && normalized[k] <= hi[k]) {
+                rows.push(ComponentCenter { index, normalized });
+            }
+            Ok(())
+        };
+        let mut seen = HashSet::new();
+        let count = match query {
+            ComponentQuery::Vertices(_) => self.verts.len(),
+            ComponentQuery::Edges(_) => edges.edges.len(),
+            ComponentQuery::Faces(_) => self.faces.len(),
+        };
+        let mut visit = |i: usize| -> Result<(), String> {
+            if i >= count {
+                return Err("components: absent index".into());
+            }
+            let center = match query {
+                ComponentQuery::Vertices(_) => self.verts[i],
+                ComponentQuery::Faces(_) => self.face_centroid(i),
+                ComponentQuery::Edges(_) => {
+                    let [a, b] = edges.edges[i];
+                    self.verts[a].lerp(self.verts[b], 0.5)
+                }
+            };
+            emit(i, center)
+        };
+        match query {
+            ComponentQuery::Vertices(Some(ids)) | ComponentQuery::Faces(Some(ids)) => {
+                for &id in ids {
+                    if seen.insert(id) {
+                        visit(id)?;
+                    }
+                }
+            }
+            ComponentQuery::Edges(Some(ids)) => {
+                let lookup: HashMap<_, _> = edges
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &e)| (e, i))
+                    .collect();
+                for &[a, b] in ids {
+                    let id = *lookup
+                        .get(&[a.min(b), a.max(b)])
+                        .ok_or("components: absent edge")?;
+                    if seen.insert(id) {
+                        visit(id)?;
+                    }
+                }
+            }
+            _ => {
+                for i in 0..count {
+                    visit(i)?;
+                }
+            }
+        }
+        Ok((edges, rows))
+    }
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
