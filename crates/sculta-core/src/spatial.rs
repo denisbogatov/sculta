@@ -2605,14 +2605,7 @@ impl FaceAnchor {
                 }
             }
         }
-        let mut source = crate::mesh::PolyMesh::new();
-        source.verts = original.to_vec();
-        source.add_face(
-            (0..original.len()).collect::<smallvec::SmallVec<[usize; 4]>>(),
-            0,
-            None,
-        );
-        let old = Self::measure(&source, 0, minimum)?;
+        let old = Self::from_loop(original, minimum)?;
         let normal = |frame: &Self| Vec3::from_array(frame.basis.map(|row| row[2]));
         let mut result = FaceSupport::Missing;
         for (i, f) in mesh.faces.iter().enumerate() {
@@ -2654,6 +2647,164 @@ impl FaceAnchor {
             result = FaceSupport::Expanded { face: i, local };
         }
         Ok(result)
+    }
+}
+
+impl FaceAnchor {
+    fn from_loop(points: &[Vec3], minimum: f64) -> Result<Self, String> {
+        if points.len() < 3 {
+            return Err("missing support polygon".into());
+        }
+        let mut mesh = crate::mesh::PolyMesh::new();
+        mesh.verts = points.to_vec();
+        mesh.add_face(
+            (0..points.len()).collect::<smallvec::SmallVec<[usize; 4]>>(),
+            0,
+            None,
+        );
+        Self::measure(&mesh, 0, minimum)
+    }
+}
+/// Rigid displacement between two anchor locations. The stored offset
+/// is expressed in the new polygon's authored first-edge frame.
+pub struct AnchorMotion {
+    pub position: Vec3,
+    pub offset: Option<Vec3>,
+    rotation: [[f64; 3]; 3],
+    translation: Vec3,
+    distance: f64,
+}
+
+impl AnchorMotion {
+    const IDENTITY: [[f64; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    fn between(
+        start: Vec3,
+        position: Vec3,
+        rotation: [[f64; 3]; 3],
+        offset: Option<Vec3>,
+    ) -> Result<Self, String> {
+        let translation = position - start.mul_mat3(&rotation);
+        let distance = (position - start).len();
+        if !distance.is_finite() || offset.is_some_and(|p| !p.is_finite()) {
+            return Err("invalid anchor displacement".into());
+        }
+        crate::quad_ring::PointFrame::new(translation, rotation)?;
+        Ok(Self {
+            position,
+            rotation,
+            translation,
+            distance,
+            offset,
+        })
+    }
+    pub fn translation(start: Vec3, end: Vec3) -> Result<Self, String> {
+        Self::between(start, end, Self::IDENTITY, None)
+    }
+    /// Follow the two directed face loops. Supply parent envelopes only
+    /// when topology changed and the starting corner needs resolving.
+    /// The second tolerance bounds ties in normalized coordinate space.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::AnchorMotion,math::Vec3};
+    /// let start=[Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// let end=[Vec3::ZERO,Vec3::Y,-Vec3::X];
+    /// let motion=AnchorMotion::follow(&start,&end,None,Vec3::ZERO,true,1e-10).unwrap();
+    /// let (points,moved)=motion.apply(&[Vec3::X],1e-6).unwrap();
+    /// assert!(moved);
+    /// assert_eq!(points,[Vec3::Y]);
+    /// ```
+    pub fn follow(
+        before: &[Vec3],
+        after: &[Vec3],
+        rebind: Option<(&Envelope, &Envelope, f64, f64, f64)>,
+        start: Vec3,
+        offset: bool,
+        minimum: f64,
+    ) -> Result<Self, String> {
+        use crate::quad_ring::PointFrame;
+        let measure = |points: &[Vec3]| FaceAnchor::from_loop(points, minimum);
+        let old = measure(before)?;
+        let stored = measure(after)?;
+        let mut aligned = after.to_vec();
+        if let Some((source, target, eps, tie, floor)) = rebind {
+            if !eps.is_finite()
+                || eps < 0.
+                || !tie.is_finite()
+                || tie <= 0.
+                || !floor.is_finite()
+                || floor <= 0.
+            {
+                return Err("invalid tangent tolerance".into());
+            }
+            let first = match crate::boundary::CornerField::translated_start(after, before, eps) {
+                Some(index) => index,
+                None => {
+                    let a = source.volume_points(&before[..1], floor)?[0];
+                    let points = target.volume_points(after, floor)?;
+                    let (i, d) = nearest_points(&[a], &points)?[0];
+                    if points
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &p)| i != j && (p - a).len() - d.sqrt() < tie)
+                    {
+                        return Err("ambiguous mounting tangent".into());
+                    }
+                    i
+                }
+            };
+            aligned.rotate_left(first);
+        }
+        let rotated;
+        let current = if aligned == after {
+            &stored
+        } else {
+            rotated = measure(&aligned)?;
+            &rotated
+        };
+        let rotation = if before == aligned {
+            Self::IDENTITY
+        } else {
+            let inverse = std::array::from_fn(|i| old.basis.map(|row| row[i]));
+            crate::instancing::mat3_mul(&current.basis, &inverse)
+        };
+        let mut position = current.origin;
+        let local = if offset {
+            position += (start - old.origin).mul_mat3(&rotation);
+            Some(PointFrame::new(stored.origin, stored.basis)?.local_point(position))
+        } else {
+            None
+        };
+        Self::between(start, position, rotation, local)
+    }
+
+    /// Check every displaced child vertex as well as the anchor. A rotation
+    /// about a stationary anchor can still move a distant point.
+    pub fn apply(&self, points: &[Vec3], tolerance: f64) -> Result<(Vec<Vec3>, bool), String> {
+        if points.is_empty() || !tolerance.is_finite() || tolerance < 0. {
+            return Err("invalid displacement samples".into());
+        }
+        let mut moved = self.distance > tolerance;
+        let mut output = Vec::with_capacity(points.len());
+        for &p in points {
+            let q = p.mul_mat3(&self.rotation) + self.translation;
+            if !q.is_finite() {
+                return Err("invalid displaced point".into());
+            }
+            moved |= (q - p).len() > tolerance;
+            output.push(q);
+        }
+        Ok((output, moved))
+    }
+
+    pub fn placement(
+        &self,
+        shift: Vec3,
+        axes: Option<[[f64; 3]; 3]>,
+    ) -> Result<(Vec3, [[f64; 3]; 3]), String> {
+        let origin = shift.mul_mat3(&self.rotation) + self.translation;
+        let basis = crate::instancing::mat3_mul(&self.rotation, &axes.unwrap_or(Self::IDENTITY));
+        crate::quad_ring::PointFrame::new(origin, basis)?;
+        Ok((origin, basis))
     }
 }
 
