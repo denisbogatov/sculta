@@ -1764,48 +1764,22 @@ impl PolyMesh {
         if ring[j] != d {
             return Err("wall must reverse the shared edge".into());
         }
-        let p = self.verts[c];
-        let edge = self.verts[d] - p;
-        let length = edge.len();
-        if !length.is_finite() || length <= 0. {
-            return Err("invalid shared edge".into());
-        }
-        let tangent = edge / length;
-        let mut support = None;
-        let mut height = 0.;
-        for (k, &v) in ring.iter().enumerate() {
-            if k == i || k == j {
-                continue;
-            }
-            let r = self.verts[v] - p;
-            let h = r.cross(tangent).len();
-            if h > height {
-                support = Some((k, r.dot(tangent) / length));
-                height = h;
-            }
-        }
-        let (k, t) = support.ok_or("flat cap triangle")?;
-        let uv = |idx: usize| chart[idx].map(f64::from);
-        let [u, v] = uv(i);
-        let du = uv(j)[0] - u;
-        let dv = uv(j)[1] - v;
-        let su = uv(k)[0] - u - t * du;
-        let sv = uv(k)[1] - v - t * dv;
-        let constant = chart.iter().all(|q| *q == chart[i]);
-        if !height.is_finite() || !t.is_finite() || (!constant && du * sv == dv * su) {
-            return Err("singular cap chart".into());
-        }
-        let project = |id: usize| -> Result<[f32; 2], String> {
-            let r = self.verts[id] - p;
-            let x = r.dot(tangent) / length;
-            let y = r.cross(tangent).len() / height;
-            let pair = [(u + x * du - y * su) as f32, (v + x * dv - y * sv) as f32];
-            if y <= 0. || !x.is_finite() || !y.is_finite() || pair.iter().any(|a| !a.is_finite()) {
+        let donor: Vec<_> = ring.iter().map(|&v| self.verts[v]).collect();
+        let uv: Vec<_> = chart.iter().map(|pair| pair.map(f64::from)).collect();
+        let base = [self.verts[a], self.verts[b]];
+        let axis = self.verts[d] - self.verts[c];
+        let projected = crate::boundary::unfold_uvs(&donor, &uv, [i, j], &base, None)
+            .ok_or("invalid cap chart or shared edge")?;
+        let pair = |k: usize| -> Result<[f32; 2], String> {
+            let value = projected[k].map(|x| x as f32);
+            if (base[k] - self.verts[c]).cross(axis / axis.len()).len() <= 0.
+                || value.iter().any(|a| !a.is_finite())
+            {
                 return Err("invalid wall projection".into());
             }
-            Ok(pair)
+            Ok(value)
         };
-        Ok([project(a)?, project(b)?, chart[j], chart[i]])
+        Ok([pair(0)?, pair(1)?, chart[j], chart[i]])
     }
 
     /// Project one polygon toward its original plane, returning points in corner order.

@@ -810,6 +810,130 @@ impl ComponentIds {
     }
 }
 
+/// Match a cap to its directed side quads in arbitrary face order.
+/// The base and cap use corresponding vertex order. Each quad starts
+/// with a forward base edge and ends with the reversed cap edge.
+/// Returns input face offsets in cap order, without testing planarity.
+///
+/// ```
+/// use sculta_core::boundary::band_order;
+/// let walls = [[7,9,19,17],[9,4,14,19],[4,7,17,14]];
+/// let order = |w: &[[usize;4]]| band_order(&[4,7,9], &[14,17,19], w.iter().map(|q| &q[..]));
+/// assert_eq!(order(&walls), Some(vec![2,0,1]));
+/// assert_eq!(order(&[walls[0],walls[1],walls[0]]), None);
+/// ```
+pub fn band_order<'a>(
+    base: &[usize],
+    cap: &[usize],
+    walls: impl IntoIterator<Item = &'a [usize]>,
+) -> Option<Vec<usize>> {
+    let n = cap.len();
+    if n < 3 || base.len() != n {
+        return None;
+    }
+    let mut at = BTreeMap::new();
+    for (i, &id) in cap.iter().chain(base).enumerate() {
+        if at.insert(id, i).is_some() {
+            return None;
+        }
+    }
+    let mut order = vec![None; n];
+    for (slot, wall) in walls.into_iter().enumerate() {
+        let &[a, b, d, c] = wall else { return None };
+        let i = *at.get(&c)?;
+        let j = (i + 1) % n;
+        if i >= n || base[i] != a || base[j] != b || cap[j] != d || order[i].replace(slot).is_some()
+        {
+            return None;
+        }
+    }
+    order.into_iter().collect()
+}
+
+/// Extrapolate a polygon chart across one edge using the widest support triangle.
+/// For a point attachment, supply the target corner index: its outgoing edge
+/// aligns with the donor tangent, in the same half-plane as the donor.
+/// Otherwise the target is unfolded into the opposite half-plane.
+/// This does not pack, clamp or blend charts.
+///
+/// ```
+/// use sculta_core::{boundary::unfold_uvs, math::Vec3};
+/// let tri=[Vec3::ZERO, Vec3::X, Vec3::Y];
+/// let chart=[[0.,0.],[1.,0.],[0.,1.]];
+/// let wall=[Vec3::Z, Vec3::X, Vec3::ZERO];
+/// assert_eq!(unfold_uvs(&tri,&chart,[0,1],&wall,None).unwrap()[0],[0.,-1.]);
+/// assert_eq!(unfold_uvs(&tri,&chart,[0,1],&tri,Some(0)).unwrap(),chart);
+/// ```
+pub fn unfold_uvs(
+    donor: &[crate::math::Vec3],
+    chart: &[[f64; 2]],
+    [i, j]: [usize; 2],
+    target: &[crate::math::Vec3],
+    anchor: Option<usize>,
+) -> Option<Vec<[f64; 2]>> {
+    if donor.len() < 3
+        || chart.len() != donor.len()
+        || target.is_empty()
+        || donor.iter().chain(target).any(|p| !p.is_finite())
+        || chart.iter().flatten().any(|a| !a.is_finite())
+    {
+        return None;
+    }
+    let p = *donor.get(i)?;
+    let edge = *donor.get(j)? - p;
+    let length = edge.len();
+    if !length.is_finite() || length <= 0. {
+        return None;
+    }
+    let tangent = edge / length;
+    let mut height = 0.;
+    let mut support = None;
+    for (k, &point) in donor.iter().enumerate() {
+        if k == i || k == j {
+            continue;
+        }
+        let r = point - p;
+        let h = r.cross(tangent).len();
+        if h > height {
+            height = h;
+            support = Some((k, r.dot(tangent) / length));
+        }
+    }
+    let (k, t) = support?;
+    let [u, v] = chart[i];
+    let du = chart[j][0] - u;
+    let dv = chart[j][1] - v;
+    let su = chart[k][0] - u - t * du;
+    let sv = chart[k][1] - v - t * dv;
+    if !height.is_finite()
+        || !t.is_finite()
+        || (du * sv == dv * su && chart.iter().any(|q| *q != chart[i]))
+    {
+        return None;
+    }
+    let (origin, axis, sign) = if let Some(a) = anchor {
+        let at = *target.get(a)?;
+        let edge = target[(a + 1) % target.len()] - at;
+        let size = edge.len();
+        if size <= 0. || !size.is_finite() {
+            return None;
+        }
+        (at, edge / size, 1.)
+    } else {
+        (p, tangent, -1.)
+    };
+    target
+        .iter()
+        .map(|&q| {
+            let r = q - origin;
+            let x = r.dot(axis) / length;
+            let y = r.cross(axis).len() / height;
+            let uv = [u + x * du + sign * y * su, v + x * dv + sign * y * sv];
+            uv.iter().all(|z| z.is_finite()).then_some(uv)
+        })
+        .collect()
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
