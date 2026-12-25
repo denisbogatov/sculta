@@ -2081,6 +2081,53 @@ impl CornerTriangulator {
     }
 }
 
+/// Resolve draw triangles expressed in a flattened array of polygon
+/// corners. Triangle order is independent of polygon order. Each polygon
+/// must contribute exactly n-2 rows and own all three corners of each.
+pub fn triangle_owners(
+    sizes: &[u32],
+    corner_count: usize,
+    triangles: &[[u32; 3]],
+) -> Result<Vec<usize>, String> {
+    let count = sizes.iter().try_fold(0usize, |sum, &n| {
+        if n >= 3 {
+            sum.checked_add(n as usize)
+        } else {
+            None
+        }
+    });
+    if corner_count > u32::MAX as usize
+        || count != Some(corner_count)
+        || corner_count.checked_sub(sizes.len() * 2) != Some(triangles.len())
+    {
+        return Err("invalid polygon corner layout".into());
+    }
+    let owners: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &n)| std::iter::repeat_n(i, n as usize))
+        .collect();
+    let mut remaining: Vec<_> = sizes.iter().map(|n| n - 2).collect();
+    let mut result = Vec::with_capacity(triangles.len());
+    for &[a, b, c] in triangles {
+        let Some(&face) = owners.get(a as usize) else {
+            return Err("unknown triangle corner".into());
+        };
+        if a == b
+            || b == c
+            || c == a
+            || owners.get(b as usize) != Some(&face)
+            || owners.get(c as usize) != Some(&face)
+            || remaining[face] == 0
+        {
+            return Err("invalid triangle ownership".into());
+        }
+        remaining[face] -= 1;
+        result.push(face);
+    }
+    Ok(result)
+}
+
 /// Bind interleaved draw triangles to the original polygon corners.
 /// Return local indices per face in draw order without retriangulating.
 /// The input uses one position per corner, in polygon order.
@@ -2109,30 +2156,21 @@ pub fn draw_corner_order(
     {
         return Err("draw vertex does not match polygon corner".into());
     }
-    let mut owners = Vec::with_capacity(labels.len());
+    let rows = triangle_owners(sizes, labels.len(), triangles)?;
     let mut offsets = Vec::with_capacity(sizes.len());
-    for (i, &n) in sizes.iter().enumerate() {
-        if n < 3 {
-            return Err("incomplete polygon".into());
-        }
-        offsets.push(owners.len());
-        owners.resize(owners.len() + n as usize, i);
+    let mut count = 0;
+    for &n in sizes {
+        offsets.push(count);
+        count += n;
     }
     let mut out = vec![Vec::new(); sizes.len()];
-    for tri in triangles {
-        let i = *owners.get(tri[0] as usize).ok_or("invalid draw vertex")?;
+    for (tri, i) in triangles.iter().zip(rows) {
         for &v in tri {
-            if owners.get(v as usize) != Some(&i) {
-                return Err("triangle crosses face boundary".into());
-            }
-            out[i].push((v as usize - offsets[i]) as u32);
+            out[i].push(v - offsets[i]);
         }
     }
     let mut sides = HashSet::new();
     for (&n, row) in sizes.iter().zip(&out) {
-        if row.len() != 3 * (n as usize - 2) {
-            return Err("incomplete face triangulation".into());
-        }
         sides.clear();
         for t in row.chunks_exact(3) {
             for j in 0..3 {

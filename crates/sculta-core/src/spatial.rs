@@ -899,6 +899,55 @@ impl ContactBounds {
     }
 }
 
+/// Coordinate agreement for a pair of vertices with established identity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointAgreement {
+    Exact,
+    WithinTolerance,
+    Different,
+}
+
+impl ContactScale {
+    /// Compare known correspondences without searching for nearby vertices.
+    /// The caller sets an absolute error ceiling in the input length unit.
+    ///
+    /// ```
+    /// use sculta_core::{math::Vec3, spatial::{ContactScale,PointAgreement::*}};
+    /// let original=[Vec3::ZERO, Vec3::X, Vec3::Y];
+    /// let observed=[Vec3::Y, Vec3::X*1.000001, Vec3::Z];
+    /// let ids=[[2,0],[1,1],[0,2]];
+    /// assert_eq!(ContactScale::point_agreement(&original,&observed,&ids,5e-6).unwrap(),
+    ///     [Exact,WithinTolerance,Different]);
+    /// ```
+    pub fn point_agreement(
+        a: &[Vec3],
+        b: &[Vec3],
+        pairs: &[[usize; 2]],
+        ceiling: f64,
+    ) -> Result<Vec<PointAgreement>, String> {
+        if !ceiling.is_finite() || ceiling < 0. {
+            return Err("invalid distance ceiling".into());
+        }
+        let scale = Self::from_points(a.iter().copied(), b.iter().copied())?;
+        let limit = scale.gap.min(ceiling);
+        pairs
+            .iter()
+            .map(|&[i, j]| {
+                let (Some(p), Some(q)) = (a.get(i), b.get(j)) else {
+                    return Err("correspondence outside point arrays".into());
+                };
+                Ok(if p == q {
+                    PointAgreement::Exact
+                } else if (*p - *q).len() <= limit {
+                    PointAgreement::WithinTolerance
+                } else {
+                    PointAgreement::Different
+                })
+            })
+            .collect()
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
