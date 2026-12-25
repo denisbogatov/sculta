@@ -1795,6 +1795,90 @@ pub(crate) fn axes_by_span(bounds: Aabb) -> [usize; 3] {
     order
 }
 
+/// Two directed nearest-vertex queries across an axis-aligned mirror.
+/// Target indices refer to the unmodified input rows. The score is a
+/// vertex-set Hausdorff distance, not a topology or surface certificate.
+pub struct MirrorDistance {
+    pub left: Vec<(usize, f64)>,
+    pub right: Vec<(usize, f64)>,
+    pub maximum: f64,
+}
+
+impl MirrorDistance {
+    /// Distances in each direction and the maximum use caller units.
+    /// The callback may interrupt between bounded batches.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::MirrorDistance,math::Vec3};
+    /// let a=[Vec3::ZERO];
+    /// let b=[Vec3::X*2.,Vec3::X*3.];
+    /// let result=MirrorDistance::measure(&a,&b,0,1.,||false).unwrap();
+    /// assert_eq!(result.left,[(0,0.)]);
+    /// assert_eq!(result.right,[(0,0.),(0,1.)]);
+    /// assert_eq!(result.maximum,1.);
+    /// ```
+    pub fn measure(
+        left: &[Vec3],
+        right: &[Vec3],
+        axis: usize,
+        plane: f64,
+        mut stop: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
+        if axis >= 3 || !plane.is_finite() || left.is_empty() || right.is_empty() {
+            return Err("invalid mirror query".into());
+        }
+        let reflected = left
+            .iter()
+            .map(|p| {
+                let mut xyz = p.to_array();
+                xyz[axis] = 2. * plane - xyz[axis];
+                Vec3::from_array(xyz)
+            })
+            .collect::<Vec<_>>();
+        let mut maximum = 0_f64;
+        let mut directed = |source: &[Vec3], target: &[Vec3]| -> Result<_, String> {
+            let mut out = Vec::with_capacity(source.len());
+            for chunk in source.chunks(32) {
+                if stop() {
+                    return Err("cancelled".into());
+                }
+                for (id, sq) in nearest_points(chunk, target)? {
+                    let distance = sq.sqrt();
+                    maximum = maximum.max(distance);
+                    out.push((id, distance));
+                }
+            }
+            Ok(out)
+        };
+        Ok(Self {
+            left: directed(&reflected, right)?,
+            right: directed(right, &reflected)?,
+            maximum,
+        })
+    }
+}
+
+/// Minimum distance tolerance about a common plane for the lower
+/// limits of these envelopes along one axis.
+pub fn support_plane(boxes: &[Aabb], axis: usize) -> Result<(Vec<f64>, f64), String> {
+    if axis >= 3 || boxes.is_empty() {
+        return Err("invalid support plane".into());
+    }
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut heights = Vec::with_capacity(boxes.len());
+    for bb in boxes {
+        if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() {
+            return Err("invalid bounds".into());
+        }
+        let value = bb.min.to_array()[axis];
+        low = low.min(value);
+        high = high.max(value);
+        heights.push(value);
+    }
+    Ok((heights, high * 0.5 - low * 0.5))
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
