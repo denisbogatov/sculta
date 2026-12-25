@@ -1374,6 +1374,63 @@ impl FaceBand {
     }
 }
 
+/// For each outgoing target edge, return its unique directed source side.
+/// Both endpoints must lie within the per-axis tolerance of the closed
+/// segment, and advance along it. Ignore short, reversed and ambiguous
+/// segments. A diagonal created inside a polygon gets no edge data.
+///
+/// ```
+/// use sculta_core::{boundary::directed_subedges,math::Vec3};
+/// let tri=[Vec3::ZERO,Vec3::X,Vec3::Y];
+/// let cut=[Vec3::ZERO,Vec3::X*0.25,Vec3::Y];
+/// let map=directed_subedges(&tri,&cut,1e-8,0.).unwrap();
+/// assert_eq!(map,vec![Some(0),None,Some(2)]);
+/// let overlap=[Vec3::ZERO,Vec3::X,Vec3::X*0.5,Vec3::X*2.];
+/// let child=[Vec3::X*0.6,Vec3::X*0.8,Vec3::Y];
+/// assert_eq!(directed_subedges(&overlap,&child,1e-8,0.).unwrap()[0],None);
+/// ```
+pub fn directed_subedges(
+    source: &[crate::math::Vec3],
+    target: &[crate::math::Vec3],
+    tolerance: f64,
+    min_length: f64,
+) -> Result<Vec<Option<usize>>, String> {
+    use crate::quad_ring::edge_parameter;
+    if source.len() < 3
+        || target.len() < 3
+        || !tolerance.is_finite()
+        || tolerance < 0.
+        || !min_length.is_finite()
+        || min_length < 0.
+        || source.iter().chain(target).any(|p| !p.is_finite())
+    {
+        return Err("invalid subedge input".into());
+    }
+    let mut result = vec![None; target.len()];
+    let mut matched = vec![false; target.len()];
+    for (i, &a) in source.iter().enumerate() {
+        let b = source[(i + 1) % source.len()];
+        let delta = b - a;
+        if delta.len_sq() <= min_length * min_length {
+            continue;
+        }
+        let parameter = |p| {
+            let t = edge_parameter([a, b], p)?;
+            CornerField::close((p - a) - delta * t.clamp(0., 1.), tolerance).then_some(t)
+        };
+        let mut start = parameter(target[0]);
+        for (k, &p) in target.iter().cycle().skip(1).take(target.len()).enumerate() {
+            let end = parameter(p);
+            if matches!((start,end),(Some(u),Some(v)) if v>u) {
+                result[k] = (!matched[k]).then_some(i);
+                matched[k] = true;
+            }
+            start = end;
+        }
+    }
+    Ok(result)
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
