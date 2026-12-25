@@ -2155,3 +2155,79 @@ pub fn draw_corner_order(
     }
     Ok(out)
 }
+
+/// Group polygon soup by shared edges on a caller-specified XYZ and UV grid.
+/// Use uv::indexed_islands instead when vertex IDs and seam flags are known.
+/// This infers connectivity from samples alone, so overlapping copies with
+/// the same charts will join. The grid scale is cells per unit on each axis.
+/// Both endpoints must match, in either direction. No samples are modified.
+///
+/// ```
+/// use sculta_core::boundary::soup_charts;
+/// let xyz = [[0.,0.,0.], [1.,0.,0.], [0.,1.,0.],
+///            [0.,1.,0.], [1.,0.,0.], [1.,1.,0.]];
+/// let mut uv = xyz.map(|[x,y,_]| [x,y]);
+/// assert_eq!(soup_charts(&[3,3], &xyz, &uv, 100.).unwrap(), [vec![0,1]]);
+/// uv[3][0] = 0.02;
+/// assert_eq!(soup_charts(&[3,3], &xyz, &uv, 100.).unwrap().len(), 2);
+/// ```
+pub fn soup_charts(
+    sizes: &[u32],
+    positions: &[[f64; 3]],
+    uv: &[[f64; 2]],
+    scale: f64,
+) -> Result<Vec<Vec<usize>>, String> {
+    use std::collections::HashMap;
+    if positions.len() != uv.len() || !scale.is_finite() || scale <= 0.0 {
+        return Err("invalid corner streams or grid scale".into());
+    }
+    let cell = |x: f64| -> Result<i64, String> {
+        let product = scale * x;
+        if !product.is_finite() || product.abs() >= (1u64 << 52) as f64 {
+            return Err("sample outside grid".into());
+        }
+        // Compare the exact product to the midpoint, including a possible
+        // rounding error in the first multiplication.
+        let lower = product.floor();
+        let delta = scale.mul_add(x, -(lower + 0.5));
+        let base = lower as i64;
+        Ok(base + i64::from(delta > 0.0 || (delta == 0.0 && base & 1 != 0)))
+    };
+    let mut samples = HashMap::new();
+    let mut sides = HashMap::new();
+    let mut labels = Vec::with_capacity(uv.len());
+    for &size in sizes {
+        let width = size as usize;
+        let first = labels.len();
+        if width < 3 || width > uv.len() - first {
+            return Err("invalid face size".into());
+        }
+        for i in first..first + width {
+            let [x, y, z] = positions[i];
+            let [u, v] = uv[i];
+            let key = [cell(x)?, cell(y)?, cell(z)?, cell(u)?, cell(v)?];
+            let next = samples.len();
+            labels.push(*samples.entry(key).or_insert(next));
+        }
+        let mut previous = labels[first + width - 1];
+        for id in &mut labels[first..] {
+            let current = *id;
+            let pair = (previous.min(current), previous.max(current));
+            let next = sides.len();
+            *id = *sides.entry(pair).or_insert(next);
+            previous = current;
+        }
+    }
+    if labels.len() != uv.len() {
+        return Err("unassigned samples".into());
+    }
+    drop(samples);
+    let edge_count = sides.len();
+    drop(sides);
+    let mut rest = labels.as_slice();
+    vertex_face_groups(edge_count, sizes.iter().map(|&n| {
+        let (row, tail) = rest.split_at(n as usize);
+        rest = tail;
+        row
+    }))
+}
