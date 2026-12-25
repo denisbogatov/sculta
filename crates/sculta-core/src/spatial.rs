@@ -2483,6 +2483,180 @@ impl FaceAnchor {
     }
 }
 
+/// Evidence for an ordered face after an edit on another part of the mesh.
+#[derive(Debug, PartialEq)]
+pub enum FaceSupport {
+    Missing,
+    Retained(usize),
+    Expanded { face: usize, local: Vec3 },
+}
+
+// Count independent directions above a length tolerance. Orthogonalize
+// coordinate columns directly so thin features survive without squaring
+// the condition number in a covariance matrix.
+fn spans_plane(points: &[Vec3], tolerance: f64) -> Result<bool, String> {
+    if points.len() < 3 {
+        return Ok(false);
+    }
+    let mut rows: Vec<_> = points.iter().map(|&p| (p - points[0]).to_array()).collect();
+    for _ in 0..24 {
+        let mut converged = true;
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let (mut a, mut b, mut c) = (0., 0., 0.);
+            for row in &rows {
+                a += row[i] * row[i];
+                b += row[j] * row[j];
+                c += row[i] * row[j];
+            }
+            if !(a + b).is_finite() {
+                return Err("invalid support extent".into());
+            }
+            if c.abs() <= f64::EPSILON * 8. * a.sqrt() * b.sqrt() {
+                continue;
+            }
+            let diff = (b - a) * 0.5;
+            let t = c / (diff + diff.hypot(c).copysign(diff));
+            let cos = 1. / t.hypot(1.);
+            let sin = t * cos;
+            for row in &mut rows {
+                let (u, v) = (row[i], row[j]);
+                row[i] = u * cos - v * sin;
+                row[j] = u * sin + v * cos;
+            }
+            converged = false;
+        }
+        if converged {
+            return Ok((0..3)
+                .filter(|&i| rows.iter().map(|r| r[i] * r[i]).sum::<f64>().sqrt() > tolerance)
+                .count()
+                >= 2);
+        }
+    }
+    Err("unstable support rank".into())
+}
+
+impl FaceAnchor {
+    /// Preserve an exact directed loop even if the first corner has changed.
+    /// For an expanded support require three surviving noncollinear corners,
+    /// compatible normals and containment of the projected anchor. Ambiguous
+    /// matches are errors. No nearest-face fallback is performed.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::{FaceAnchor,FaceSupport},math::Vec3,mesh::PolyMesh};
+    /// let mut m=PolyMesh::new();
+    /// m.verts=vec![Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+    /// m.add_face([1,2,3,0],0,None);
+    /// let p=Vec3::new(0.75,0.25,0.);
+    /// let found=FaceAnchor::support(&m,&m.verts[..3],p,1e-6,0.99,1e-10).unwrap();
+    /// assert!(matches!(found,FaceSupport::Expanded{face:0,..}));
+    /// ```
+    pub fn support(
+        mesh: &crate::mesh::PolyMesh,
+        original: &[Vec3],
+        pivot: Vec3,
+        tolerance: f64,
+        alignment: f64,
+        minimum: f64,
+    ) -> Result<FaceSupport, String> {
+        use crate::quad_ring::PointFrame;
+        if original.len() < 3
+            || !pivot.is_finite()
+            || !(0. ..=1.).contains(&alignment)
+            || !minimum.is_finite()
+            || minimum <= 0.
+            || !tolerance.is_finite()
+            || tolerance < 0.
+            || !mesh.verts.iter().chain(original).all(|p| p.is_finite())
+            || mesh
+                .faces
+                .iter()
+                .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= mesh.verts.len()))
+        {
+            return Err("invalid support query".into());
+        }
+        let mut starts = mesh
+            .verts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p == original[0]);
+        if let Some((first, _)) = starts.next() {
+            if starts.next().is_none() {
+                let mut retained = None;
+                for (i, f) in mesh.faces.iter().enumerate() {
+                    if f.verts.len() != original.len() {
+                        continue;
+                    }
+                    let Some(k) = f.verts.iter().position(|&id| id == first) else {
+                        continue;
+                    };
+                    if f.verts
+                        .iter()
+                        .cycle()
+                        .skip(k)
+                        .zip(original)
+                        .all(|(&id, &p)| mesh.verts[id] == p)
+                        && retained.replace(i).is_some()
+                    {
+                        return Err("ambiguous retained support".into());
+                    }
+                }
+                if let Some(i) = retained {
+                    return Ok(FaceSupport::Retained(i));
+                }
+            }
+        }
+        let mut source = crate::mesh::PolyMesh::new();
+        source.verts = original.to_vec();
+        source.add_face(
+            (0..original.len()).collect::<smallvec::SmallVec<[usize; 4]>>(),
+            0,
+            None,
+        );
+        let old = Self::measure(&source, 0, minimum)?;
+        let normal = |frame: &Self| Vec3::from_array(frame.basis.map(|row| row[2]));
+        let mut result = FaceSupport::Missing;
+        for (i, f) in mesh.faces.iter().enumerate() {
+            if f.verts.len() <= original.len() {
+                continue;
+            }
+            let points: Vec<_> = f.verts.iter().map(|&v| mesh.verts[v]).collect();
+            let shared: Vec<_> = original
+                .iter()
+                .copied()
+                .zip(nearest_points(original, &points)?)
+                .filter_map(|(p, (_, d))| (d.sqrt() <= tolerance).then_some(p))
+                .collect();
+            if !spans_plane(&shared, tolerance)? {
+                continue;
+            }
+            let frame = Self::measure(mesh, i, minimum)?;
+            if normal(&old).dot(normal(&frame)) < alignment {
+                continue;
+            }
+            let plane = PointFrame::new(pivot, frame.basis)?;
+            let ring: Vec<_> = points
+                .iter()
+                .map(|&p| {
+                    let v = plane.local_point(p);
+                    (v.x, v.y)
+                })
+                .collect();
+            if !crate::sketch2d::point_in_loop_2d((0., 0.), &ring) {
+                continue;
+            }
+            if result != FaceSupport::Missing {
+                return Err("ambiguous expanded support".into());
+            }
+            let local = PointFrame::new(frame.origin, frame.basis)?.local_point(pivot);
+            if (frame.position(local)? - pivot).len() > tolerance {
+                return Err("support moved the anchor".into());
+            }
+            result = FaceSupport::Expanded { face: i, local };
+        }
+        Ok(result)
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
