@@ -1488,3 +1488,61 @@ pub fn landmark_strip(
         moved,
     })
 }
+
+/// Preview indexed translations in a placed mesh, returning the corresponding
+/// unplaced landmarks for replay. The columns of the orthonormal placement
+/// matrix are the local axes in mesh space. Only positions use the origin.
+/// The minimum distance applies to the strongest input before scaling.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, quad_ring::placed_landmarks, math::Vec3};
+/// let b = make_box(2., 4., 6., 1);
+/// let axes = [[0.,-1.,0.], [1.,0.,0.], [0.,0.,1.]];
+/// let shifts = [(4, Vec3::X * -0.5)];
+/// let (out, local) = placed_landmarks(&b, &shifts, b.verts[4], axes, 0.5, 0.01, 1e-6).unwrap();
+/// assert_eq!(out.points[4], b.verts[4] - Vec3::X * 0.25);
+/// assert_eq!(local, vec![[Vec3::ZERO, Vec3::Y * 0.25]]);
+/// ```
+pub fn placed_landmarks(
+    input: &PolyMesh,
+    shifts: &[(usize, Vec3)],
+    origin: Vec3,
+    placement: [[f64; 3]; 3],
+    strength: f64,
+    minimum: f64,
+    radius: f64,
+) -> Result<(StripGeometry, Vec<[Vec3; 2]>), String> {
+    let inverse: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| placement[j][i]));
+    for (i, &axis) in inverse.iter().enumerate() {
+        for (j, &other) in inverse.iter().enumerate() {
+            let dot = Vec3::from_array(axis).dot(Vec3::from_array(other));
+            if !dot.is_finite() || (dot - if i == j { 1. } else { 0. }).abs() > 1e-6 {
+                return Err("expected orthonormal placement axes".into());
+            }
+        }
+    }
+    if shifts.is_empty()
+        || !minimum.is_finite()
+        || minimum < 0.
+        || !shifts.iter().any(|(_, d)| d.len() >= minimum)
+    {
+        return Err("no displacement reaches the minimum distance".into());
+    }
+    let mut placed = Vec::with_capacity(shifts.len());
+    let mut local = Vec::with_capacity(shifts.len());
+    for &(id, delta) in shifts {
+        let &p = input.verts.get(id).ok_or("missing point index")?;
+        let anchor = (p - origin).mul_mat3(&inverse);
+        let offset = (delta * strength).mul_mat3(&inverse);
+        if !anchor.is_finite() || !offset.is_finite() {
+            return Err("nonfinite local landmark".into());
+        }
+        placed.push([p, delta]);
+        local.push([anchor, offset]);
+    }
+    let draft = landmark_strip(input, &placed, &[], None, [strength, 1.], radius)?;
+    if !draft.moved.iter().copied().eq(shifts.iter().map(|s| s.0)) {
+        return Err("placed landmark changed point index".into());
+    }
+    Ok((draft, local))
+}
