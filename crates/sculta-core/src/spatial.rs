@@ -3120,6 +3120,243 @@ pub fn corresponding_sources(
     translated_sources(source, target, old, new, 2. * epsilon).or_else(|| affine.then(identity))
 }
 
+/// Verify a width-only change to a centered rectangular band in XZ.
+/// Each of its four corners has an inner and outer pair at opposite
+/// Y levels. Width changes may alter every vertex, so require unchanged
+/// labels, starting corners and winding in addition to the metric checks.
+pub fn band_width_change(
+    before: &crate::mesh::PolyMesh,
+    after: &crate::mesh::PolyMesh,
+    epsilon: f64,
+) -> bool {
+    if !epsilon.is_finite()
+        || epsilon < 0.
+        || before.faces.len() != 16
+        || after.faces.len() != 16
+        || before.verts.len() != 16
+        || after.verts.len() != 16
+    {
+        return false;
+    }
+    if before
+        .faces
+        .iter()
+        .zip(&after.faces)
+        .any(|(a, b)| a.verts != b.verts || a.verts.len() != 4)
+    {
+        return false;
+    }
+    let levels = |mesh: &crate::mesh::PolyMesh, axis: usize| {
+        let mut values: Vec<_> = mesh
+            .verts
+            .iter()
+            .map(|p| p.to_array()[axis].abs())
+            .collect();
+        values.sort_by(f64::total_cmp);
+        values.dedup();
+        values
+    };
+    let x = levels(before, 0);
+    let z = levels(before, 2);
+    let y = levels(before, 1);
+    let width = levels(after, 0);
+    if x.len() != 2
+        || width.len() != 2
+        || z.len() != 2
+        || y.len() != 1
+        || !x
+            .iter()
+            .chain(&y)
+            .chain(&z)
+            .chain(&width)
+            .all(|&d| d.is_finite() && d > 0.)
+    {
+        return false;
+    }
+    let delta = width[0] - x[0];
+    let wall = z[1] - z[0];
+    if delta.abs() <= epsilon
+        || (width[1] - x[1] - delta).abs() > epsilon
+        || [x.as_slice(), width.as_slice()]
+            .iter()
+            .any(|r| (r[1] - r[0] - wall).abs() > epsilon)
+    {
+        return false;
+    }
+    let mut ids = [usize::MAX; 16];
+    for (i, (a, b)) in before.verts.iter().zip(&after.verts).enumerate() {
+        let ring = usize::from(a.x.abs() == x[1]);
+        if a.z.abs() != z[ring] || a.y != b.y || a.z != b.z || a.x.signum() * width[ring] != b.x {
+            return false;
+        }
+        let corner = match (a.x > 0., a.z > 0.) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        let offset = match (ring, a.y > 0.) {
+            (1, true) => 0,
+            (0, true) => 1,
+            (0, false) => 2,
+            _ => 3,
+        };
+        if std::mem::replace(&mut ids[4 * corner + offset], i) != usize::MAX {
+            return false;
+        }
+    }
+    let mut faces =
+        crate::mesh::DirectedFaceIndex::new(before.faces.iter().map(|f| f.verts.as_slice()));
+    for i in 0..16 {
+        let next = (i + 4) % 16;
+        let previous = |k: usize| (k & !3) + ((k + 3) % 4);
+        if faces
+            .take(&[ids[i], ids[next], ids[previous(next)], ids[previous(i)]])
+            .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extend unique point anchors along oriented polygon sides. Incomplete
+/// seeds may be supplemented by unique orthographic projections on the
+/// supplied grid. Never choose between conflicting complete bijections.
+///
+/// ```
+/// use sculta_core::spatial::deformed_sources;
+/// let p=[[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]];
+/// let q=[[2.,1.,0.],[0.,1.,0.],[0.,0.,0.],[2.,0.,0.]];
+/// let ring=&[&[0,1,2,3][..]];
+/// assert_eq!(deformed_sources(ring,ring,&p,&q,&[None,Some(3),Some(0),None],1e5),Some(vec![2,3,0,1]));
+/// ```
+pub fn deformed_sources(
+    old: &[&[usize]],
+    new: &[&[usize]],
+    src: &[[f32; 3]],
+    dst: &[[f32; 3]],
+    anchors: &[Option<usize>],
+    scale: f64,
+) -> Option<Vec<usize>> {
+    use crate::boundary::sides;
+    use std::collections::HashMap;
+    let n = src.len();
+    if n < 3
+        || dst.len() != n
+        || anchors.len() != n
+        || old.is_empty()
+        || old.len() != new.len()
+        || !scale.is_finite()
+        || scale <= 0.
+        || src
+            .iter()
+            .chain(dst)
+            .flatten()
+            .any(|&v| !v.is_finite() || (f64::from(v) * scale).abs() >= i64::MAX as f64)
+        || old
+            .iter()
+            .chain(new)
+            .any(|f| f.len() < 3 || f.iter().any(|&v| v >= n))
+    {
+        return None;
+    }
+    let mut donors = HashMap::new();
+    for &row in old {
+        for (i, key) in sides(row).enumerate() {
+            donors
+                .entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(Some((row, i)));
+        }
+    }
+    let mut incident = vec![Vec::new(); n];
+    for (index, &row) in new.iter().enumerate() {
+        for &v in row {
+            incident[v].push(index);
+        }
+    }
+    let extend = |mut map: Vec<Option<usize>>| -> Option<Vec<usize>> {
+        let mut taken = vec![false; n];
+        for &v in map.iter().flatten() {
+            if std::mem::replace(taken.get_mut(v)?, true) {
+                return None;
+            }
+        }
+        let mut work: Vec<_> = (0..new.len()).collect();
+        let mut done = vec![false; new.len()];
+        while let Some(i) = work.pop() {
+            if done[i] {
+                continue;
+            }
+            let row = new[i];
+            if row.iter().all(|&v| map[v].is_some()) {
+                done[i] = true;
+                continue;
+            }
+            let Some((start, (src, offset))) = sides(row)
+                .enumerate()
+                .find_map(|(j, (a, b))| Some((j, (*donors.get(&(map[a]?, map[b]?))?)?)))
+            else {
+                continue;
+            };
+            if row.len() != src.len() {
+                return None;
+            }
+            done[i] = true;
+            for (&to, &from) in row
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(row.len())
+                .zip(src.iter().cycle().skip(offset))
+            {
+                match map[to] {
+                    Some(v) if v != from => return None,
+                    Some(_) => continue,
+                    None if taken[from] => return None,
+                    None => {
+                        map[to] = Some(from);
+                        taken[from] = true;
+                        work.extend_from_slice(&incident[to]);
+                    }
+                }
+            }
+        }
+        verify_sources(old, new, map)
+    };
+    if let Some(full) = extend(anchors.to_vec()) {
+        return Some(full);
+    }
+    let mut answer = None;
+    for skip in 0..3 {
+        let project =
+            |p: &[f32; 3]| [1, 2].map(|d| (f64::from(p[(skip + d) % 3]) * scale).round() as i64);
+        let mut index = HashMap::new();
+        for (i, p) in src.iter().enumerate() {
+            index
+                .entry(project(p))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+        }
+        let seeds: Vec<_> = anchors
+            .iter()
+            .zip(dst)
+            .map(|(&v, p)| v.or_else(|| index.get(&project(p)).copied().flatten()))
+            .collect();
+        if seeds == anchors {
+            continue;
+        }
+        if let Some(full) = extend(seeds) {
+            if answer.as_ref().is_some_and(|prior| prior != &full) {
+                return None;
+            }
+            answer = Some(full);
+        }
+    }
+    answer
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
