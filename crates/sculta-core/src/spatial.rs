@@ -2002,6 +2002,121 @@ pub fn mirror_ring_difference<'a, 'b>(
     Ok(diff)
 }
 
+/// Measure whether multiple point sets have undergone a common translation.
+/// The first pair sets the centroid displacement. Compare each set in Z/Y/X
+/// order so vertex renumbering alone has no effect. Returns None on count
+/// changes. This is a conservative test when nearly equal rows cross in sort order.
+///
+/// ```
+/// use sculta_core::{spatial::translation_residual,math::Vec3};
+/// let a=[Vec3::ZERO,Vec3::Y];
+/// let b=[Vec3::Y+Vec3::X,Vec3::X];
+/// let result=translation_residual(&[(&a,&b)]).unwrap();
+/// assert_eq!(result,Some((Vec3::X,0.)));
+/// ```
+pub fn translation_residual(pairs: &[(&[Vec3], &[Vec3])]) -> Result<Option<(Vec3, f64)>, String> {
+    let &(a, b) = pairs.first().ok_or("missing point pairs")?;
+    for &(source, target) in pairs {
+        if source.is_empty()
+            || target.is_empty()
+            || source.iter().chain(target).any(|p| !p.is_finite())
+        {
+            return Err("invalid point sets".into());
+        }
+    }
+    if pairs.iter().any(|(s, t)| s.len() != t.len()) {
+        return Ok(None);
+    }
+    let centroid = |s: &[Vec3]| s.iter().copied().fold(Vec3::ZERO, |a, b| a + b) / (s.len() as f64);
+    let delta = centroid(b) - centroid(a);
+    if !delta.is_finite() {
+        return Err("translation overflow".into());
+    }
+
+    let mut max_error = 0f64;
+    for &(source, target) in pairs {
+        for (p, q) in sorted_zyx(source).into_iter().zip(sorted_zyx(target)) {
+            let residual = p + delta - q;
+            if !residual.is_finite() {
+                return Err("residual overflow".into());
+            }
+            for d in residual.to_array() {
+                max_error = max_error.max(d.abs());
+            }
+        }
+    }
+    Ok(Some((delta, max_error)))
+}
+
+fn sorted_zyx(points: &[Vec3]) -> Vec<Vec3> {
+    let mut v = points.to_vec();
+    v.sort_unstable_by(|a, b| [a.z, a.y, a.x].partial_cmp(&[b.z, b.y, b.x]).unwrap());
+    v
+}
+
+/// Estimate an axis-aligned reflection plane from off-plane samples.
+/// Start halfway between box centers, then take the median midpoint of
+/// nearest pairs within four tolerances. Require support from at least
+/// half the sampled points. Tolerance is [fraction of longest span, minimum, maximum]. This is directional and assumes aligned axes.
+///
+/// ```
+/// use sculta_core::{spatial::mirror_plane, math::Vec3};
+/// let a=[Vec3::ZERO,Vec3::Y];
+/// let b=[Vec3::X*4.,Vec3::X*4.+Vec3::Y];
+/// let (plane,_) = mirror_plane(&a,&b,0,[0.001,0.01,0.1],64,||false).unwrap().unwrap();
+/// assert_eq!(plane,2.);
+/// ```
+pub fn mirror_plane(
+    left: &[Vec3],
+    right: &[Vec3],
+    axis: usize,
+    tolerance: [f64; 3],
+    budget: usize,
+    mut stop: impl FnMut() -> bool,
+) -> Result<Option<(f64, f64)>, String> {
+    let [fraction, min, max] = tolerance;
+    if left.is_empty()
+        || right.is_empty()
+        || axis >= 3
+        || budget == 0
+        || tolerance.iter().any(|&v| !v.is_finite() || v < 0.)
+        || min > max
+    {
+        return Err("invalid mirror sampling".into());
+    }
+    let a = Envelope::measure(left.iter().copied())?;
+    let b = Envelope::measure(right.iter().copied())?;
+    let coord = |p: Vec3| p.to_array()[axis];
+    let center = coord(a.center) * 0.5 + coord(b.center) * 0.5;
+    let tol = (fraction * a.longest.max(b.longest)).clamp(min, max);
+    let sample: Vec<_> = sorted_zyx(left)
+        .into_iter()
+        .step_by(left.len().div_ceil(budget))
+        .filter(|&p| (coord(p) - center).abs() > tol)
+        .collect();
+    if sample.is_empty() {
+        return Ok(None);
+    }
+    let reflected = reflected_points(&sample, axis, center)?;
+    let mut planes = Vec::new();
+    for (src, query) in sample.chunks(32).zip(reflected.chunks(32)) {
+        if stop() {
+            return Err("cancelled".into());
+        }
+        for (&p, (j, d2)) in src.iter().zip(nearest_points(query, right)?) {
+            if d2.sqrt() <= 4. * tol {
+                planes.push(coord(p) * 0.5 + coord(right[j]) * 0.5);
+            }
+        }
+    }
+    if planes.len() * 2 < sample.len() {
+        return Ok(None);
+    }
+    planes.sort_unstable_by(f64::total_cmp);
+    let plane = planes[(planes.len() - 1) / 2] * 0.5 + planes[planes.len() / 2] * 0.5;
+    Ok(Some((plane, tol)))
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
