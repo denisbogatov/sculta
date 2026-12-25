@@ -183,6 +183,54 @@ pub fn check_corner_winding(
     Ok(())
 }
 
+/// Check actual f32 readback for contiguous sheets. Original coincident
+/// points on separate sheets are allowed. A new collision anywhere fails.
+///
+/// ```
+/// use sculta_core::quad_refine::check_packed_positions;
+/// let mut p = [[1., 0., 0.]; 2];
+/// let stored = [[1., -0., 0.]; 2];
+/// assert!(check_packed_positions(&p, &stored, &[1,1]).is_ok());
+/// assert!(check_packed_positions(&p, &stored, &[2]).is_err());
+/// p[1][0] += 1e-9;
+/// assert!(check_packed_positions(&p, &stored, &[1,1]).is_err());
+/// ```
+pub fn check_packed_positions(
+    exact: &[[f64; 3]],
+    actual: &[[f32; 3]],
+    sizes: &[usize],
+) -> Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+    if exact.is_empty() || exact.len() != actual.len() {
+        return Err("missing position readback".into());
+    }
+    let mut donors = HashMap::new();
+    let mut local = HashSet::new();
+    let mut start = 0;
+    for &count in sizes {
+        if count == 0 || count > exact.len() - start {
+            return Err("invalid sheet size".into());
+        }
+        local.clear();
+        for i in start..start + count {
+            let p = exact[i];
+            let q = actual[i];
+            if !q.iter().all(|v| v.is_finite()) || p.map(|x| x as f32) != q {
+                return Err("packed position differs from readback".into());
+            }
+            let key = q.map(|v| if v == 0. { 0 } else { v.to_bits() });
+            if !local.insert(key) || *donors.entry(key).or_insert(p) != p {
+                return Err("positions merged at stored precision".into());
+            }
+        }
+        start += count;
+    }
+    if start != exact.len() {
+        return Err("incomplete position readback".into());
+    }
+    Ok(())
+}
+
 impl PolyMesh {
     /// Split each convex planar quad into four, including on oriented open sheets.
     /// Input vertices keep their indices. Shared edge midpoints follow first use,
