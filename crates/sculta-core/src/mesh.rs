@@ -3441,7 +3441,7 @@ fn point_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -
 }
 
 mod polygon_cut;
-pub use polygon_cut::{PolygonCut, cut_polygon_path};
+pub use polygon_cut::{PolygonCut, PolygonPaths, cut_polygon_path};
 mod edge_collapse;
 pub use edge_collapse::{EdgeCollapse, EdgePlacement};
 

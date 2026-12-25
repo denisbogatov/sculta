@@ -2,12 +2,14 @@
 //! including when a later segment fails.
 
 use super::Vec3;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Polygon replacement and correspondence, suitable for a corner-domain gather.
 #[derive(Debug)]
 pub struct PolygonCut {
-    /// Input face indices in stroke order.
+    /// Zero-based path segment indices of new diagonals.
+    pub segments: Vec<usize>,
+    /// Original donor face of each new diagonal.
     pub donors: Vec<usize>,
     /// Uncut polygons, then two children per diagonal in stroke order.
     /// Indices refer to the output vertices in first-use order.
@@ -46,6 +48,11 @@ pub struct PolygonCut {
 /// assert_eq!(&cut.corners[16..], &[0,1,2,2,3,0,5,6,7,7,4,5]);
 /// assert_eq!(cut.path, [4,7,1]);
 /// assert!(cut_polygon_path(&points, &faces, &[0,3,7], 1e-8, 1e-6).is_err());
+/// let paths = sculta_core::mesh::PolygonPaths::new(points, faces, 1e-8, 1e-6).unwrap();
+/// let mixed = paths.cut(&[0,3,7]).unwrap();
+/// assert_eq!(mixed.segments, [0]);
+/// assert_eq!(mixed.faces.len(), 7);
+/// assert!(paths.cut(&[0,3,4]).is_err());
 /// ```
 pub fn cut_polygon_path(
     points: &[Vec3],
@@ -54,70 +61,120 @@ pub fn cut_polygon_path(
     planarity: f64,
     min_edge: f64,
 ) -> Result<PolygonCut, String> {
-    let n = points.len();
-    if path.len() < 2
-        || path.len() > n
-        || path.iter().any(|&v| v >= n)
-        || path.iter().collect::<HashSet<_>>().len() != path.len()
-        || !planarity.is_finite()
-        || planarity < 0.
-        || !min_edge.is_finite()
-        || min_edge < 0.
-        || points.iter().any(|v| !v.is_finite())
-    {
-        return Err("Invalid diagonal path, coordinates or tolerances".into());
+    let index = PolygonPaths::new(points.to_vec(), faces.to_vec(), planarity, min_edge)?;
+    let cut = index.cut(path)?;
+    if cut.segments.len() != path.len() - 1 {
+        return Err("A diagonal must have exactly one shared polygon".into());
     }
-    let next: HashMap<_, _> = path
-        .windows(2)
-        .enumerate()
-        .map(|(i, w)| (w[0], (w[1], i)))
-        .collect();
-    let mut donors = vec![usize::MAX; path.len() - 1];
-    let mut usage = vec![0usize; n];
-    let mut offsets = Vec::with_capacity(faces.len());
-    let mut count = 0;
-    for (i, face) in faces.iter().enumerate() {
-        offsets.push(count);
-        count += face.len();
-        let unique: HashSet<_> = face.iter().copied().collect();
-        if face.len() < 3 || unique.len() != face.len() || face.iter().any(|&v| v >= n) {
-            return Err("Invalid polygon indices".into());
+    Ok(cut)
+}
+
+/// Immutable geometry and incident polygons for repeated path queries.
+pub struct PolygonPaths {
+    points: Vec<Vec3>,
+    faces: Vec<Vec<usize>>,
+    incident: Vec<Vec<usize>>,
+    offsets: Vec<usize>,
+    planarity: f64,
+    min_edge: f64,
+}
+
+struct Diagonal {
+    donor: usize,
+    ring: Vec<usize>,
+    mid: usize,
+    normal: Vec3,
+}
+
+impl PolygonPaths {
+    /// Index a polygon soup once. Rejects loose vertices, invalid indices
+    /// and repeated corners. Both distances are in the input units.
+    pub fn new(
+        points: Vec<Vec3>,
+        faces: Vec<Vec<usize>>,
+        planarity: f64,
+        min_edge: f64,
+    ) -> Result<Self, String> {
+        if !planarity.is_finite()
+            || planarity < 0.
+            || !min_edge.is_finite()
+            || min_edge < 0.
+            || points.iter().any(|v| !v.is_finite())
+        {
+            return Err("Invalid coordinates or tolerances".into());
         }
-        for &v in face {
-            usage[v] += 1;
-            if let Some(&(b, k)) = next.get(&v) {
-                if unique.contains(&b) {
-                    if donors[k] != usize::MAX {
-                        return Err("A diagonal must have exactly one shared polygon".into());
-                    }
-                    donors[k] = i;
+        let mut incident = vec![vec![]; points.len()];
+        let mut offsets = Vec::with_capacity(faces.len());
+        let mut count = 0;
+        for (i, face) in faces.iter().enumerate() {
+            offsets.push(count);
+            count += face.len();
+            if face.len() < 3 {
+                return Err("Incomplete polygon".into());
+            }
+            for &v in face {
+                let rows = incident.get_mut(v).ok_or("Invalid polygon index")?;
+                if rows.last() == Some(&i) {
+                    return Err("Repeated polygon corner".into());
                 }
+                rows.push(i);
             }
         }
+        if incident.iter().any(Vec::is_empty) {
+            return Err("Loose vertex in polygon mesh".into());
+        }
+        Ok(Self {
+            points,
+            faces,
+            incident,
+            offsets,
+            planarity,
+            min_edge,
+        })
     }
-    let removed: HashSet<_> = donors.iter().copied().collect();
-    if removed.contains(&usize::MAX) || removed.len() != donors.len() || usage.contains(&0) {
-        return Err(
-            "Cross each panel once along a diagonal on a mesh without loose vertices".into(),
-        );
-    }
-    let mut children = Vec::new();
-    for (&i, w) in donors.iter().zip(path.windows(2)) {
-        let face = &faces[i];
+
+    fn segment(&self, a: usize, b: usize) -> Result<Option<Diagonal>, String> {
+        if a == b || b >= self.points.len() {
+            return Err("Invalid segment".into());
+        }
+        let mut shared = None;
+        let mut edge = false;
+        for &i in self.incident.get(a).ok_or("Invalid path vertex")? {
+            let face = &self.faces[i];
+            let Some(end) = face.iter().position(|&id| id == b) else {
+                continue;
+            };
+            let start = face.iter().position(|&v| v == a).unwrap();
+            let mid = (end + face.len() - start) % face.len();
+            if mid == 1 || mid + 1 == face.len() {
+                edge = true;
+            } else if shared.replace((i, start, mid)).is_some() {
+                return Err("Ambiguous diagonal".into());
+            }
+        }
+        if edge && shared.is_none() {
+            return Ok(None);
+        }
+        let (i, start, mid) = shared
+            .filter(|_| !edge)
+            .ok_or("Expected one shared polygon")?;
+        let face = &self.faces[i];
         let m = face.len();
-        let start = face.iter().position(|&v| v == w[0]).unwrap();
-        let mid = (face.iter().position(|&v| v == w[1]).unwrap() + m - start) % m;
+        let Self {
+            points,
+            planarity,
+            min_edge,
+            ..
+        } = self;
+        let (planarity, min_edge) = (*planarity, *min_edge);
         if !(2..=3).contains(&mid)
             || !(2..=3).contains(&(m - mid))
-            || face.iter().any(|&v| usage[v] < 2)
+            || face.iter().any(|&v| self.incident[v].len() < 2)
         {
             return Err("Choose an anchored diagonal producing only triangles and quads".into());
         }
         let ring: Vec<_> = (0..m).map(|j| (start + j) % m).collect();
-        let p: Vec<_> = ring
-            .iter()
-            .map(|&j| points[face[j]] - points[w[0]])
-            .collect();
+        let p: Vec<_> = ring.iter().map(|&j| points[face[j]] - points[a]).collect();
         let normal = (0..m).fold(Vec3::ZERO, |a, j| a + p[j].cross(p[(j + 1) % m]));
         let area = normal.len();
         if !area.is_finite()
@@ -139,45 +196,150 @@ pub fn cut_polygon_path(
                 }
             }
         }
-        children.push((i, ring[..=mid].to_vec()));
-        children.push((i, ring[mid..].iter().copied().chain([start]).collect()));
+
+        Ok(Some(Diagonal {
+            donor: i,
+            ring,
+            mid,
+            normal: normal / area,
+        }))
     }
-    let mut out = PolygonCut {
-        donors,
-        faces: vec![],
-        parents: vec![],
-        corners: vec![],
-        diagonals: vec![],
-        vertices: vec![usize::MAX; n],
-        points: Vec::with_capacity(n),
-        outputs: vec![Vec::new(); faces.len()],
-        children: vec![],
-        path: vec![],
-    };
-    let kept = faces
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !removed.contains(i))
-        .map(|(i, f)| (i, (0..f.len()).collect::<Vec<_>>()));
-    for (i, row) in kept.chain(children) {
-        out.parents.push(i);
-        let mut polygon = Vec::with_capacity(row.len());
-        for j in row {
-            let v = faces[i][j];
-            if out.vertices[v] == usize::MAX {
-                out.vertices[v] = out.points.len();
-                out.points.push(points[v]);
+
+    fn trace(&self, path: &[usize]) -> Result<Vec<(usize, Diagonal)>, String> {
+        if path.len() < 2
+            || path.len() > self.points.len()
+            || path.iter().collect::<HashSet<_>>().len() != path.len()
+        {
+            return Err("Choose distinct path vertices".into());
+        }
+        let mut used = HashSet::new();
+        let mut trace = Vec::new();
+        for (k, w) in path.windows(2).enumerate() {
+            if let Some(diagonal) = self.segment(w[0], w[1])? {
+                if !used.insert(diagonal.donor) {
+                    return Err("Cross each panel only once".into());
+                }
+                trace.push((k, diagonal));
             }
-            polygon.push(out.vertices[v]);
-            out.corners.push(offsets[i] + j);
         }
-        if removed.contains(&i) {
-            out.children.push(out.faces.len());
-            out.diagonals.push(out.corners.len() - 1);
-        }
-        out.outputs[i].push(out.faces.len());
-        out.faces.push(polygon);
+        Ok(trace)
     }
-    out.path = path.iter().map(|&v| out.vertices[v]).collect();
-    Ok(out)
+
+    /// Indices of segments that require a split. An empty result means
+    /// every segment already follows a polygon boundary.
+    pub fn splits(&self, path: &[usize]) -> Result<Vec<usize>, String> {
+        Ok(self.trace(path)?.into_iter().map(|(i, _)| i).collect())
+    }
+
+    /// Smallest angle in radians between a ray and incident edges.
+    pub fn nearest_edge(&self, from: usize, to: usize) -> Option<(usize, f64)> {
+        let center = *self.points.get(from)?;
+        let ray = *self.points.get(to)? - center;
+        if ray.len_sq() == 0. {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for &i in &self.incident[from] {
+            let f = &self.faces[i];
+            let j = f.iter().position(|&v| v == from)?;
+            for id in [f[(j + 1) % f.len()], f[(j + f.len() - 1) % f.len()]] {
+                let side = self.points[id] - center;
+                let angle = ray.cross(side).len().atan2(ray.dot(side));
+                if side.len_sq() > 0.
+                    && angle.is_finite()
+                    && best.is_none_or(|(v, a)| angle < a || (angle == a && id < v))
+                {
+                    best = Some((id, angle));
+                }
+            }
+        }
+        best
+    }
+
+    /// Unsigned turn in radians after projecting the incoming segment
+    /// into the donor plane of the outgoing diagonal.
+    pub fn turn(&self, prev: usize, at: usize, next: usize) -> Option<f64> {
+        let n = self.segment(at, next).ok()??.normal;
+        let incoming = self.points[at] - *self.points.get(prev)?;
+        let out = self.points[next] - self.points[at];
+        let forward = incoming - n * incoming.dot(n);
+        let angle = forward.cross(out).len().atan2(forward.dot(out));
+        (angle.is_finite() && forward.len_sq() > 1e-12 && out.len_sq() > 1e-12).then_some(angle)
+    }
+
+    /// Plan the entire stroke atomically. Existing boundary segments
+    /// keep their endpoints and do not split a donor. At least one new
+    /// diagonal is required.
+    pub fn cut(&self, path: &[usize]) -> Result<PolygonCut, String> {
+        let Self {
+            points,
+            faces,
+            offsets,
+            ..
+        } = self;
+        let n = points.len();
+        let trace = self.trace(path)?;
+        if trace.is_empty() {
+            return Err("Path follows existing edges".into());
+        }
+        let mut children = Vec::new();
+        let mut donors = Vec::new();
+        let mut segments = Vec::new();
+        for (
+            k,
+            Diagonal {
+                donor: i,
+                ring,
+                mid,
+                ..
+            },
+        ) in trace
+        {
+            donors.push(i);
+            segments.push(k);
+            let start = ring[0];
+            children.push((i, ring[..=mid].to_vec()));
+            children.push((i, ring[mid..].iter().copied().chain([start]).collect()));
+        }
+        let removed: HashSet<_> = donors.iter().copied().collect();
+        let mut out = PolygonCut {
+            segments,
+            donors,
+            faces: vec![],
+            parents: vec![],
+            corners: vec![],
+            diagonals: vec![],
+            vertices: vec![usize::MAX; n],
+            points: Vec::with_capacity(n),
+            outputs: vec![Vec::new(); faces.len()],
+            children: vec![],
+            path: vec![],
+        };
+        let kept = faces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !removed.contains(i))
+            .map(|(i, f)| (i, (0..f.len()).collect::<Vec<_>>()));
+        for (i, row) in kept.chain(children) {
+            out.parents.push(i);
+            let mut polygon = Vec::with_capacity(row.len());
+            for j in row {
+                let v = faces[i][j];
+                if out.vertices[v] == usize::MAX {
+                    out.vertices[v] = out.points.len();
+                    out.points.push(points[v]);
+                }
+                polygon.push(out.vertices[v]);
+                out.corners.push(offsets[i] + j);
+            }
+            if removed.contains(&i) {
+                out.children.push(out.faces.len());
+                out.diagonals.push(out.corners.len() - 1);
+            }
+            out.outputs[i].push(out.faces.len());
+            out.faces.push(polygon);
+        }
+        out.path = path.iter().map(|&v| out.vertices[v]).collect();
+        Ok(out)
+    }
 }
