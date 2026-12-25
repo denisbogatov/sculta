@@ -231,6 +231,79 @@ pub fn check_packed_positions(
     Ok(())
 }
 
+/// Check flat shading on a nonplanar sheet after refinement. Planar
+/// parents retain the stricter donor and packing policy. For a warped
+/// patch all sixteen child normals must be derived from the packed
+/// children, and the source must have had only derived flat normals.
+/// The caller separately verifies position readback and triangle winding.
+pub fn sheet_corner_normals(
+    parent: [crate::math::Vec3; 4],
+    exact: &[crate::math::Vec3; 16],
+    generated: &[crate::math::Vec3; 16],
+    donors: &[crate::math::Vec3; 4],
+    independent: bool,
+) -> Result<([[f32; 3]; 16], Option<QuadPacking>), String> {
+    use crate::math::Vec3;
+    let mut face = PolyMesh::new();
+    face.verts = parent.to_vec();
+    face.add_face([0, 1, 2, 3], 0, None);
+    if crate::quad_ring::planar_convex_quad(&face, 0) {
+        let report = check_quad_packing(parent, exact, generated, donors, independent)?;
+        return Ok((
+            std::array::from_fn(|i| donors[i / 4].to_f32_array()),
+            report,
+        ));
+    }
+    let n = face.face_normal(0);
+    if !projected_turns(&face, 0, n) || donors.iter().any(|d| d.to_f32_array() != n.to_f32_array())
+    {
+        return Err("expected a convex projection and derived flat normals".into());
+    }
+    let center = face.face_centroid(0);
+    let mut result = [[0.; 3]; 16];
+    for i in 0..4 {
+        let a = parent[i];
+        let expected = [
+            a,
+            (a + parent[(i + 1) % 4]) * 0.5,
+            center,
+            (a + parent[(i + 3) % 4]) * 0.5,
+        ];
+        for (k, p) in expected.iter().enumerate() {
+            let q = exact[4 * i + k];
+            let stored = Vec3::from_array(q.to_f32_array().map(f64::from));
+            if !q.is_finite()
+                || !stored.is_finite()
+                || q.to_array() != p.to_array()
+                || (stored - q).len() > 5e-7
+            {
+                return Err("invalid sheet child sample".into());
+            }
+            face.verts[k] = stored;
+        }
+        let child = face.face_normal(0);
+        if child.dot(n) <= 0. || !projected_turns(&face, 0, n) {
+            return Err("folded sheet child".into());
+        }
+        for k in 4 * i..4 * i + 4 {
+            result[k] = child.to_f32_array();
+            if generated[k].to_f32_array() != result[k] {
+                return Err("unexpected sheet shading".into());
+            }
+        }
+    }
+    Ok((result, None))
+}
+
+fn projected_turns(mesh: &PolyMesh, id: usize, n: crate::math::Vec3) -> bool {
+    let point = |k: usize| mesh.verts[mesh.faces[id].verts[k % 4]];
+    (0..4).all(|k| {
+        let a = point(k);
+        let turn = (point(k + 1) - a).cross(point(k + 2) - a).dot(n);
+        turn.is_finite() && turn > 1e-12
+    })
+}
+
 impl PolyMesh {
     /// Split each convex planar quad into four, including on oriented open sheets.
     /// Input vertices keep their indices. Shared edge midpoints follow first use,
@@ -238,6 +311,46 @@ impl PolyMesh {
     /// of face f and retains its lineage, tags, material and surface.
     /// Does not check input self-intersections.
     pub fn subdivide_quads(&self, op_id: u32) -> Result<Self, String> {
+        self.refine_quad_faces(op_id, false)
+    }
+
+    /// Divide open quad sheets at half-edge and face-center samples. Allow
+    /// nonplanar corners only for untrimmed polygons whose four turns have
+    /// the same orientation in the parent normal projection. A bilinear
+    /// patch conserves projected area, not the sum of child area magnitudes.
+    ///
+    /// ```
+    /// use sculta_core::{PolyMesh, math::Vec3};
+    /// let mut m = PolyMesh::new();
+    /// m.verts = vec![Vec3::ZERO, Vec3::X, Vec3::new(1.,1.,0.2), Vec3::Y];
+    /// m.add_face([0,1,2,3], 0, None);
+    /// assert!(m.subdivide_quads(1).is_err());
+    /// let out = m.subdivide_quad_sheet(1).unwrap();
+    /// assert_eq!(out.faces.len(), 4);
+    /// assert_eq!(out.verts[8].to_array(), [0.5,0.5,0.05]);
+    /// let points = std::array::from_fn(|i| out.verts[out.faces[i/4].verts[i%4]]);
+    /// let mut packed = out.clone();
+    /// for p in &mut packed.verts {
+    ///     *p = Vec3::from_array(p.to_f32_array().map(f64::from));
+    /// }
+    /// let normals = std::array::from_fn(|i| packed.face_normal(i/4));
+    /// let verify = |d| sculta_core::quad_refine::sheet_corner_normals(
+    ///     std::array::from_fn(|i| m.verts[i]), &points, &normals, &[d;4], true);
+    /// assert!(verify(m.face_normal(0)).is_ok());
+    /// assert!(verify(Vec3::Z).is_err());
+    /// ```
+    pub fn subdivide_quad_sheet(&self, op_id: u32) -> Result<Self, String> {
+        let groups = crate::boundary::vertex_face_groups(
+            self.verts.len(),
+            self.faces.iter().map(|f| f.verts.as_slice()),
+        )?;
+        if groups.len() != 1 || self.build_adjacency().surface_report()?.boundary_edges == 0 {
+            return Err("expected an open sheet".into());
+        }
+        self.refine_quad_faces(op_id, true)
+    }
+
+    fn refine_quad_faces(&self, op_id: u32, sheet: bool) -> Result<Self, String> {
         if self.faces.iter().any(|f| f.verts.len() != 4) {
             return Err("Expected quad faces".into());
         }
@@ -248,7 +361,12 @@ impl PolyMesh {
         let mut out = self.bisect_edges(&edges)?;
         let rings = std::mem::take(&mut out.faces);
         for (fi, ring) in rings.iter().enumerate() {
-            if !crate::quad_ring::planar_convex_quad(self, fi) {
+            let warped = !crate::quad_ring::planar_convex_quad(self, fi);
+            if warped
+                && (!sheet
+                    || self.faces[fi].surface.is_some()
+                    || !projected_turns(self, fi, self.face_normal(fi)))
+            {
                 return Err("Expected planar convex quads".into());
             }
             let face = &self.faces[fi];
@@ -286,10 +404,18 @@ impl PolyMesh {
                 }
                 let index = out.faces.len();
                 out.faces.push(child);
-                if out.face_normal(index).dot(normal) < 1.0 - 1e-9 {
+                let alignment = out.face_normal(index).dot(normal);
+                if !alignment.is_finite()
+                    || (warped && !projected_turns(&out, index, normal))
+                    || (if warped {
+                        alignment <= 0.
+                    } else {
+                        alignment < 1.0 - 1e-9
+                    })
+                {
                     return Err("Child changed orientation".into());
                 }
-                total += out.face_area(index);
+                total += out.face_area(index) * if warped { alignment } else { 1.0 };
             }
             if !total.is_finite() || (area - total).abs() > 1e-9 * area {
                 return Err("Inconsistent child areas".into());
