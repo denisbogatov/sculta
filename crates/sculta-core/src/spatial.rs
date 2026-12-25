@@ -1430,7 +1430,7 @@ impl TriangleQuery {
     /// let (a,_)=TriangleQuery::build([tri;80].into_iter(),&[]).unwrap();
     /// let (b,status)=TriangleQuery::build([tri.map(|p|p+Vec3::Z);80].into_iter(),&[&a]).unwrap();
     /// assert_eq!(status,IndexChange::Refit);
-    /// assert_eq!(b.project(Vec3::ZERO).unwrap().1,Vec3::Z);
+    /// assert_eq!(b.project(Vec3::ZERO),Some((0,Vec3::Z)));
     /// ```
     pub fn build(
         rows: impl ExactSizeIterator<Item = [Vec3; 3]>,
@@ -1530,12 +1530,12 @@ impl TriangleQuery {
         ))
     }
 
-    /// Return the source row and nearest surface point.
+    /// Return the source row and nearest surface point. Exact ties prefer the first input row.
     pub fn project(&self, p: Vec3) -> Option<(usize, Vec3)> {
         if !p.is_finite() {
             return None;
         }
-        let i = self.tree.nearest_tri(&self.tris, p)?;
+        let i = self.tree.nearest_row(&self.tris, p, true)?;
         let [a, b, c] = self.tris[i].v;
         let hit = closest_pt_on_tri(p, a, b, c);
         hit.is_finite().then_some((i, hit))
@@ -1667,17 +1667,23 @@ impl SpatialBvh {
 
     /// Index of the triangle of `tris` nearest to point `p`.
     fn nearest_tri(&self, tris: &[FastTri], p: Vec3) -> Option<usize> {
+        self.nearest_row(tris, p, false)
+    }
+
+    fn nearest_row(&self, tris: &[FastTri], p: Vec3, ordered: bool) -> Option<usize> {
         let pbb = Aabb { min: p, max: p };
         let mut best_d2 = f64::INFINITY;
         let mut best = None;
-        self.0.traverse_closest(&pbb, &mut best_d2, false, |leaf, cur| {
+        self.0.traverse_closest(&pbb, &mut best_d2, ordered, |leaf, cur| {
             for &ti in leaf {
                 let t = &tris[ti as usize];
-                if aabb_dist_sq(&pbb, &t.aabb) >= *cur {
+                let bound = aabb_dist_sq(&pbb, &t.aabb);
+                if bound > *cur || (!ordered && bound == *cur) {
                     continue;
                 }
                 let d2 = (closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]) - p).len_sq();
-                if d2 < *cur {
+                let earlier = ordered && d2 == *cur && best.is_some_and(|id| (ti as usize) < id);
+                if d2 < *cur || earlier {
                     *cur = d2;
                     best = Some(ti as usize);
                 }
