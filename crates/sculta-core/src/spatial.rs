@@ -2372,6 +2372,117 @@ pub fn signed_axes(points: &[Vec3], axes: [i8; 3]) -> Result<Vec<Vec3>, String> 
         .collect()
 }
 
+impl Envelope {
+    /// Re-express a unit-box coordinate in a signed axis frame.
+    /// A negative axis maps t to 1-t, retaining the zero-to-one domain.
+    pub fn oriented_anchor(
+        &self,
+        local: Vec3,
+        axes: [i8; 3],
+        flat: Option<Vec3>,
+    ) -> Result<Vec3, String> {
+        let mut fractions = signed_axes(&[local], axes)?[0].to_array();
+        for (f, axis) in fractions.iter_mut().zip(axes) {
+            if axis < 0 {
+                *f += 1.;
+            }
+        }
+        self.point_at(Vec3::from_array(fractions), flat)
+    }
+    /// Resolve a fractional anchor, optionally retaining an existing coordinate
+    /// on each zero-width axis. Fractions outside [0,1] extrapolate.
+    pub fn point_at(&self, fractions: Vec3, flat: Option<Vec3>) -> Result<Vec3, String> {
+        if !fractions.is_finite() || flat.is_some_and(|p| !p.is_finite()) {
+            return Err("invalid anchor".into());
+        }
+        let p = Vec3::from_array(std::array::from_fn(|i| {
+            let extent = self.size.to_array()[i];
+            if extent == 0. {
+                if let Some(previous) = flat {
+                    return previous.to_array()[i];
+                }
+            }
+            self.bounds.min.to_array()[i] + extent * fractions.to_array()[i]
+        }));
+        if !p.is_finite() {
+            return Err("anchor overflow".into());
+        }
+        Ok(p)
+    }
+}
+
+/// Ordered polygon frame, with Z along the area vector and X along the
+/// first edge projected into the face plane. Origin is the vertex mean.
+pub struct FaceAnchor {
+    pub origin: Vec3,
+    pub basis: [[f64; 3]; 3],
+}
+
+impl FaceAnchor {
+    /// ```
+    /// use sculta_core::{spatial::FaceAnchor,math::Vec3,mesh::PolyMesh};
+    /// let mut mesh=PolyMesh::new();
+    /// mesh.verts=vec![Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+    /// mesh.add_face([0,1,2,3],0,None);
+    /// let face=FaceAnchor::measure(&mesh,0,1e-10).unwrap();
+    /// assert_eq!(face.position(Vec3::Z).unwrap(), Vec3::new(0.5,0.5,1.));
+    /// ```
+    pub fn measure(
+        mesh: &crate::mesh::PolyMesh,
+        index: usize,
+        minimum: f64,
+    ) -> Result<Self, String> {
+        let row = &mesh.faces.get(index).ok_or("missing polygon")?.verts;
+        if !minimum.is_finite()
+            || minimum <= 0.
+            || row.len() < 3
+            || row.iter().any(|&v| v >= mesh.verts.len())
+        {
+            return Err("invalid polygon frame".into());
+        }
+        let unit = |v: Vec3| -> Result<Vec3, String> {
+            let length = v.len();
+            if !length.is_finite() || length < minimum {
+                return Err("degenerate polygon frame".into());
+            }
+            Ok(v / length)
+        };
+        let area =
+            crate::boundary::polygon_vector(row.iter().map(|&v| mesh.verts[v].to_array()), true);
+        let z = unit(Vec3::from_array(area))?;
+        let y = unit(z.cross(mesh.verts[row[1]] - mesh.verts[row[0]]))?;
+        let x = y.cross(z);
+        let basis = std::array::from_fn(|i| [x.to_array()[i], y.to_array()[i], z.to_array()[i]]);
+        let origin = mesh.face_centroid(index);
+        if !origin.is_finite() {
+            return Err("invalid face center".into());
+        }
+        Ok(Self { origin, basis })
+    }
+    pub fn position(&self, local: Vec3) -> Result<Vec3, String> {
+        let point = crate::quad_ring::PointFrame::new(self.origin, self.basis)?.placed_point(local);
+        if !point.is_finite() {
+            return Err("nonfinite anchor".into());
+        }
+        Ok(point)
+    }
+    /// Clamp to the host bounds then pick the nearest vertex-mean face center.
+    /// Ties prefer the first input face. This is not a surface projection.
+    pub fn nearest(mesh: &crate::mesh::PolyMesh, point: Vec3, floor: f64) -> Result<usize, String> {
+        let bounds = Envelope::measure(mesh.verts.iter().copied())?;
+        let local = bounds.unit_points(&[point], floor, true)?[0];
+        let target = bounds.point_at(local, None)?;
+        let mut centers = Vec::with_capacity(mesh.faces.len());
+        for (i, f) in mesh.faces.iter().enumerate() {
+            if f.verts.len() < 3 || f.verts.iter().any(|&v| v >= mesh.verts.len()) {
+                return Err("invalid polygon".into());
+            }
+            centers.push(mesh.face_centroid(i));
+        }
+        Ok(nearest_points(&[target], &centers)?[0].0)
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
