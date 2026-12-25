@@ -2417,3 +2417,120 @@ impl DirectedEdge {
         Ok((length, Some(angle.copysign(direction))))
     }
 }
+
+use crate::math::Vec3 as BoundaryPoint;
+
+/// Polygon frame before any display split. The center is the arithmetic
+/// vertex mean, not the area centroid. Magnitude is twice projected area.
+#[derive(Clone, Copy, Debug)]
+pub struct PolygonFrame {
+    pub center: BoundaryPoint,
+    pub normal: BoundaryPoint,
+    pub magnitude: f64,
+}
+
+impl PolygonFrame {
+    /// Use local coordinates for small loops far from the origin. A zero
+    /// area loop keeps a zero normal so inspection can diagnose it.
+    pub fn measure(points: &[[f64; 3]], local: bool, floor: f64) -> Result<Self, String> {
+        if points.len() < 3 || !floor.is_finite() || floor <= 0. {
+            return Err("invalid polygon frame".into());
+        }
+        let sum = points.iter().fold(BoundaryPoint::ZERO, |s, &p| {
+            s + BoundaryPoint::from_array(p)
+        });
+        let vector = BoundaryPoint::from_array(polygon_vector(points.iter().copied(), local));
+        let magnitude = vector.len();
+        if !sum.is_finite() || !magnitude.is_finite() {
+            return Err("nonfinite polygon frame".into());
+        }
+        Ok(Self {
+            center: sum / points.len() as f64,
+            normal: vector / magnitude.max(floor),
+            magnitude,
+        })
+    }
+
+    /// Orientation relative to a ray, including perpendicular and degenerate cases.
+    pub fn facing(&self, ray: BoundaryPoint) -> i8 {
+        if self.normal.dot(ray) > 0. { -1 } else { 1 }
+    }
+
+    /// Maximum absolute distance to the plane through the vertex mean.
+    pub fn deviation(&self, points: &[[f64; 3]]) -> f64 {
+        points
+            .iter()
+            .map(|&p| {
+                (BoundaryPoint::from_array(p) - self.center)
+                    .dot(self.normal)
+                    .abs()
+            })
+            .fold(0., f64::max)
+    }
+
+    /// Minimum signed turn relative to this frame, including the closing
+    /// corner. Returns zero for edges shorter than the supplied threshold.
+    pub fn minimum_turn(&self, points: &[[f64; 3]], min_edge: f64) -> f64 {
+        let n = points.len();
+        if n < 3 {
+            return 0.;
+        }
+        let edge = |i| BoundaryPoint::from_array(difference(points[(i + 1) % n], points[i]));
+        let last = edge(n - 1);
+        if last.len() == 0. {
+            return 0.;
+        }
+        let mut previous = last / last.len();
+        let mut minimum = 1_f64;
+        for i in 0..n {
+            let next = edge(i);
+            let length = next.len();
+            if length < min_edge || length == 0. {
+                return 0.;
+            }
+            let direction = next / length;
+            minimum = minimum.min(previous.cross(direction).dot(self.normal));
+            previous = direction;
+        }
+        minimum
+    }
+}
+
+/// Angle in radians between the two displayed triangles. Keep the supplied
+/// split, including its traversal. A reversed triangle must remain visible
+/// to the caller as a fold. The index pair is local to the original quad.
+///
+/// ```
+/// use sculta_core::boundary::{PolygonFrame, quad_fold};
+/// let q = [[0.,0.,0.],[2.,0.,0.],[2.,1.,1.],[0.,1.,0.]];
+/// let f = PolygonFrame::measure(&q, true, 1e-14).unwrap();
+/// assert!(f.deviation(&q) > 0. && f.minimum_turn(&q, 0.) > 0.);
+/// let (edge, a) = quad_fold(&q, [[0,1,2],[2,3,0]]).unwrap();
+/// assert_eq!(edge, [0,2]);
+/// let (_, b) = quad_fold(&q, [[0,1,3],[3,1,2]]).unwrap();
+/// assert!((a-b).abs() > 0.01);
+/// assert!(quad_fold(&q, [[0,1,2],[0,2,1]]).is_err());
+/// ```
+pub fn quad_fold(
+    points: &[[f64; 3]; 4],
+    pair: [[usize; 3]; 2],
+) -> Result<([usize; 2], f64), String> {
+    let mut counts = [0; 4];
+    let mut normals = [BoundaryPoint::ZERO; 2];
+    for (tri, normal) in pair.into_iter().zip(&mut normals) {
+        for i in tri {
+            *counts.get_mut(i).ok_or("invalid quad corner")? += 1;
+        }
+        let [a, b, c] = tri;
+        if a == b || b == c || c == a {
+            return Err("repeated triangle corner".into());
+        }
+        *normal = PolygonFrame::measure(&tri.map(|i| points[i]), true, 1e-14)?.normal;
+    }
+    let diagonal = match counts {
+        [2, 1, 2, 1] => [0, 2],
+        [1, 2, 1, 2] => [1, 3],
+        _ => return Err("invalid quad split".into()),
+    };
+    Ok((diagonal, normals[0].dot(normals[1]).clamp(-1., 1.).acos()))
+}
