@@ -934,6 +934,197 @@ pub fn unfold_uvs(
         .collect()
 }
 
+/// Provenance and per-corner values for one seeded or newly reached polygon.
+#[derive(Clone, Debug)]
+pub struct ChartSeed {
+    /// Caller-defined source label. Several faces may share it.
+    pub source: usize,
+    /// Prefer extensions of an existing projection over crossing an old seam.
+    pub projected: bool,
+    pub uv: Vec<[f32; 2]>,
+}
+
+impl crate::mesh::PolyMesh {
+    /// Extend charts layer by layer through shared edges, optionally crossing
+    /// a point contact only when all edge paths have been exhausted.
+    /// No averaging, welding or mutation. Disconnected faces remain unassigned.
+    /// Rank usable edges by unit-square fit, source votes, projection status,
+    /// length, then lower donor index. For a point-only link, prefer the
+    /// smallest shared index. Reject conflicting UVs at that corner and
+    /// non-manifold edges with competing donors.
+    ///
+    /// ```
+    /// use sculta_core::{boundary::ChartSeed, mesh::PolyMesh, math::Vec3};
+    /// let mut m=PolyMesh::new();
+    /// m.verts=vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::X+Vec3::Z];
+    /// for row in [[0,1,2],[1,0,3],[1,3,4]] { m.add_face(row.to_vec(),0,None); }
+    /// let seed=ChartSeed{source:7,projected:false,uv:vec![[0.,0.],[1.,0.],[0.,1.]]};
+    /// let out=m.extend_charts(&[Some(seed),None,None],false).unwrap();
+    /// assert_eq!(out[2].as_ref().unwrap().source,7);
+    /// assert_eq!(out[1].as_ref().unwrap().uv[2],[0.,-1.]);
+    /// ```
+    pub fn extend_charts(
+        &self,
+        seeds: &[Option<ChartSeed>],
+        point_contacts: bool,
+    ) -> Result<Vec<Option<ChartSeed>>, String> {
+        use std::collections::{BTreeSet, HashMap};
+        if self.faces.len() != seeds.len() {
+            return Err("expected one chart slot per polygon".into());
+        }
+        let mut incident = HashMap::<usize, Vec<usize>>::new();
+        let mut starts = Vec::new();
+        let mut count = 0;
+        let mut frontier = Vec::new();
+        for (i, (face, slot)) in self.faces.iter().zip(seeds).enumerate() {
+            starts.push(count);
+            count += face.verts.len();
+            for &v in &face.verts {
+                if !self.verts.get(v).is_some_and(|p| p.is_finite()) {
+                    return Err("invalid chart point".into());
+                }
+                let rows = incident.entry(v).or_default();
+                if rows.last() == Some(&i) {
+                    return Err("repeated chart vertex".into());
+                }
+                rows.push(i);
+            }
+            if let Some(seed) = slot {
+                if seed.uv.len() != face.verts.len()
+                    || seed.uv.iter().flatten().any(|a| !a.is_finite())
+                {
+                    return Err("invalid corner chart".into());
+                }
+                frontier.push(i);
+            }
+        }
+        let edges = polygon_edges(self.faces.iter().map(|f| f.verts.as_slice()))?;
+        let points = |i: usize| {
+            self.faces[i]
+                .verts
+                .iter()
+                .map(|&v| self.verts[v])
+                .collect::<Vec<_>>()
+        };
+        let mut out = seeds.to_vec();
+        let mut deferred = BTreeSet::new();
+        while !frontier.is_empty() {
+            let mut candidates = BTreeSet::new();
+            for i in frontier.drain(..) {
+                for v in &self.faces[i].verts {
+                    candidates.extend(incident[v].iter().copied().filter(|&j| out[j].is_none()));
+                }
+            }
+            let mut layer = Vec::new();
+            for j in candidates {
+                let target = &self.faces[j].verts;
+                let mut links = Vec::new();
+                let mut votes = HashMap::new();
+                for (k, (a, b)) in sides(target).enumerate() {
+                    let owners = &edges.owners[edges.corner_edges[starts[j] + k]];
+                    let mut parents = owners
+                        .iter()
+                        .filter_map(|&i| out[i].as_ref().map(|seed| (i, seed)));
+                    if let Some((i, seed)) = parents.next() {
+                        if parents.next().is_some() {
+                            return Err("competing charts on a non-manifold edge".into());
+                        }
+                        *votes.entry(seed.source).or_insert(0usize) += 1;
+                        links.push((i, seed, a, b));
+                    }
+                }
+                if links.is_empty() {
+                    deferred.insert(j);
+                    continue;
+                }
+                let dst = points(j);
+                let mut best = None;
+                for (i, seed, a, b) in links {
+                    let row = &self.faces[i].verts;
+                    let locate = |id| row.iter().position(|&v| v == id).unwrap();
+                    let edge = [locate(a), locate(b)];
+                    let uv = seed.extend(&points(i), edge, &dst, None);
+                    let inside = uv
+                        .as_ref()
+                        .is_some_and(|p| p.uv.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
+                    let rank = (
+                        inside,
+                        votes[&seed.source],
+                        seed.projected,
+                        (self.verts[a] - self.verts[b]).len_sq().to_bits(),
+                        std::cmp::Reverse(i),
+                    );
+                    if let Some(chart) = uv {
+                        if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
+                            best = Some((rank, chart));
+                        }
+                    }
+                }
+                let (_, chart) = best.ok_or("cannot extend singular chart")?;
+                layer.push((j, chart));
+            }
+            if layer.is_empty() && point_contacts {
+                for &j in &deferred {
+                    let row = &self.faces[j].verts;
+                    let mut contact = None;
+                    for (anchor, &v) in row.iter().enumerate() {
+                        for &i in &incident[&v] {
+                            if out[i].is_some() && contact.is_none_or(|old| (v, i, anchor) < old) {
+                                contact = Some((v, i, anchor));
+                            }
+                        }
+                    }
+                    let (v, i, anchor) = contact.ok_or("lost point contact")?;
+                    let donor = &self.faces[i].verts;
+                    let start = donor.iter().position(|&id| id == v).unwrap();
+                    let seed = out[i].as_ref().unwrap();
+                    for &other in &incident[&v] {
+                        if let Some(chart) = &out[other] {
+                            let row = &self.faces[other].verts;
+                            let k = row.iter().position(|&id| id == v).unwrap();
+                            if chart.uv[k] != seed.uv[start] {
+                                return Err("point contact crosses a chart seam".into());
+                            }
+                        }
+                    }
+                    let edge = [start, (start + 1) % donor.len()];
+                    let chart = seed
+                        .extend(&points(i), edge, &points(j), Some(anchor))
+                        .ok_or("cannot extend singular point chart")?;
+                    layer.push((j, chart));
+                }
+            }
+            for (j, chart) in layer {
+                deferred.remove(&j);
+                out[j] = Some(chart);
+                frontier.push(j);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl ChartSeed {
+    fn extend(
+        &self,
+        donor: &[crate::math::Vec3],
+        edge: [usize; 2],
+        target: &[crate::math::Vec3],
+        anchor: Option<usize>,
+    ) -> Option<Self> {
+        let chart = self.uv.iter().map(|q| q.map(f64::from)).collect::<Vec<_>>();
+        let uv = unfold_uvs(donor, &chart, edge, target, anchor)?
+            .into_iter()
+            .map(|q| q.map(|v| v as f32))
+            .collect::<Vec<_>>();
+        uv.iter().flatten().all(|v| v.is_finite()).then_some(Self {
+            source: self.source,
+            projected: true,
+            uv,
+        })
+    }
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
