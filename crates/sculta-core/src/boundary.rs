@@ -286,6 +286,236 @@ impl crate::mesh::PolyMesh {
     }
 }
 
+/// A face-local field on explicit triangles. Each triangle indexes the
+/// supplied loop, allowing adjacent polygons to carry different corner data.
+pub struct CornerField {
+    points: Vec<crate::math::Vec3>,
+    values: Vec<Vec<f64>>,
+    triangles: Vec<[usize; 3]>,
+    center: crate::math::Vec3,
+    normal: crate::math::Vec3,
+    radius: f64,
+}
+
+/// Distinguish an uncovered face from two possible sources on a seam.
+#[derive(Debug, PartialEq)]
+pub enum FieldMatch {
+    Missing,
+    Ambiguous,
+    Unique {
+        source: usize,
+        coplanar: bool,
+        values: Vec<Vec<f64>>,
+    },
+}
+
+impl CornerField {
+    fn geometry(
+        points: &[crate::math::Vec3],
+    ) -> Result<(crate::math::Vec3, crate::math::Vec3, f64), String> {
+        if points.len() < 3 || points.iter().any(|p| !p.is_finite()) {
+            return Err("invalid polygon positions".into());
+        }
+        let mut mesh = crate::mesh::PolyMesh::new();
+        mesh.verts = points.to_vec();
+        mesh.add_face((0..points.len()).collect::<Vec<_>>(), 0, None);
+        Ok((
+            mesh.face_centroid(0),
+            mesh.face_normal(0),
+            mesh.face_area(0),
+        ))
+    }
+
+    /// The caller specifies the triangle order. An empty list permits
+    /// only translation and exact corner correspondence.
+    pub fn new(
+        points: Vec<crate::math::Vec3>,
+        values: Vec<Vec<f64>>,
+        triangles: Vec<[usize; 3]>,
+    ) -> Result<Self, String> {
+        let (center, normal, _) = Self::geometry(&points)?;
+        if values.len() != points.len()
+            || values[0].is_empty()
+            || values
+                .iter()
+                .any(|v| v.len() != values[0].len() || v.iter().any(|x| !x.is_finite()))
+            || (!triangles.is_empty() && triangles.len() != points.len() - 2)
+            || triangles.iter().flatten().any(|&i| i >= points.len())
+        {
+            return Err("invalid corner field".into());
+        }
+        let radius = points
+            .iter()
+            .map(|&p| (p - center).len())
+            .fold(0., f64::max);
+        Ok(Self {
+            points,
+            values,
+            triangles,
+            center,
+            normal,
+            radius,
+        })
+    }
+
+    fn close(d: crate::math::Vec3, eps: f64) -> bool {
+        d.to_array().iter().all(|v| v.abs() <= eps)
+    }
+
+    /// Find a cyclic shift under translation without reversing winding.
+    pub fn translated_start(
+        source: &[crate::math::Vec3],
+        target: &[crate::math::Vec3],
+        eps: f64,
+    ) -> Option<usize> {
+        if !eps.is_finite() || eps < 0. || source.len() != target.len() || source.len() < 3 {
+            return None;
+        }
+        let mean = |row: &[crate::math::Vec3]| {
+            row.iter().fold(crate::math::Vec3::ZERO, |a, &b| a + b) / (row.len() as f64)
+        };
+        let shift = mean(source) - mean(target);
+        let delta = |i: usize, j: usize| target[i] + shift - source[j];
+        let first = (0..source.len())
+            .min_by(|&a, &b| delta(0, a).len_sq().total_cmp(&delta(0, b).len_sq()))?;
+        (0..target.len())
+            .all(|i| Self::close(delta(i, (i + first) % source.len()), eps))
+            .then_some(first)
+    }
+
+    /// Orthogonal, unclamped interpolation. A small negative weight may be
+    /// permitted at a boundary. Never extend the chart across a missing face.
+    pub fn sample(
+        &self,
+        points: &[crate::math::Vec3],
+        eps: f64,
+        margin: f64,
+    ) -> Option<Vec<Vec<f64>>> {
+        if !eps.is_finite()
+            || eps < 0.
+            || !margin.is_finite()
+            || margin < 0.
+            || points.iter().any(|p| !p.is_finite())
+        {
+            return None;
+        }
+        if let Some(i) = Self::translated_start(&self.points, points, eps) {
+            return Some(
+                self.values
+                    .iter()
+                    .cycle()
+                    .skip(i)
+                    .take(points.len())
+                    .cloned()
+                    .collect(),
+            );
+        }
+        points
+            .iter()
+            .map(|&p| {
+                let mut hits = self
+                    .points
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &q)| Self::close(q - p, eps));
+                if let (Some((i, _)), None) = (hits.next(), hits.next()) {
+                    return Some(self.values[i].clone());
+                }
+                for &tri in &self.triangles {
+                    let [a, b, c] = tri.map(|k| self.points[k]);
+                    let normal = (b - a).cross(c - a);
+                    let d = normal.len_sq();
+                    if d < 1e-28 || !d.is_finite() {
+                        continue;
+                    }
+                    let v = (p - a).cross(c - a).dot(normal) / d;
+                    let w = (b - a).cross(p - a).dot(normal) / d;
+                    let weights = [1. - (v + w), v, w];
+                    if weights.iter().all(|&x| x.is_finite() && x >= -margin) {
+                        let [x, y, z] = tri.map(|k| &self.values[k]);
+                        return Some(
+                            (0..x.len())
+                                .map(|i| weights[0] * x[i] + v * y[i] + w * z[i])
+                                .collect(),
+                        );
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
+    /// Select the closest compatible chart for the entire target loop.
+    /// Equidistant sources remain ambiguous even when their values agree.
+    ///
+    /// ```
+    /// use sculta_core::{boundary::{CornerField,FieldMatch},math::Vec3};
+    /// let tri=vec![Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// let field=|| CornerField::new(tri.clone(),vec![vec![0.],vec![1.],vec![0.]],vec![[0,1,2]]).unwrap();
+    /// let target=[Vec3::ZERO,Vec3::X*0.25,Vec3::Y];
+    /// assert_eq!(field().sample(&target,1e-8,0.).unwrap()[1],[0.25]);
+    /// assert_eq!(CornerField::resolve(&[field(),field()],&target,1e-8,0.,0.999,0.).unwrap(),FieldMatch::Ambiguous);
+    /// ```
+    pub fn resolve(
+        sources: &[Self],
+        target: &[crate::math::Vec3],
+        eps: f64,
+        margin: f64,
+        cos_min: f64,
+        radius_sq_slack: f64,
+    ) -> Result<FieldMatch, String> {
+        if ![eps, margin, cos_min, radius_sq_slack]
+            .iter()
+            .all(|x| x.is_finite())
+            || eps < 0.
+            || margin < 0.
+            || !(-1.0..=1.0).contains(&cos_min)
+            || radius_sq_slack < 0.
+        {
+            return Err("invalid projection tolerances".into());
+        }
+        let (center, normal, area) = Self::geometry(target)?;
+        if area < 5e-15 {
+            return Ok(FieldMatch::Missing);
+        }
+        let mut nearby = Vec::new();
+        for (i, s) in sources.iter().enumerate() {
+            let delta = center - s.center;
+            let dist = delta.dot(s.normal).abs();
+            if normal.dot(s.normal) > cos_min
+                && dist <= s.radius + eps
+                && delta.len_sq() <= s.radius * s.radius + dist * dist + radius_sq_slack
+            {
+                nearby.push((dist, i));
+            }
+        }
+        nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut result = FieldMatch::Missing;
+        let mut limit = f64::INFINITY;
+        for (dist, i) in nearby {
+            if dist > limit {
+                break;
+            }
+            let s = &sources[i];
+            if let Some(values) = s.sample(target, eps, margin) {
+                if result != FieldMatch::Missing {
+                    return Ok(FieldMatch::Ambiguous);
+                }
+                let coplanar = target
+                    .iter()
+                    .all(|&p| (p - s.center).dot(s.normal).abs() <= eps);
+                result = FieldMatch::Unique {
+                    source: i,
+                    coplanar,
+                    values,
+                };
+                limit = dist + eps;
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// A partial one-to-one map between the dense indices of two revisions.
 /// Only explicit survivors carry persistent IDs. Selection mappings and
 /// survivor mappings may differ (e.g. selecting a newly extruded cap).
