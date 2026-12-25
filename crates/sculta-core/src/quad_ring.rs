@@ -392,12 +392,21 @@ pub(crate) fn first_use(
 /// Round a point as single precision text with a fixed number of decimal
 /// places, read back into a single precision buffer.
 pub fn stored_position(point: Vec3, decimals: usize) -> Result<[f64; 3], String> {
+    decimal_position(
+        Vec3::from_array(point.to_f32_array().map(f64::from)),
+        decimals,
+    )
+}
+
+/// Round a double-precision position to fixed decimal places before the
+/// first conversion to a single-precision buffer.
+pub fn decimal_position(point: Vec3, decimals: usize) -> Result<[f64; 3], String> {
     if decimals > 16 {
         return Err("unsupported decimal precision".into());
     }
     let mut row = point.to_array();
     for x in &mut row {
-        let v = *x as f32;
+        let v = *x;
         *x = format!("{v:.decimals$}")
             .parse::<f64>()
             .map(|n| f64::from(n as f32))
@@ -1213,6 +1222,51 @@ pub fn axial_loop_move(
         links.into_keys().collect(),
         crate::math::Vec3::from_array(delta),
     ))
+}
+
+/// Slide a loop and verify its displacement after writing single-precision
+/// coordinates through a fixed-decimal channel. Returns the pre-decimal
+/// point buffer as well as the ordered mask and uniform shift. Rejects
+/// motion lost to rounding and new overlaps at the destination.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::*};
+/// let b=make_box(2.,4.,6.,1);
+/// let m=cut_quad_ring(&b,[4,5],&[0.5],1).unwrap();
+/// let slide=LoopMotion::Slide(0.25);
+/// let (ids,delta,packed)=packed_loop_move(&m.mesh,&m.edges,0,slide,6).unwrap();
+/// assert_eq!(ids.len(),4);
+/// assert_eq!(delta.x,0.25);
+/// assert_eq!(packed[ids[0]][0],0.25);
+/// assert!(packed_loop_move(&m.mesh,&m.edges,0,slide,0).is_err());
+/// ```
+pub fn packed_loop_move(
+    mesh: &PolyMesh,
+    edges: &[[usize; 2]],
+    axis: usize,
+    motion: LoopMotion,
+    decimals: usize,
+) -> Result<(Vec<usize>, Vec3, Vec<[f32; 3]>), String> {
+    let (ids, delta) = axial_loop_move(mesh, edges, axis, motion)?;
+    let mut packed: Vec<_> = mesh.verts.iter().map(|p| p.to_f32_array()).collect();
+    let mut fixed = HashSet::new();
+    let mut moved = HashSet::new();
+    let key = |v: Vec3| stored_position(v, decimals).map(|p| p.map(|x| (x + 0.).to_bits()));
+    for (i, &p) in mesh.verts.iter().enumerate() {
+        if ids.binary_search(&i).is_err() {
+            fixed.insert(key(p)?);
+        }
+    }
+    for &i in &ids {
+        let p = mesh.verts[i];
+        let q = p + delta;
+        let target = key(q)?;
+        if target == key(p)? || fixed.contains(&target) || !moved.insert(target) {
+            return Err("loop displacement lost or coincident at storage precision".into());
+        }
+        packed[i] = q.to_f32_array();
+    }
+    Ok((ids, delta, packed))
 }
 
 /// Recover the four UV corners after removing a straight cut through a planar
