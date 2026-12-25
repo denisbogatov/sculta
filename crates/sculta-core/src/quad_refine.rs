@@ -545,3 +545,142 @@ pub fn anchor_samples<T: Copy>(samples: [T; 16]) -> [T; 16] {
     let order = anchor_first([0, 1, 2, 3]);
     std::array::from_fn(|i| samples[i / 4 * 4 + order[i % 4]])
 }
+
+/// Positions and corner lineage of a linear quad refinement after a
+/// decimal round trip. Indices in `retained` are (placed, source).
+pub struct RefinedLayout {
+    pub stored: Vec<[f64; 3]>,
+    pub retained: Vec<(usize, usize)>,
+    pub faces: Vec<[usize; 4]>,
+    pub parents: Vec<usize>,
+    pub donors: Vec<[usize; 4]>,
+}
+
+/// Preserve the original point prefix, then renumber by first corner use.
+/// Each donor row has four equally weighted source corners. With oriented
+/// donors the first entry also supplies the normal, cycling around the parent.
+/// This checks the complete child topology, not the shape of the parent.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, quad_refine::refined_layout};
+/// let b = make_box(2., 4., 6., 1);
+/// let m = b.subdivide_quads(2).unwrap();
+/// let layout = refined_layout(&b, &m, 6, true).unwrap();
+/// assert_eq!((layout.faces.len(), layout.retained.len()), (24, 8));
+/// assert_eq!(layout.donors[1], [1, 0, 1, 0]);
+/// assert_eq!(layout.donors[2], [2, 3, 0, 1]);
+/// let mut broken = m.clone();
+/// broken.faces[0].verts.rotate_left(1);
+/// assert!(refined_layout(&b, &broken, 6, true).is_err());
+/// ```
+pub fn refined_layout(
+    source: &PolyMesh,
+    refined: &PolyMesh,
+    decimals: usize,
+    oriented: bool,
+) -> Result<RefinedLayout, String> {
+    use crate::{
+        boundary::ComponentRemap,
+        quad_ring::{first_use, stored_position},
+    };
+    let quads = |mesh: &PolyMesh| -> Result<Vec<[usize; 4]>, String> {
+        mesh.faces
+            .iter()
+            .map(|f| {
+                f.verts
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "expected four corners".to_owned())
+            })
+            .collect()
+    };
+    let before = quads(source)?;
+    let mut faces = quads(refined)?;
+    if before.is_empty()
+        || before.len().checked_mul(4) != Some(faces.len())
+        || source.verts.len() > refined.verts.len()
+    {
+        return Err("invalid child count".into());
+    }
+    let stored = refined
+        .verts
+        .iter()
+        .map(|&v| stored_position(v, decimals))
+        .collect::<Result<Vec<_>, _>>()?;
+    let packed = stored
+        .iter()
+        .map(|p| p.map(|x| x as f32))
+        .collect::<Vec<_>>();
+    check_packed_positions(&stored, &packed, &[stored.len()])?;
+    if source
+        .verts
+        .iter()
+        .zip(&stored)
+        .any(|(a, b)| a.to_array() != *b)
+    {
+        return Err("source vertices moved at stored precision".into());
+    }
+    let mut labels = vec![usize::MAX; stored.len()];
+    let mut points = Vec::new();
+    let mut donors = Vec::with_capacity(faces.len() * 4);
+    let mut parents = Vec::with_capacity(faces.len());
+    for (i, face) in faces.iter_mut().enumerate() {
+        for v in face {
+            *v = first_use(*v, &refined.verts, &mut labels, &mut points)?;
+        }
+        let base = i / 4 * 4;
+        let [a, b, c, d] = std::array::from_fn(|j| base + (i + j) % 4);
+        parents.push(i / 4);
+        donors.extend(if oriented {
+            [[a; 4], [b, a, b, a], [c, d, a, b], [d, a, d, a]]
+        } else {
+            [
+                [a; 4],
+                [a, b, a, b],
+                [base, base + 1, base + 2, base + 3],
+                [a, d, a, d],
+            ]
+        });
+    }
+    let retained = labels
+        .iter()
+        .take(source.verts.len())
+        .enumerate()
+        .map(|(i, &j)| (j, i))
+        .collect::<Vec<_>>();
+    let map = ComponentRemap::new(source.verts.len(), stored.len(), &retained)?;
+    map.refined_picks(&before, &faces, &[], &[])?;
+    let mut placed = vec![[0.; 3]; stored.len()];
+    for (id, p) in labels.into_iter().zip(stored) {
+        *placed.get_mut(id).ok_or("unreferenced vertex")? = p;
+    }
+    Ok(RefinedLayout {
+        stored: placed,
+        retained,
+        faces,
+        parents,
+        donors,
+    })
+}
+
+impl RefinedLayout {
+    /// Verify that the reader preserved every position and directed corner.
+    pub fn check_readback(&self, mesh: &PolyMesh) -> Result<(), String> {
+        if self.stored.len() != mesh.verts.len()
+            || self.faces.len() != mesh.faces.len()
+            || self
+                .stored
+                .iter()
+                .zip(&mesh.verts)
+                .any(|(p, v)| *p != v.to_array())
+            || self
+                .faces
+                .iter()
+                .zip(&mesh.faces)
+                .any(|(q, f)| q != f.verts.as_slice())
+        {
+            return Err("changed refinement positions or ordered corners".into());
+        }
+        Ok(())
+    }
+}

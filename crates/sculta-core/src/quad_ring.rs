@@ -325,6 +325,26 @@ pub(crate) fn first_use(
     Ok(*target)
 }
 
+/// Round a point as single precision text with a fixed number of decimal
+/// places, read back into a single precision buffer.
+pub fn stored_position(point: Vec3, decimals: usize) -> Result<[f64; 3], String> {
+    if decimals > 16 {
+        return Err("unsupported decimal precision".into());
+    }
+    let mut row = point.to_array();
+    for x in &mut row {
+        let v = *x as f32;
+        *x = format!("{v:.decimals$}")
+            .parse::<f64>()
+            .map(|n| f64::from(n as f32))
+            .map_err(|_| "invalid decimal position")?;
+        if !x.is_finite() {
+            return Err("nonfinite stored position".into());
+        }
+    }
+    Ok(row)
+}
+
 /// Recover pre-rounding positions for a polygon subset after storage with
 /// fixed decimal precision. Each reference coordinate is first cast to f32,
 /// then rounded to `decimals` fractional digits and stored as f32. Vertices
@@ -379,17 +399,8 @@ pub fn group_positions(
     let mut recovered = Vec::with_capacity(vertices.len());
     for (id, pos) in vertices.into_iter().zip(points) {
         let values = pos.to_array().map(|x| x as f32);
-        for (x, y) in values.into_iter().zip(placed.verts[id].to_array()) {
-            if !x.is_finite()
-                || !y.is_finite()
-                || format!("{x:.decimals$}")
-                    .parse::<f64>()
-                    .map(|n| f64::from(n as f32))
-                    .ok()
-                    != Some(y)
-            {
-                return Err("group position differs from rounded source".into());
-            }
+        if stored_position(pos, decimals)? != placed.verts[id].to_array() {
+            return Err("group position differs from rounded source".into());
         }
         recovered.push((id, Vec3::from_array(values.map(f64::from))));
     }

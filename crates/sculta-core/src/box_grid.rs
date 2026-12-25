@@ -92,7 +92,8 @@ pub fn sharp_box_grid(
     Ok(BoxGrid { mesh, source_faces })
 }
 
-fn box_panels(input: &PolyMesh) -> Result<Vec<(usize, usize)>, String> {
+/// Validate six outward axis-aligned rectangles. Return (axis, side) per face.
+pub fn box_panels(input: &PolyMesh) -> Result<Vec<(usize, usize)>, String> {
     if input.verts.len() != 8
         || input.faces.len() != 6
         || input.verts.iter().any(|p| !p.is_finite())
