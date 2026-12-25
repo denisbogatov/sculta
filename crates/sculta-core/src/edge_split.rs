@@ -96,3 +96,56 @@ pub fn split_edge_fans(input: &PolyMesh, edges: &[(usize, usize)]) -> Result<Edg
         source_vertices,
     })
 }
+
+/// Directed corner provenance for [PolyMesh::divide_edges]. Each inner vector
+/// follows one output polygon, in the same order as the input faces.
+pub struct Division {
+    pub mesh: PolyMesh,
+    /// Global source corner indices and the step along the current face edge.
+    pub corners: Vec<Vec<([usize; 2], u8)>>,
+}
+
+/// Check that storing an edge division in f32 preserves distinct vertices and
+/// keeps each inserted vertex on its source edge. The distance bound is relative
+/// to the edge length. The transverse bound permits only arithmetic roundoff.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,edge_split::packed_division};
+/// let b = make_box(2.,4.,6.,1);
+/// let e = &b.faces[0].verts;
+/// let d = packed_division(&b, &[[e[0], e[1]]], 2).unwrap();
+/// assert_eq!(d.mesh.verts.len(), 10);
+/// assert_eq!(d.mesh.faces[0].verts.len(), 6);
+/// ```
+pub fn packed_division(
+    source: &PolyMesh,
+    edges: &[[usize; 2]],
+    cuts: usize,
+) -> Result<Division, String> {
+    let mut division = source.divide_edges(edges, cuts)?;
+    let mut occupied = HashSet::new();
+    let n = source.verts.len();
+    for (i, p) in division.mesh.verts.iter_mut().enumerate() {
+        let packed = p.to_f32_array();
+        let stored = crate::math::Vec3::from_array(packed.map(f64::from));
+        if !stored.is_finite() || !occupied.insert(packed.map(|v| (v + 0.).to_bits())) {
+            return Err("edge division lost a point at single precision".into());
+        }
+        if i < n {
+            if stored != *p {
+                return Err("expected single precision input positions".into());
+            }
+        } else {
+            let [a, b] = edges[(i - n) / cuts];
+            let axis = source.verts[b] - source.verts[a];
+            let delta = stored - *p;
+            if delta.len() > axis.len() * 1e-6
+                || delta.cross(axis).len() > axis.len_sq() * (8. * f64::EPSILON)
+            {
+                return Err("rounded point departs from its edge".into());
+            }
+            *p = stored;
+        }
+    }
+    Ok(division)
+}

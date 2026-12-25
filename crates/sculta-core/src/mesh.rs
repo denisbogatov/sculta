@@ -2654,6 +2654,41 @@ impl PolyMesh {
     /// Single-cut semantics reference Blender Authors, bmo_subdivide.cc,
     /// bmo_bisect_edges_exec (fbe6228777e7, GPL-2.0-or-later).
     pub fn bisect_edges(&self, edges: &[[usize; 2]]) -> Result<Self, String> {
+        Ok(self.divide_impl::<false>(edges, 1)?.mesh)
+    }
+
+    /// Insert one or two points on each directed input edge, in selection order.
+    /// Opposite faces traverse shared points in reverse and sample their own charts.
+    /// Each row of the result gives the two source corners and the numerator of
+    /// the second weight over `cuts + 1`. Original corners have equal labels.
+    ///
+    /// ```
+    /// use sculta_core::primitives::make_box;
+    /// let mut mesh = make_box(2., 4., 6., 1);
+    /// mesh.faces[0].uvs = vec![[0.,0.], [3.,0.], [3.,3.], [0.,3.]];
+    /// let q = &mesh.faces[0].verts;
+    /// let d = mesh.divide_edges(&[[q[1], q[0]]], 2).unwrap();
+    /// assert_eq!(&d.mesh.faces[0].verts[1..3], &[9, 8]);
+    /// assert_eq!(d.corners[0][1], ([0, 1], 1));
+    /// assert_eq!(d.corners[0][2], ([0, 1], 2));
+    /// assert_eq!(&d.mesh.faces[0].uvs[1..3], &[[1.,0.], [2.,0.]]);
+    /// ```
+    pub fn divide_edges(
+        &self,
+        edges: &[[usize; 2]],
+        cuts: usize,
+    ) -> Result<crate::edge_split::Division, String> {
+        self.divide_impl::<true>(edges, cuts)
+    }
+
+    fn divide_impl<const TRACK: bool>(
+        &self,
+        edges: &[[usize; 2]],
+        cuts: usize,
+    ) -> Result<crate::edge_split::Division, String> {
+        if !(1..=2).contains(&cuts) {
+            return Err("expected one or two cuts per edge".into());
+        }
         use crate::quad_ring::interpolate;
 
         let n = self.verts.len();
@@ -2679,12 +2714,21 @@ impl PolyMesh {
             if a >= n || b >= n || a == b || split.contains_key(&edge_key(a, b)) {
                 return Err("bisect: invalid or repeated edge".into());
             }
-            let p = self.verts[a] * 0.5 + self.verts[b] * 0.5;
-            if p == self.verts[a] || p == self.verts[b] {
-                return Err("bisect: collapsed midpoint".into());
+            let first = out.verts.len();
+            for step in 1..=cuts {
+                let t = step as f64 / (cuts + 1) as f64;
+                let p = self.verts[a] * (1. - t) + self.verts[b] * t;
+                if !p.is_finite() || p == self.verts[a] || p == self.verts[b]
+                    || (step > 1 && out.verts.last() == Some(&p))
+                {
+                    return Err("bisect: collapsed edge division".into());
+                }
+                out.add_vert(p);
             }
-            split.insert(edge_key(a, b), (out.add_vert(p), 0usize));
+            split.insert(edge_key(a, b), (a, first, 0usize));
         }
+        let mut corners = Vec::with_capacity(if TRACK { self.faces.len() } else { 0 });
+        let mut base = 0;
         for (id, face) in self.faces.iter().enumerate() {
             let size = face.verts.len();
             let child = &mut out.faces[id];
@@ -2694,43 +2738,52 @@ impl PolyMesh {
             {
                 return Err("bisect: invalid corner data".into());
             }
+            let mut labels = Vec::with_capacity(if TRACK { size } else { 0 });
             child.verts.clear();
             child.uvs.clear();
             child.colors.clear();
             for (i, &v) in face.verts.iter().enumerate() {
                 let j = (i + 1) % size;
                 child.verts.push(v);
+                if TRACK { labels.push(([base + i; 2], 0)); }
                 if let Some(&uv) = face.uvs.get(i) {
                     child.uvs.push(uv);
                 }
                 if let Some(&color) = face.colors.get(i) {
                     child.colors.push(color);
                 }
-                let Some((mid, uses)) = split.get_mut(&edge_key(v, face.verts[j])) else {
+                let Some((start, first, uses)) = split.get_mut(&edge_key(v, face.verts[j])) else {
                     continue;
                 };
-                if let Some(reference) = face.surface {
-                    let surface = self.surfaces.get(reference.id as usize)
-                        .ok_or("bisect: invalid surface reference")?;
-                    let d = surface.signed_distance(out.verts[*mid]);
-                    if !d.is_finite() || d.abs() > 1e-9 * self.face_area(id).sqrt() {
-                        return Err("bisect: midpoint off analytic surface".into());
+                *uses += 1;
+                for step in 1..=cuts {
+                    let mid = *first + if *start == v { step - 1 } else { cuts - step };
+                    if let Some(reference) = face.surface {
+                        let surface = self.surfaces.get(reference.id as usize)
+                            .ok_or("bisect: invalid surface reference")?;
+                        let d = surface.signed_distance(out.verts[mid]);
+                        if !d.is_finite() || d.abs() > 1e-9 * self.face_area(id).sqrt() {
+                            return Err("bisect: point off analytic surface".into());
+                        }
+                    }
+                    let t = step as f64 / (cuts + 1) as f64;
+                    child.verts.push(mid);
+                    if TRACK { labels.push(([base + i, base + j], step as u8)); }
+                    if !face.uvs.is_empty() {
+                        child.uvs.push(interpolate(&face.uvs, i, j, t));
+                    }
+                    if !face.colors.is_empty() {
+                        child.colors.push(interpolate(&face.colors, i, j, t));
                     }
                 }
-                *uses += 1;
-                child.verts.push(*mid);
-                if !face.uvs.is_empty() {
-                    child.uvs.push(interpolate(&face.uvs, i, j, 0.5));
-                }
-                if !face.colors.is_empty() {
-                    child.colors.push(interpolate(&face.colors, i, j, 0.5));
-                }
             }
+            if TRACK { corners.push(labels); }
+            base += size;
         }
-        if split.values().any(|&(_, count)| !(1..=2).contains(&count)) {
+        if split.values().any(|&(_, _, count)| !(1..=2).contains(&count)) {
             return Err("bisect: expected one or two faces per selected edge".into());
         }
-        Ok(out)
+        Ok(crate::edge_split::Division { mesh: out, corners })
     }
 
     /// Dissolve a short edge on a closed solid if one endpoint lies strictly
