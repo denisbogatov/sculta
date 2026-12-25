@@ -3357,6 +3357,236 @@ pub fn deformed_sources(
     answer
 }
 
+/// Attribute donors for one reflected piece, indexed in flattened face
+/// order. Half-edge attributes follow the outgoing side, not its start.
+pub struct ReflectedCopy {
+    pub mesh: crate::mesh::PolyMesh,
+    pub channels: ReflectionChannels,
+}
+pub struct ReflectionChannels {
+    pub corners: Vec<usize>,
+    pub sides: Vec<usize>,
+    pub axes: [i8; 3],
+}
+impl ReflectionChannels {
+    pub fn new(sizes: impl IntoIterator<Item = usize>, axis: usize) -> Result<Self, String> {
+        let mut axes = [1, 2, 3];
+        *axes.get_mut(axis).ok_or("unknown reflection axis")? *= -1;
+        let mut corners = Vec::new();
+        let mut sides = Vec::new();
+        for n in sizes {
+            if n < 3 {
+                return Err("invalid reflected face size".into());
+            }
+            let start = corners.len();
+            let end = start.checked_add(n).ok_or("corner count overflow")?;
+            corners.try_reserve(n).map_err(|_| "reflection too large")?;
+            sides.try_reserve(n).map_err(|_| "reflection too large")?;
+            corners.push(start);
+            corners.extend((start + 1..end).rev());
+            sides.extend((start..end).rev());
+        }
+        Ok(Self {
+            corners,
+            sides,
+            axes,
+        })
+    }
+}
+impl ReflectedCopy {
+    /// Append a separate reflection, keeping the first corner of every ring.
+    /// Input is geometry only; callers transfer channels using the receipts.
+    ///
+    /// ```
+    /// use sculta_core::{mesh::PolyMesh,math::Vec3,spatial::ReflectedCopy};
+    /// let mut m=PolyMesh::new();
+    /// m.verts=vec![Vec3::new(1.,0.,0.),Vec3::new(2.,0.,0.),Vec3::new(2.,1.,0.)];
+    /// m.add_face(vec![0,1,2],0,None);
+    /// let out=ReflectedCopy::from_geometry(&m,0).unwrap();
+    /// assert_eq!(out.mesh.faces[1].verts.as_slice(),[3,5,4]);
+    /// assert_eq!(out.channels.corners,[0,2,1]);
+    /// assert_eq!(out.channels.sides,[2,1,0]);
+    /// ```
+    pub fn from_geometry(mesh: &crate::mesh::PolyMesh, axis: usize) -> Result<Self, String> {
+        let &label = ['x', 'y', 'z'].get(axis).ok_or("unknown reflection axis")?;
+        let mut source = crate::mesh::PolyMesh::new();
+        source.verts = mesh.verts.clone();
+        for face in &mesh.faces {
+            if face.verts.len() < 3 || face.verts.iter().any(|&v| v >= mesh.verts.len()) {
+                return Err("invalid reflection polygon".into());
+            }
+            source.add_face(face.verts.clone(), 0, None);
+        }
+        let mut other = crate::ops::mirror_mesh(&source, label, false, 0)?;
+        let channels = ReflectionChannels::new(other.faces.iter().map(|f| f.verts.len()), axis)?;
+        for face in &mut other.faces {
+            face.verts.rotate_right(1);
+        }
+        source.append_mesh(&other);
+        Ok(Self {
+            mesh: source,
+            channels,
+        })
+    }
+}
+
+/// Reject repeated connected geometry between separate copies at f32
+/// precision. Compare directed rings up to rotation. Adjacent floats
+/// count only for overlapping volumes so a flush joint remains valid.
+pub fn check_copy_shells(mesh: &crate::mesh::PolyMesh, stride: usize) -> Result<(), String> {
+    use std::collections::HashMap;
+    if stride == 0 || mesh.faces.is_empty() || mesh.faces.len() % stride != 0 {
+        return Err("invalid copy boundaries".into());
+    }
+    let groups = crate::boundary::vertex_face_groups(
+        mesh.verts.len(),
+        mesh.faces.iter().map(|f| f.verts.as_slice()),
+    )?;
+    // Signed ranks identify both zeros and place subnormals on either side.
+    let rank = |v: f64| {
+        let x = v as f32;
+        if !x.is_finite() {
+            return Err("non-finite packed position".to_string());
+        }
+        let k = x.abs().to_bits() as i32;
+        Ok(if x < 0. { -k } else { k })
+    };
+    type Key = [i32; 3];
+    let points = mesh
+        .verts
+        .iter()
+        .map(|p| Ok([rank(p.x)?, rank(p.y)?, rank(p.z)?]))
+        .collect::<Result<Vec<Key>, String>>()?;
+    struct Shell {
+        owner: usize,
+        loops: Vec<Vec<Key>>,
+        lo: Key,
+        hi: Key,
+    }
+    let mut table: HashMap<Key, Vec<Shell>> = HashMap::new();
+    for group in groups {
+        let owner = group[0] / stride;
+        let mut loops = Vec::new();
+        let mut lo = [i32::MAX; 3];
+        let mut hi = [i32::MIN; 3];
+        for f in group {
+            if f / stride != owner {
+                return Err("copies share point identities".into());
+            }
+            let mut row: Vec<_> = mesh.faces[f].verts.iter().map(|&v| points[v]).collect();
+            for p in &row {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let first = row.iter().enumerate().min_by_key(|(_, p)| *p).unwrap().0;
+            row.rotate_left(first);
+            loops.push(row);
+        }
+        loops.sort_unstable();
+        let anchor = loops[0][0];
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let key = [anchor[0] + x, anchor[1] + y, anchor[2] + z];
+                    for other in table.get(&key).into_iter().flatten() {
+                        if other.owner == owner || other.loops.len() != loops.len() {
+                            continue;
+                        }
+                        let overlap =
+                            (0..3).all(|k| hi[k].min(other.hi[k]) > lo[k].max(other.lo[k]));
+                        if loops == other.loops
+                            || (overlap
+                                && loops.iter().zip(&other.loops).all(|(a, b)| {
+                                    a.len() == b.len()
+                                        && a.iter()
+                                            .flatten()
+                                            .zip(b.iter().flatten())
+                                            .all(|(&u, &v)| u.abs_diff(v) <= 1)
+                                }))
+                        {
+                            return Err("a copy duplicates an entire connected component".into());
+                        }
+                    }
+                }
+            }
+        }
+        table.entry(anchor).or_default().push(Shell {
+            owner,
+            loops,
+            lo,
+            hi,
+        });
+    }
+    Ok(())
+}
+
+/// Check an ordered positive-X array after conversion to packed points.
+/// Keep the original unchanged and snap only the new X coordinates for
+/// fixed-decimal exchange. Recheck separation on the final f32 values.
+pub fn packed_x_array(
+    source: &crate::mesh::PolyMesh,
+    output: &mut crate::mesh::PolyMesh,
+    count: usize,
+    step: f64,
+) -> Result<(), String> {
+    let n = source.verts.len();
+    if n == 0
+        || source.faces.is_empty()
+        || count < 2
+        || !step.is_finite()
+        || step <= 0.
+        || n.checked_mul(count) != Some(output.verts.len())
+        || source.faces.len().checked_mul(count) != Some(output.faces.len())
+    {
+        return Err("invalid linear array dimensions".into());
+    }
+    let ordered = crate::ops::array_linear_bounded(
+        source,
+        count,
+        Vec3::new(step, 0., 0.),
+        false,
+        output.faces.len(),
+        0,
+    )?;
+    if ordered
+        .faces
+        .iter()
+        .zip(&output.faces)
+        .any(|(a, b)| a.verts != b.verts)
+        || ordered
+            .verts
+            .iter()
+            .zip(&output.verts)
+            .any(|(a, b)| a.to_array().map(|x| x as f32 as f64) != b.to_array())
+    {
+        return Err("array changed ordered points or face corners".into());
+    }
+    let mut last = f32::NEG_INFINITY;
+    let mut packed = Vec::with_capacity(output.verts.len());
+    for (i, piece) in output.verts.chunks_exact(n).enumerate() {
+        let mut next = f32::NEG_INFINITY;
+        for p in piece {
+            let x = if i == 0 {
+                p.x
+            } else {
+                crate::quad_ring::obj_position(*p)[0]
+            };
+            if !x.is_finite() || (x as f32) <= last || (p.x as f32) <= last {
+                return Err("array copies touch at packed precision".into());
+            }
+            next = next.max(x as f32);
+            packed.push(x);
+        }
+        last = next;
+    }
+    for (point, x) in output.verts.iter_mut().zip(packed) {
+        point.x = x;
+    }
+    Ok(())
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
