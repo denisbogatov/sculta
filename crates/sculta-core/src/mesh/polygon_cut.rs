@@ -341,11 +341,12 @@ impl PolygonPaths {
             let mut polygon = Vec::with_capacity(row.len());
             for j in row {
                 let v = faces[i][j];
-                if out.vertices[v] == usize::MAX {
-                    out.vertices[v] = out.points.len();
-                    out.points.push(points[v]);
-                }
-                polygon.push(out.vertices[v]);
+                polygon.push(crate::quad_ring::first_use(
+                    v,
+                    points,
+                    &mut out.vertices,
+                    &mut out.points,
+                )?);
                 out.corners.push(offsets[i] + j);
             }
             if removed.contains(&i) {

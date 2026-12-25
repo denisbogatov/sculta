@@ -67,6 +67,11 @@ pub(crate) fn planar_convex_quad(input: &PolyMesh, id: usize) -> bool {
 ///     }
 /// }
 /// assert_eq!(sculta_core::quad_ring::ring_cycles(&cut.edges, 2).unwrap().len(),2);
+/// let mut children = vec![vec![]; mesh.faces.len()];
+/// for (i,&parent) in cut.source_faces.iter().enumerate(){children[parent].push(i);}
+/// let selected = children.iter().filter(|r| r.len()>1).flatten().copied().collect::<Vec<_>>();
+/// let layout = sculta_core::quad_ring::band_layout(&mesh,&cut.mesh,&children,&selected,&cut.edges,Some(2)).unwrap();
+/// assert_eq!(layout.cycles.len(),2);
 /// assert!(index.guide([0,1],3).is_err());
 /// ```
 pub struct QuadRingIndex {
@@ -171,6 +176,133 @@ pub fn ring_cycles(edges: &[[usize; 2]], count: usize) -> Result<Vec<Vec<usize>>
         rings.push(row);
     }
     Ok(rings)
+}
+
+pub(crate) fn first_use(
+    v: usize,
+    source: &[Vec3],
+    index: &mut [usize],
+    points: &mut Vec<Vec3>,
+) -> Result<usize, String> {
+    let target = index.get_mut(v).ok_or("Unknown vertex in polygon")?;
+    if *target == usize::MAX {
+        *target = points.len();
+        points.push(*source.get(v).ok_or("Missing source position")?);
+    }
+    Ok(*target)
+}
+
+/// First-use polygon buffers for a cut or a strip joining two rims.
+/// The geometry remains in the coordinate system of the original mesh.
+pub struct BandLayout {
+    pub points: Vec<Vec3>,
+    pub faces: Vec<Vec<usize>>,
+    pub edges: Vec<[usize; 2]>,
+    /// Ordered point cycles for cuts. A bridge has no such selection.
+    pub cycles: Vec<Vec<usize>>,
+}
+
+/// Validate and gather a band in first-corner order. A positive number of
+/// cuts selects a subdivided ring. None selects an equal-count bridge.
+/// The input vertex buffer must remain an unchanged prefix before packing.
+pub fn band_layout(
+    input: &PolyMesh,
+    output: &PolyMesh,
+    children: &[Vec<usize>],
+    selected: &[usize],
+    edges: &[[usize; 2]],
+    cuts: Option<usize>,
+) -> Result<BandLayout, String> {
+    if children.len() != input.faces.len()
+        || edges.is_empty()
+        || selected.is_empty()
+        || input
+            .faces
+            .iter()
+            .chain(&output.faces)
+            .any(|f| f.verts.len() < 3)
+        || !output.verts.starts_with(&input.verts)
+        || selected
+            .iter()
+            .any(|&i| output.faces.get(i).is_none_or(|f| f.verts.len() != 4))
+    {
+        return Err("Invalid band correspondence".into());
+    }
+    let mut mapped = children.iter().flatten().copied().collect::<Vec<_>>();
+    if let Some(count) = cuts {
+        if count == 0
+            || count > edges.len()
+            || children
+                .iter()
+                .any(|row| row.len() != 1 && row.len() != count + 1)
+            || !children
+                .iter()
+                .filter(|row| row.len() > 1)
+                .flatten()
+                .eq(selected)
+            || output.verts.len() != input.verts.len() + edges.len()
+            || edges
+                .len()
+                .checked_mul(count + 1)
+                .is_none_or(|n| Some(n) != selected.len().checked_mul(count))
+        {
+            return Err("Missing or unexpected loop cuts".into());
+        }
+    } else {
+        if output.verts.len() != input.verts.len()
+            || !matches!(children.iter().filter(|r| r.is_empty()).count(), 0 | 2)
+            || children.iter().any(|r| r.len() > 1)
+            || edges.len() != selected.len()
+        {
+            return Err("Missing or unexpected bridge faces".into());
+        }
+        mapped.extend_from_slice(selected);
+    }
+    if !mapped.into_iter().eq(0..output.faces.len())
+        || children
+            .iter()
+            .zip(&input.faces)
+            .any(|(r, f)| r.len() == 1 && output.faces[r[0]].verts != f.verts)
+    {
+        return Err("Band changed surviving face order".into());
+    }
+    let old = input.build_adjacency();
+    let new = output.build_adjacency();
+    let mut used = HashSet::new();
+    for &[a, b] in edges {
+        let edge = edge_key(a, b);
+        if a == b
+            || !used.insert(edge)
+            || old.edge_faces.contains_key(&edge)
+            || new.edge_faces.get(&edge).is_none_or(|r| r.len() != 2)
+        {
+            return Err("Expected distinct new manifold edges".into());
+        }
+    }
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    let mut index = vec![usize::MAX; output.verts.len()];
+    for f in &output.faces {
+        let mut row = Vec::new();
+        for &v in &f.verts {
+            row.push(first_use(v, &output.verts, &mut index, &mut points)?);
+        }
+        faces.push(row);
+    }
+    if points.len() != output.verts.len() {
+        return Err("Loose vertex after band operation".into());
+    }
+    let edges: Vec<_> = edges.iter().map(|e| e.map(|i| index[i])).collect();
+    let cycles = match cuts {
+        Some(n) => ring_cycles(&edges, n)?,
+        None => vec![],
+    };
+    Ok(BandLayout {
+        points,
+        faces,
+        edges,
+        cycles,
+    })
 }
 
 /// Even spacing with an optional common displacement in units of one interval.
