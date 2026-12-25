@@ -1960,3 +1960,48 @@ pub(crate) fn propagate_winding(rings: &[&[usize]]) -> (WindingPlan, Option<&'st
     }
     (WindingPlan { components, flip }, conflict)
 }
+
+/// Connected sets of faces sharing at least one vertex label. Unlike
+/// edge-connected shells, two fans touching at one point belong to the
+/// same group. Equal coordinates with different labels are irrelevant.
+/// Groups are largest first, breaking ties by first face.
+///
+/// ```
+/// use sculta_core::boundary::vertex_face_groups;
+/// let rows = [[0,1,2], [4,5,6], [7,8,4]];
+/// let groups = vertex_face_groups(9, rows.iter().map(|q| q.as_slice())).unwrap();
+/// assert_eq!(groups, [vec![1,2], vec![0]]);
+/// ```
+pub fn vertex_face_groups<'a>(
+    vertex_count: usize,
+    faces: impl IntoIterator<Item = &'a [usize]>,
+) -> Result<Vec<Vec<usize>>, String> {
+    let mut neighbors: Vec<Vec<usize>> = Vec::new();
+    let mut last = std::collections::HashMap::<usize, usize>::new();
+    for row in faces {
+        if row.len() < 3 {
+            return Err("expected polygon faces".into());
+        }
+        let current = neighbors.len();
+        neighbors.push(Vec::new());
+        for &v in row {
+            if v >= vertex_count {
+                return Err("unknown vertex label".into());
+            }
+            // A chain per vertex suffices, even at a high-valence pole.
+            if let Some(previous) = last.insert(v, current) {
+                if previous != current {
+                    neighbors[previous].push(current);
+                    neighbors[current].push(previous);
+                }
+            }
+        }
+    }
+    let ids: Vec<_> = (0..neighbors.len()).collect();
+    let mut groups = crate::uv::split_connected_components(&ids, &neighbors);
+    for group in &mut groups {
+        group.sort_unstable();
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    Ok(groups)
+}
