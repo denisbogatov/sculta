@@ -2005,3 +2005,78 @@ pub fn vertex_face_groups<'a>(
     groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
     Ok(groups)
 }
+
+/// Reusable scratch space for triangulating independent ordered rings.
+/// Triangles index input corners. Quads prefer diagonal 1-3 on equal
+/// lengths. The original polygon and its corner data remain unchanged.
+///
+/// ```
+/// use sculta_core::boundary::CornerTriangulator;
+/// let mut t = CornerTriangulator::default();
+/// let face = [[0.,0.,0.], [4.,0.,0.], [4.,2.,0.], [2.,2.,0.]];
+/// assert_eq!(t.triangles(&face).unwrap().as_slice(), &[[0,1,3],[3,1,2]]);
+/// assert!(t.triangles(&[face[0],face[2],face[1],face[3]]).is_err());
+/// ```
+pub struct CornerTriangulator {
+    mesh: crate::mesh::PolyMesh,
+}
+
+impl Default for CornerTriangulator {
+    fn default() -> Self {
+        let mut mesh = crate::mesh::PolyMesh::new();
+        mesh.add_face([0, 1, 2, 3], 0, None);
+        Self { mesh }
+    }
+}
+
+impl CornerTriangulator {
+    /// Use the mesh triangulator for diagonal choice and ear clipping.
+    /// Reject a collapsed or reversed triangle instead of emitting it.
+    pub fn triangles(
+        &mut self,
+        points: &[[f64; 3]],
+    ) -> Result<smallvec::SmallVec<[[usize; 3]; 2]>, String> {
+        use crate::math::Vec3;
+        let n = points.len();
+        if n < 3 || points.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("invalid polygon samples".into());
+        }
+        let mesh = &mut self.mesh;
+        mesh.verts.clear();
+        mesh.verts
+            .extend(points.iter().copied().map(Vec3::from_array));
+        let ring = &mut mesh.faces[0].verts;
+        ring.clear();
+        ring.extend(0..n);
+        if n == 4 {
+            // Present the preferred diagonal first to the existing tie rule.
+            ring.rotate_left(1);
+        }
+        let mut out = mesh.triangulate_face_corners(0);
+        if out.len() != n - 2 {
+            return Err("incomplete polygon fill".into());
+        }
+        if n == 4 {
+            let pair = if out[0] == [0, 1, 2] {
+                [[0, 1, 3], [3, 1, 2]]
+            } else {
+                [[1, 2, 0], [0, 2, 3]]
+            };
+            out.copy_from_slice(&pair);
+        } else if n > 4 {
+            for ear in &mut out[..n - 3] {
+                ear.rotate_left(1);
+            }
+        }
+        let normal = mesh.face_normal(0);
+        for &[a, b, c] in &out {
+            let area = (mesh.verts[b] - mesh.verts[a])
+                .cross(mesh.verts[c] - mesh.verts[a])
+                .dot(normal);
+            if !area.is_finite() || area <= 0. {
+                return Err("invalid triangle orientation".into());
+            }
+        }
+        Ok(out)
+    }
+}
