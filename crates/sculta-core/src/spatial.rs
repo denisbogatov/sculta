@@ -948,6 +948,231 @@ impl ContactScale {
     }
 }
 
+/// Result of a bracketed search, assuming a transition from clear to
+/// crossing within the bounded stroke.
+#[derive(Clone, Debug)]
+pub struct Approach {
+    /// Gap-preserving placement. None if there is not enough travel.
+    pub travel: Option<f64>,
+    pub first_blocked: f64,
+    pub witnesses: Vec<SurfaceCrossing>,
+}
+
+impl CrossingFilter {
+    /// Refine one bracket along a unit approach vector. The maximum-travel
+    /// pose must be blocked. This is not a continuous sweep: a thin obstacle
+    /// crossed and exited before that pose is not detected.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::CrossingFilter,math::Vec3};
+    /// let target = [[Vec3::ZERO,Vec3::X,Vec3::Y]];
+    /// let p = Vec3::new(0.25,0.25,0.);
+    /// let part = [[p+Vec3::Z,p+Vec3::Z*3.,Vec3::new(2.,2.,3.)]];
+    /// let query = CrossingFilter {depth:1e-8,barycentric:1e-6,determinant:1e-13};
+    /// let hit = query.approach(&target,&part,-Vec3::Z,2.,1e-4,32,|| false).unwrap().unwrap();
+    /// assert!(hit.travel.unwrap()<1. && hit.first_blocked>1.);
+    /// ```
+    pub fn approach(
+        self,
+        fixed: &[[Vec3; 3]],
+        moving: &[[Vec3; 3]],
+        direction: Vec3,
+        travel: f64,
+        tolerance: f64,
+        max_hits: usize,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<Approach>, String> {
+        if !direction.is_finite()
+            || (direction.len_sq() - 1.).abs() > 1e-6
+            || !travel.is_finite()
+            || travel <= 0.
+            || !tolerance.is_finite()
+            || tolerance <= 0.
+            || max_hits == 0
+        {
+            return Err("invalid approach limits or direction".into());
+        }
+        let mut posed = Vec::with_capacity(moving.len());
+        let mut probe = |distance: f64| -> Result<Vec<SurfaceCrossing>, String> {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            let delta = direction * distance;
+            posed.clear();
+            posed.extend(moving.iter().map(|t| t.map(|p| p + delta)));
+            let mut rows = Vec::new();
+            self.visit(fixed, &posed, 128, 32768, |h| {
+                rows.push(h);
+                rows.len() <= max_hits
+            })?;
+            if rows.len() > max_hits {
+                return Err("too many crossings".into());
+            }
+            Ok(rows)
+        };
+        let (mut lo, mut hi) = (0., travel);
+        let mut witnesses = probe(hi)?;
+        if witnesses.is_empty() {
+            return Ok(None);
+        }
+        if !probe(lo)?.is_empty() {
+            return Err("approach starts in contact".into());
+        }
+        while hi - lo > tolerance * 0.05 {
+            let mid = lo + (hi - lo) * 0.5;
+            if mid == lo || mid == hi {
+                return Err("approach precision exhausted".into());
+            }
+            let hits = probe(mid)?;
+            if hits.is_empty() {
+                lo = mid;
+            } else {
+                hi = mid;
+                witnesses = hits;
+            }
+        }
+        let offset = lo - tolerance * 0.2;
+        let safe = if offset > 0. && probe(offset)?.is_empty() {
+            Some(offset)
+        } else {
+            None
+        };
+        Ok(Some(Approach {
+            travel: safe,
+            first_blocked: hi,
+            witnesses,
+        }))
+    }
+}
+
+/// Small correction of a face patch on an established mount. Parameters are
+/// in metres. Callers must certify the actual tessellation of each trial.
+pub struct PatchFit {
+    pub vertices: Vec<usize>,
+    pub offset: Vec3,
+    pub distance: f64,
+}
+
+pub enum FitResult {
+    Unavailable,
+    Blocked(f64),
+    Ready(PatchFit),
+}
+
+impl PatchFit {
+    /// Fit a touched patch along the mount normal. A supplied approach
+    /// distance moves inward. Otherwise bracket a clear outward offset.
+    pub fn solve(
+        points: &[Vec3],
+        sizes: &[u32],
+        corners: &[u32],
+        touched: &[u32],
+        normal: Vec3,
+        inward: Option<f64>,
+        max_travel: f64,
+        tolerance: f64,
+        replay: f64,
+        max_vertices: usize,
+        mut blocked: impl FnMut(&[Vec3]) -> Result<bool, String>,
+    ) -> Result<FitResult, String> {
+        if !normal.is_finite()
+            || (normal.len_sq() - 1.).abs() > 1e-6
+            || [max_travel, tolerance, replay]
+                .iter()
+                .any(|&v| !v.is_finite() || v <= 0.)
+            || points.iter().any(|p| !p.is_finite())
+            || corners.iter().any(|&i| i as usize >= points.len())
+        {
+            return Err("invalid patch geometry or limits".into());
+        }
+        let mut start = 0;
+        let mut faces = Vec::new();
+        for &n in sizes {
+            if n < 3 || n as usize > corners.len() - start {
+                return Err("invalid patch face".into());
+            }
+            let end = start + n as usize;
+            faces.push(&corners[start..end]);
+            start = end;
+        }
+        if start != corners.len() {
+            return Err("unexpected patch corners".into());
+        }
+        let mut selected = vec![false; points.len()];
+        for &index in touched {
+            let face = faces.get(index as usize).ok_or("unknown patch face")?;
+            for &id in *face {
+                selected[id as usize] = true;
+            }
+        }
+        let vertices: Vec<_> = selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| on.then_some(i))
+            .collect();
+        if vertices.is_empty() || vertices.len() > max_vertices || vertices.len() == points.len() {
+            return Ok(FitResult::Unavailable);
+        }
+        let mut shortest = f64::INFINITY;
+        for face in faces {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+                let (i, j) = (a as usize, b as usize);
+                if selected[i] != selected[j] {
+                    shortest = shortest.min((points[i] - points[j]).len());
+                }
+            }
+        }
+        let limit = max_travel.min(0.2 * shortest);
+        if !shortest.is_finite() || limit < 0.00005 {
+            return Ok(FitResult::Unavailable);
+        }
+        let axis = if inward.is_some() { -normal } else { normal };
+        let mut trial = points.to_vec();
+        let mut check = |d: f64| -> Result<bool, String> {
+            for &id in &vertices {
+                trial[id] = points[id] + axis * d;
+            }
+            blocked(&trial)
+        };
+        let distance = if let Some(d) = inward {
+            if !d.is_finite() {
+                return Err("nonfinite approach".into());
+            }
+            d
+        } else {
+            let (mut lo, mut hi) = (0., 0.00005);
+            while check(hi)? {
+                if hi >= limit {
+                    return Ok(FitResult::Blocked(limit));
+                }
+                lo = hi;
+                hi = (hi * 3.).min(limit);
+            }
+            while hi - lo > tolerance * 0.05 {
+                let mid = (lo + hi) * 0.5;
+                if mid == lo || mid == hi {
+                    return Err("patch precision exhausted".into());
+                }
+                if check(mid)? {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let margin = (tolerance * 0.6).min((tolerance * 0.2).max(6e-6 - hi));
+            (hi + margin).min(limit)
+        };
+        if distance <= replay || distance > limit || check(distance)? {
+            return Ok(FitResult::Unavailable);
+        }
+        Ok(FitResult::Ready(Self {
+            vertices,
+            offset: axis * distance,
+            distance,
+        }))
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
