@@ -45,10 +45,7 @@ fn weld_key_q(v: Vec3, quant: f64) -> (i64, i64, i64) {
 
 // OBJ and STL contain explicit coordinates. Weld coincident positions without
 // snapping distinct vertices to the GLB import grid.
-fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
-    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
-    (bits(v.x), bits(v.y), bits(v.z))
-}
+pub(crate) use crate::formats::exact_position_key;
 
 /// Iterate Wavefront OBJ physical lines separated by `\r\n`, `\n`, or standalone `\r` (#845).
 pub(crate) fn obj_lines(text: &str) -> impl Iterator<Item = &str> {

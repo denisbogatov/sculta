@@ -1361,6 +1361,7 @@ impl BoxAlignment {
 pub struct TriangleQuery {
     tris: Vec<FastTri>,
     tree: SpatialBvh,
+    closed: std::sync::OnceLock<bool>,
     partitions: std::sync::Arc<[u32]>,
 }
 
@@ -1449,6 +1450,7 @@ impl TriangleQuery {
                     Self {
                         tris,
                         tree: SpatialBvh(index),
+                        closed: std::sync::OnceLock::new(),
                         partitions: prior.partitions.clone(),
                     },
                     IndexChange::Refit,
@@ -1524,10 +1526,65 @@ impl TriangleQuery {
             Self {
                 tris,
                 tree: SpatialBvh(index),
+                closed: std::sync::OnceLock::new(),
                 partitions: partitions.into(),
             },
             change,
         ))
+    }
+
+    /// Strict broad phase for a connected component that has already passed
+    /// a crossing check. Require a positive surface distance separately.
+    /// Directed edges must have exactly one reverse, welding positions exactly.
+    /// This does not certify a solid or test self-intersection.
+    pub fn containment_candidate(
+        &self,
+        inner: impl Iterator<Item = [Vec3; 3]>,
+        margin: f64,
+    ) -> Option<bool> {
+        if !margin.is_finite() || margin < 0. {
+            return None;
+        }
+        let bb = self.tree.0.root_aabb;
+        let mut sample = None;
+        for tri in inner {
+            sample.get_or_insert(tri[0]);
+            for p in tri {
+                if !p.is_finite() {
+                    return None;
+                }
+                if p.x <= bb.min.x
+                    || p.x >= bb.max.x
+                    || p.y <= bb.min.y
+                    || p.y >= bb.max.y
+                    || p.z <= bb.min.z
+                    || p.z >= bb.max.z
+                {
+                    return Some(false);
+                }
+            }
+        }
+        let p = sample?;
+        if !*self.closed.get_or_init(|| {
+            let mut directed = std::collections::HashSet::with_capacity(self.tris.len() * 3);
+            for t in &self.tris {
+                let [a, b, c] = t.v.map(crate::import::exact_position_key);
+                for edge in [(a, b), (b, c), (c, a)] {
+                    if !directed.insert(edge) {
+                        return false;
+                    }
+                }
+            }
+            directed.iter().all(|&(a, b)| directed.contains(&(b, a)))
+        }) || self
+            .tris
+            .iter()
+            .flat_map(|t| t.v)
+            .any(|q| (p - q).len_sq() <= margin * margin)
+        {
+            return Some(false);
+        }
+        Some(point_inside_tris(&self.tris, p))
     }
 
     /// Return the source row and nearest surface point. Exact ties prefer the first input row.
