@@ -9,8 +9,45 @@ use crate::quad_ring::interpolate;
 /// Four child charts in parent corner order. Interpolate each face separately
 /// so a boundary between two UV islands never samples across the seam.
 pub fn quad_charts<const N: usize>(values: [[f32; N]; 4]) -> [[[f32; N]; 4]; 4] {
-    let center =
-        std::array::from_fn(|k| (values.iter().map(|p| f64::from(p[k])).sum::<f64>() / 4.0) as f32);
+    weighted_charts(values, [0.25; 4])
+}
+
+/// Subdivide corner samples using the same boundary centroid as
+/// [PolyMesh::subdivide_quad_sheet]. Each edge contributes its midpoint
+/// weighted by length. Evaluate each side of a seam independently.
+pub fn sheet_charts<const N: usize>(
+    points: [crate::math::Vec3; 4],
+    values: [[f32; N]; 4],
+) -> Result<[[[f32; N]; 4]; 4], String> {
+    Ok(weighted_charts(values, perimeter_weights(points)?))
+}
+
+fn perimeter_weights(points: [crate::math::Vec3; 4]) -> Result<[f64; 4], String> {
+    let lengths: [f64; 4] = std::array::from_fn(|i| (points[(i + 1) % 4] - points[i]).len());
+    let total = lengths.iter().sum::<f64>();
+    if !total.is_finite() || lengths.contains(&0.) {
+        return Err("invalid sheet perimeter".into());
+    }
+    Ok(std::array::from_fn(|i| {
+        (lengths[i] + lengths[(i + 3) % 4]) / (2. * total)
+    }))
+}
+
+fn center_of(points: [crate::math::Vec3; 4], weights: [f64; 4]) -> crate::math::Vec3 {
+    points
+        .into_iter()
+        .zip(weights)
+        .fold(crate::math::Vec3::ZERO, |s, (p, w)| s + p * w)
+}
+
+fn weighted_charts<const N: usize>(values: [[f32; N]; 4], weights: [f64; 4]) -> [[[f32; N]; 4]; 4] {
+    let center = std::array::from_fn(|k| {
+        values
+            .iter()
+            .zip(weights)
+            .map(|(p, w)| f64::from(p[k]) * w)
+            .sum::<f64>() as f32
+    });
     let mid: [[f32; N]; 4] = std::array::from_fn(|i| interpolate(&values, i, (i + 1) % 4, 0.5));
     std::array::from_fn(|i| [values[i], mid[i], center, mid[(i + 3) % 4]])
 }
@@ -259,7 +296,7 @@ pub fn sheet_corner_normals(
     {
         return Err("expected a convex projection and derived flat normals".into());
     }
-    let center = face.face_centroid(0);
+    let center = center_of(parent, perimeter_weights(parent)?);
     let mut result = [[0.; 3]; 16];
     for i in 0..4 {
         let a = parent[i];
@@ -314,20 +351,24 @@ impl PolyMesh {
         self.refine_quad_faces(op_id, false)
     }
 
-    /// Divide open quad sheets at half-edge and face-center samples. Allow
+    /// Divide open quad sheets at midpoints and perimeter centroids. Allow
     /// nonplanar corners only for untrimmed polygons whose four turns have
-    /// the same orientation in the parent normal projection. A bilinear
+    /// the same orientation in the parent normal projection. A warped
     /// patch conserves projected area, not the sum of child area magnitudes.
     ///
     /// ```
     /// use sculta_core::{PolyMesh, math::Vec3};
     /// let mut m = PolyMesh::new();
-    /// m.verts = vec![Vec3::ZERO, Vec3::X, Vec3::new(1.,1.,0.2), Vec3::Y];
+    /// m.verts = vec![Vec3::ZERO, Vec3::X, Vec3::new(1.,1.,0.25), Vec3::Y];
     /// m.add_face([0,1,2,3], 0, None);
     /// assert!(m.subdivide_quads(1).is_err());
     /// let out = m.subdivide_quad_sheet(1).unwrap();
     /// assert_eq!(out.faces.len(), 4);
-    /// assert_eq!(out.verts[8].to_array(), [0.5,0.5,0.05]);
+    /// let r = 1.0625_f64.sqrt();
+    /// assert!((out.verts[8].z - 0.125*r/(1.+r)).abs() < 1e-14);
+    /// let charts = sculta_core::quad_refine::sheet_charts(
+    ///     std::array::from_fn(|i| m.verts[i]), [[0.], [0.], [0.25], [0.]]).unwrap();
+    /// assert_eq!(charts[0][2][0], out.verts[8].z as f32);
     /// let points = std::array::from_fn(|i| out.verts[out.faces[i/4].verts[i%4]]);
     /// let mut packed = out.clone();
     /// for p in &mut packed.verts {
@@ -370,7 +411,17 @@ impl PolyMesh {
                 return Err("Expected planar convex quads".into());
             }
             let face = &self.faces[fi];
-            let pivot = self.face_centroid(fi);
+            let corners = std::array::from_fn(|i| self.verts[face.verts[i]]);
+            let weights = if sheet {
+                perimeter_weights(corners)?
+            } else {
+                [0.25; 4]
+            };
+            let pivot = if sheet {
+                center_of(corners, weights)
+            } else {
+                self.face_centroid(fi)
+            };
             let area = self.face_area(fi);
             let normal = self.face_normal(fi);
             if !pivot.is_finite() || !area.is_finite() || area <= 0.0 {
@@ -383,10 +434,10 @@ impl PolyMesh {
                 }
             }
             let center = out.add_vert(pivot);
-            let uv =
-                (!face.uvs.is_empty()).then(|| quad_charts(std::array::from_fn(|i| face.uvs[i])));
+            let uv = (!face.uvs.is_empty())
+                .then(|| weighted_charts(std::array::from_fn(|i| face.uvs[i]), weights));
             let colors = (!face.colors.is_empty())
-                .then(|| quad_charts(std::array::from_fn(|i| face.colors[i])));
+                .then(|| weighted_charts(std::array::from_fn(|i| face.colors[i]), weights));
             let mut total = 0.0;
             for i in 0..4 {
                 let mut child = face.clone();
