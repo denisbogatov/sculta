@@ -289,13 +289,30 @@ pub(crate) fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 
 /// Squared distance from `p` to triangle `t` and the barycentric weights of its nearest point,
 /// or `None` for a degenerate triangle.
-pub(crate) fn closest_barycentric_on_tri(p: Vec3, t: &[Vec3; 3]) -> Option<(f64, [f64; 3])> {
+///
+/// ```
+/// use sculta_core::{math::Vec3, spatial::closest_barycentric_on_tri};
+/// let tri = [Vec3::new(0.,0.,0.), Vec3::new(1.,1.,0.), Vec3::new(0.2f32 as f64,0.,0.)];
+/// let middle = (tri[1] + tri[2]) * 0.5;
+/// assert_eq!(closest_barycentric_on_tri(middle,&tri),Some((0.,[0.,0.5,0.5])));
+/// ```
+pub fn closest_barycentric_on_tri(p: Vec3, t: &[Vec3; 3]) -> Option<(f64, [f64; 3])> {
     let q = closest_pt_on_tri(p, t[0], t[1], t[2]);
     let (e0, e1, e2) = (t[1] - t[0], t[2] - t[0], q - t[0]);
     let (d00, d01, d11) = (e0.dot(e0), e0.dot(e1), e1.dot(e1));
     let den = d00 * d11 - d01 * d01;
     if !den.is_finite() || den.abs() <= 1e-300 {
         return None;
+    }
+    // A round trip through the Gram matrix can perturb an exact half by
+    // one ulp, enough to flip a tie when narrowing corner data to f32.
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        if p == (t[i] + t[j]) * 0.5 && p - t[i] == t[j] - p && !t.contains(&p) {
+            let mut weights = [0.; 3];
+            weights[i] = 0.5;
+            weights[j] = 0.5;
+            return Some((0., weights));
+        }
     }
     let (d20, d21) = (e2.dot(e0), e2.dot(e1));
     let w1 = ((d11 * d20 - d01 * d21) / den).clamp(0.0, 1.0);
