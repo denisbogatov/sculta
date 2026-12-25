@@ -1125,6 +1125,255 @@ impl ChartSeed {
     }
 }
 
+/// A cap and a complete band of quads, in cap order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FaceBand {
+    pub cap: usize,
+    /// Source corner corresponding to the first cap corner.
+    pub start: usize,
+    pub walls: Vec<usize>,
+}
+
+impl ComponentRemap {
+    /// Locate the one all-new cap and align its sides to an original polygon.
+    /// Input face indices refer to the supplied subset. The sides determine
+    /// the rotation, even on a symmetric cap. No geometric guess is made.
+    ///
+    /// ```
+    /// use sculta_core::boundary::{ComponentRemap,FaceBand};
+    /// let map=ComponentRemap::new(3,6,&[(1,0),(2,1),(0,2)]).unwrap();
+    /// let rows=[&[1,2,4,3][..],&[4,5,3],&[0,1,3,5],&[2,0,5,4]];
+    /// let band=map.face_band(&[0,1,2], &rows).unwrap();
+    /// assert_eq!(band,FaceBand{cap:1,start:1,walls:vec![3,2,0]});
+    /// ```
+    pub fn face_band(&self, base: &[usize], rows: &[&[usize]]) -> Option<FaceBand> {
+        if base.len() < 3
+            || rows.len() != base.len() + 1
+            || rows
+                .iter()
+                .any(|r| r.iter().any(|&v| v >= self.sources.len()))
+        {
+            return None;
+        }
+        let mut candidates = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.len() == base.len() && r.iter().all(|&v| self.sources[v].is_none()));
+        let (cap, top) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let mut bottom = self.picks(base).ok()?;
+        let slots = (0..rows.len()).filter(|&j| j != cap).collect::<Vec<_>>();
+        let first = slots
+            .iter()
+            .map(|&j| rows[j])
+            .find(|r| r.len() == 4 && r[3] == top[0])?;
+        let start = bottom.iter().position(|&id| id == first[0])?;
+        bottom.rotate_left(start);
+        let order = band_order(&bottom, top, slots.iter().map(|&j| rows[j]))?;
+        Some(FaceBand {
+            cap,
+            start,
+            walls: order.into_iter().map(|i| slots[i]).collect(),
+        })
+    }
+}
+
+impl FaceBand {
+    /// Validate the directed band against one whole mesh replacement.
+    /// Ok(None) denotes an unrelated edit. A plausible band with incomplete
+    /// or ambiguous evidence is an error. Coincident points are not welded.
+    /// This test checks unchanged base positions and surviving face cycles,
+    /// not the depth or planarity of the new cap.
+    ///
+    /// ```
+    /// use sculta_core::{boundary::{FaceBand, ComponentRemap},mesh::PolyMesh,math::Vec3};
+    /// let mut src=PolyMesh::new();
+    /// src.verts=vec![Vec3::ZERO,Vec3::X,Vec3::Y];
+    /// src.add_face(vec![0,1,2],0,None);
+    /// let mut dst=src.clone();
+    /// dst.verts.extend(src.verts.iter().map(|&v|v+Vec3::Z));
+    /// dst.faces[0].verts=vec![3,4,5].into();
+    /// for row in [[0,1,4,3],[1,2,5,4],[2,0,3,5]] {dst.add_face(row.to_vec(),0,None);}
+    /// let points=ComponentRemap::new(3,6,&[(0,0),(1,1),(2,2)]).unwrap();
+    /// let faces=ComponentRemap::new(1,4,&[]).unwrap();
+    /// let (id,band)=FaceBand::replacement(&src,&dst,&points,&faces).unwrap().unwrap();
+    /// assert_eq!(band.wall_normals(&src,id,&dst,false,1e-8,0.).unwrap().len(),3);
+    /// dst.faces[2].verts.reverse();
+    /// assert!(FaceBand::replacement(&src,&dst,&points,&faces).is_err());
+    /// ```
+    pub fn replacement(
+        before: &crate::mesh::PolyMesh,
+        after: &crate::mesh::PolyMesh,
+        points: &ComponentRemap,
+        faces: &ComponentRemap,
+    ) -> Result<Option<(usize, Self)>, String> {
+        if points.before != before.verts.len()
+            || points.sources.len() != after.verts.len()
+            || faces.before != before.faces.len()
+            || faces.sources.len() != after.faces.len()
+        {
+            return Err("unrelated remap sizes".into());
+        }
+        let n = after.faces.len().saturating_sub(before.faces.len());
+        if n < 3 || after.verts.len() != before.verts.len() + n {
+            return Ok(None);
+        }
+        let mut missing = (0..before.faces.len()).filter(|i| !faces.targets.contains_key(i));
+        let pending: Vec<_> = faces
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(j, id)| id.is_none().then_some(j))
+            .collect();
+        if missing.clone().any(|i| before.faces[i].verts.len() != n)
+            || pending.iter().any(|&j| {
+                let size = after.faces[j].verts.len();
+                size != 4 && size != n
+            })
+            || (n != 4
+                && pending
+                    .iter()
+                    .filter(|&&j| after.faces[j].verts.len() == 4)
+                    .count()
+                    != n)
+        {
+            return Ok(None);
+        }
+        let Some(donor) = missing.next() else {
+            return Ok(None);
+        };
+        if missing.next().is_some() {
+            if pending.iter().any(|&j| {
+                after.faces[j]
+                    .verts
+                    .iter()
+                    .all(|&v| points.sources.get(v) == Some(&None))
+            }) {
+                return Err("multiple possible cap sources".into());
+            }
+            return Ok(None);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if points.targets.len() != before.verts.len()
+            || after.verts.iter().enumerate().any(|(j, p)| {
+                !p.is_finite()
+                    || !seen.insert(p.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() }))
+                    || points.sources[j].is_some_and(|i| before.verts[i].to_array() != p.to_array())
+            })
+        {
+            return Err("unverified band positions".into());
+        }
+        for (&i, &j) in &faces.targets {
+            let original = &before.faces[i].verts;
+            let current = &after.faces[j].verts;
+            let start = current
+                .first()
+                .and_then(|&id| points.sources.get(id))
+                .copied()
+                .flatten()
+                .and_then(|v| original.iter().position(|&p| p == v))
+                .ok_or("lost first corner")?;
+            if original.len() != current.len()
+                || current.iter().enumerate().any(|(k, &v)| {
+                    points.sources.get(v) != Some(&Some(original[(start + k) % original.len()]))
+                })
+            {
+                return Err("surviving cycle changed".into());
+            }
+        }
+        let rows = pending
+            .iter()
+            .map(|&i| after.faces[i].verts.as_slice())
+            .collect::<Vec<_>>();
+        let mut band = points
+            .face_band(&before.faces[donor].verts, &rows)
+            .ok_or("incomplete directed band")?;
+        band.cap = pending[band.cap];
+        for id in &mut band.walls {
+            *id = pending[*id];
+        }
+        Ok(Some((donor, band)))
+    }
+    /// Verify a translated cap or a parallel inward recess. Return one
+    /// outward geometric normal per directed wall. The two tolerances are
+    /// respectively a distance and a minimum (twice) donor area.
+    pub fn wall_normals(
+        &self,
+        before: &crate::mesh::PolyMesh,
+        donor: usize,
+        after: &crate::mesh::PolyMesh,
+        recessed: bool,
+        distance: f64,
+        min_area: f64,
+    ) -> Option<Vec<crate::math::Vec3>> {
+        let bottom = &before.faces.get(donor)?.verts;
+        let top = &after.faces.get(self.cap)?.verts;
+        let n = bottom.len();
+        if n < 3
+            || self.start >= n
+            || top.len() != n
+            || self.walls.len() != n
+            || !distance.is_finite()
+            || distance < 0.
+            || !min_area.is_finite()
+            || min_area < 0.
+        {
+            return None;
+        }
+        let mut delta = Vec::with_capacity(n);
+        for (i, &id) in top.iter().enumerate() {
+            let a = *before.verts.get(bottom[(i + self.start) % n])?;
+            let b = *after.verts.get(id)?;
+            if !(b - a).is_finite() {
+                return None;
+            }
+            delta.push(b - a);
+        }
+        let range = |values: &[f64]| {
+            let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            values.iter().all(|v| v.is_finite()) && hi - lo <= distance
+        };
+        if recessed {
+            let axis = before.face_normal(donor);
+            if 2. * before.face_area(donor) <= min_area
+                || after.face_normal(self.cap).dot(axis) <= 0.
+            {
+                return None;
+            }
+            let depth = delta.iter().map(|d| d.dot(axis)).collect::<Vec<_>>();
+            let plane = bottom
+                .iter()
+                .map(|&v| before.verts[v].dot(axis))
+                .collect::<Vec<_>>();
+            if depth.iter().any(|&v| v >= 0.) || !range(&depth) || !range(&plane) {
+                return None;
+            }
+        } else if (0..3).any(|k| !range(&delta.iter().map(|d| d.to_array()[k]).collect::<Vec<_>>()))
+        {
+            return None;
+        }
+        self.walls
+            .iter()
+            .enumerate()
+            .map(|(i, &wall)| {
+                let row = &after.faces.get(wall)?.verts;
+                if row.len() != 4
+                    || row[3] != top[i]
+                    || row[2] != top[(i + 1) % n]
+                    || row.iter().any(|&v| v >= after.verts.len())
+                {
+                    return None;
+                }
+                let normal = after.face_normal(wall);
+                (normal.is_finite() && normal.len_sq() > 0.).then_some(normal)
+            })
+            .collect()
+    }
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
