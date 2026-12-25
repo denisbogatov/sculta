@@ -3778,6 +3778,87 @@ impl CopyReceipt {
     }
 }
 
+impl ReflectionChannels {
+    /// Match one reflected mesh with exact coordinates. First corners may
+    /// rotate, but the polygon sequence and the reversed winding must hold.
+    /// Returns target-to-source point indices and flattened channel donors.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,spatial::ReflectionChannels,ops};
+    /// let m=make_box(1.,1.,1.,1);
+    /// let r=ops::mirror_mesh(&m,'x',false,0).unwrap();
+    /// let (_,channels)=ReflectionChannels::between(&m,&r,0).unwrap();
+    /// assert_eq!(&channels.corners[..4],&[3,2,1,0]);
+    /// assert_eq!(&channels.sides[..4],&[2,1,0,3]);
+    /// ```
+    pub fn between(
+        source: &crate::mesh::PolyMesh,
+        output: &crate::mesh::PolyMesh,
+        axis: usize,
+    ) -> Result<(Vec<usize>, Self), String> {
+        use std::collections::{HashMap, HashSet};
+        let n = source.verts.len();
+        if n == 0
+            || n != output.verts.len()
+            || source.faces.is_empty()
+            || source.faces.len() != output.faces.len()
+        {
+            return Err("reflection changed mesh size".into());
+        }
+        let mut map = Self::new(source.faces.iter().map(|f| f.verts.len()), axis)?;
+        let key = |v: Vec3| v.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() });
+        let points = signed_axes(&source.verts, map.axes)?;
+        let mut index: HashMap<_, _> = points
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (key(p), i))
+            .collect();
+        if index.len() != n {
+            return Err("ambiguous reflected point".into());
+        }
+        let vertices = output
+            .verts
+            .iter()
+            .map(|p| {
+                index
+                    .remove(&key(*p))
+                    .ok_or_else(|| "reflection has no exact point bijection".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut covered = vec![false; n];
+        let mut seen = HashSet::new();
+        let mut offset = 0;
+        for (a, b) in source.faces.iter().zip(&output.faces) {
+            let size = a.verts.len();
+            let mut ids = a.verts.to_vec();
+            ids.sort_unstable();
+            if size != b.verts.len() || ids.windows(2).any(|p| p[0] == p[1]) || !seen.insert(ids) {
+                return Err("expected distinct reflection polygons".into());
+            }
+            let start = a
+                .verts
+                .iter()
+                .position(|v| Some(v) == vertices.get(b.verts[0]))
+                .ok_or("missing reflected first corner")?;
+            let corners = &mut map.corners[offset..offset + size];
+            corners.rotate_right(start);
+            map.sides[offset..offset + size].rotate_right(start);
+            for (&to, &corner) in b.verts.iter().zip(corners.iter()) {
+                let from = a.verts[corner - offset];
+                if vertices.get(to) != Some(&from) {
+                    return Err("reflection did not reverse the directed loop".into());
+                }
+                covered[from] = true;
+            }
+            offset += size;
+        }
+        if covered.contains(&false) {
+            return Err("unreferenced reflection vertex".into());
+        }
+        Ok((vertices, map))
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
