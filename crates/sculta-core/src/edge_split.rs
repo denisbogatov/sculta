@@ -158,6 +158,8 @@ pub struct DivisionReadback {
     pub retained: Vec<usize>,
     /// Inserted vertices in directed edge order.
     pub inserted: Vec<usize>,
+    /// Face-local UVs of the divided source in directed polygon order.
+    pub uvs: Vec<[f32; 2]>,
     pub selected: Vec<[usize; 2]>,
     /// Ordered source corner labels and interpolation numerators.
     pub corners: Vec<Vec<([usize; 2], u8)>>,
@@ -195,6 +197,42 @@ pub fn division_readback(
     cuts: usize,
     selected: &[[usize; 2]],
 ) -> Result<DivisionReadback, String> {
+    division_readback_at(source, target, edges, cuts, selected, None)
+}
+
+/// Like [division_readback], but verify the exact decimal round trip of
+/// inserted points as well. Never let a reader move an original point or
+/// turn two distinct points into coincident vertices.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::stored_position,
+///     edge_split::{division_readback_at,packed_division},math::Vec3};
+/// let b = make_box(2.,4.,6.,1);
+/// let e = [[b.faces[0].verts[0], b.faces[0].verts[1]]];
+/// let mut m = packed_division(&b,&e,2).unwrap().mesh;
+/// let mut ids = [usize::MAX; 10];
+/// let old = std::mem::take(&mut m.verts);
+/// for face in &mut m.faces {
+///     for v in &mut face.verts {
+///         if ids[*v] == usize::MAX {
+///             ids[*v] = m.verts.len();
+///             m.verts.push(Vec3::from_array(stored_position(old[*v], 6).unwrap()));
+///         }
+///         *v = ids[*v];
+///     }
+/// }
+/// assert!(division_readback_at(&b,&m,&e,2,&e,Some(6)).is_ok());
+/// m.verts[1].x += 1e-6;
+/// assert!(division_readback_at(&b,&m,&e,2,&e,Some(6)).is_err());
+/// ```
+pub fn division_readback_at(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    edges: &[[usize; 2]],
+    cuts: usize,
+    selected: &[[usize; 2]],
+    decimals: Option<usize>,
+) -> Result<DivisionReadback, String> {
     let division = packed_division(source, edges, cuts)?;
     let expected = &division.mesh;
     if expected.verts.len() != target.verts.len() || expected.faces.len() != target.faces.len() {
@@ -211,6 +249,20 @@ pub fn division_readback(
             if actual != id {
                 return Err("changed division corner order".into());
             }
+        }
+    }
+    if let Some(precision) = decimals {
+        let mut distinct = HashSet::new();
+        for (v, &id) in ids.iter().enumerate() {
+            let p = points.get_mut(id).ok_or("unused division vertex")?;
+            let packed = crate::quad_ring::stored_position(*p, precision)?;
+            if v < source.verts.len() && p.to_array() != packed {
+                return Err("reader moved original division point".into());
+            }
+            if !distinct.insert(packed.map(|x| (x + 0.).to_bits())) {
+                return Err("reader merged subdivision points".into());
+            }
+            *p = crate::math::Vec3::from_array(packed);
         }
     }
     if points != target.verts {
@@ -247,6 +299,77 @@ pub fn division_readback(
         retained: ids,
         inserted,
         selected: picks,
+        uvs: expected
+            .faces
+            .iter()
+            .flat_map(|f| f.uvs.iter().copied())
+            .collect(),
         corners: division.corners,
     })
+}
+
+/// Recover the exact per-face layers of a proposed packed division. The
+/// source indices in the edge list follow first use. The proposal may use
+/// any bijective vertex numbering but must preserve polygon and corner order.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,edge_split::{packed_division,verify_division}};
+/// let b = make_box(2.,4.,6.,1);
+/// let q = &b.faces[0].verts;
+/// let mut m = packed_division(&b, &[[q[0], q[1]]], 2).unwrap().mesh;
+/// assert!(verify_division(&b,&m,&[[0,1]],2).is_ok());
+/// m.verts[8].x += 0.1;
+/// assert!(verify_division(&b,&m,&[[0,1]],2).is_err());
+/// ```
+pub fn verify_division(
+    source: &PolyMesh,
+    proposal: &PolyMesh,
+    edges: &[[usize; 2]],
+    cuts: usize,
+) -> Result<PolyMesh, String> {
+    let mut seen = HashSet::new();
+    let order: Vec<_> = source
+        .faces
+        .iter()
+        .flat_map(|f| f.verts.iter().copied())
+        .filter(|&v| seen.insert(v))
+        .collect();
+    let mut input = Vec::with_capacity(edges.len());
+    for &[a, b] in edges {
+        input.push([
+            *order.get(a).ok_or("missing first endpoint")?,
+            *order.get(b).ok_or("missing second endpoint")?,
+        ]);
+    }
+    let out = packed_division(source, &input, cuts)?.mesh;
+    if out.faces.len() != proposal.faces.len() || out.verts.len() != proposal.verts.len() {
+        return Err("changed edge division dimensions".into());
+    }
+    let mut mapped = vec![None; out.verts.len()];
+    let mut used = HashSet::new();
+    for (a, b) in out.faces.iter().zip(&proposal.faces) {
+        if a.verts.len() != b.verts.len() {
+            return Err("changed edge division face".into());
+        }
+        for (&v, &w) in a.verts.iter().zip(&b.verts) {
+            if let Some(id) = mapped[v] {
+                if id != w {
+                    return Err("split vertex disconnected".into());
+                }
+            } else if used.insert(w)
+                && proposal
+                    .verts
+                    .get(w)
+                    .is_some_and(|p| p.to_f32_array() == out.verts[v].to_f32_array())
+            {
+                mapped[v] = Some(w);
+            } else {
+                return Err("changed division position".into());
+            }
+        }
+    }
+    if used.len() != out.verts.len() {
+        return Err("unused division vertex".into());
+    }
+    Ok(out)
 }
