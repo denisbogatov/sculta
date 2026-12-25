@@ -737,10 +737,7 @@ impl EdgeAdjacency {
         let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
         let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
         for (fi, f) in loops.into_iter().enumerate() {
-            let n = f.len();
-            for i in 0..n {
-                let u = f[i];
-                let v = f[(i + 1) % n];
+            for (u, v) in crate::boundary::sides(f) {
                 if u == v {
                     continue;
                 }

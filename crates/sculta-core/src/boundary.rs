@@ -4,6 +4,83 @@
 use crate::mesh::EdgeAdjacency;
 use std::collections::BTreeMap;
 
+/// Undirected edges numbered by first use in the original face loops.
+/// Each corner maps to the outgoing edge, including the closing edge.
+/// Owner indices follow face order, even on non-manifold input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PolygonEdges {
+    pub edges: Vec<[usize; 2]>,
+    pub corner_edges: Vec<usize>,
+    pub owners: Vec<Vec<usize>>,
+    pub neighbors: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+/// Index authoring polygons without welding or introducing diagonals.
+/// Sparse labels are allowed. The map's values follow first edge use,
+/// not angular order. This does not certify a manifold surface.
+///
+/// ```
+/// use sculta_core::boundary::polygon_edges;
+/// let topo = polygon_edges([&[4,9,2,7][..], &[2,9,6]]).unwrap();
+/// assert_eq!(topo.edges[1], [2,9]);
+/// assert_eq!(topo.corner_edges, [0,1,2,3,1,4,5]);
+/// assert_eq!(topo.owners[1], [0,1]);
+/// assert_eq!(topo.neighbors[&9], [4,2,6]);
+/// assert!(polygon_edges([&[0,1,1][..]]).is_err());
+/// ```
+pub fn polygon_edges<'a>(
+    faces: impl IntoIterator<Item = &'a [usize]>,
+) -> Result<PolygonEdges, String> {
+    use std::collections::HashMap;
+    let mut corner_edges = Vec::new();
+    let mut owners = Vec::<Vec<usize>>::new();
+    let mut neighbors = HashMap::<usize, Vec<usize>>::new();
+    let edges = ordered_pairs(faces, |i, id, [u, v]| {
+        if id == owners.len() {
+            owners.push(Vec::new());
+            neighbors.entry(u).or_default().push(v);
+            neighbors.entry(v).or_default().push(u);
+        }
+        owners[id].push(i);
+        corner_edges.push(id);
+    })?;
+    Ok(PolygonEdges {
+        edges,
+        corner_edges,
+        owners,
+        neighbors,
+    })
+}
+
+pub(crate) fn ordered_pairs<'a>(
+    faces: impl IntoIterator<Item = &'a [usize]>,
+    mut visit: impl FnMut(usize, usize, [usize; 2]),
+) -> Result<Vec<[usize; 2]>, String> {
+    let mut ids = std::collections::HashMap::new();
+    let mut edges = Vec::new();
+    for (i, row) in faces.into_iter().enumerate() {
+        if row.len() < 3 {
+            return Err("edges: incomplete face".into());
+        }
+        for (u, v) in sides(row) {
+            if u == v {
+                return Err("edges: repeated adjacent vertex".into());
+            }
+            let pair = crate::mesh::edge_key(u, v);
+            let id = *ids.entry(pair).or_insert_with(|| {
+                edges.push([pair.0, pair.1]);
+                edges.len() - 1
+            });
+            visit(i, id, edges[id]);
+        }
+    }
+    Ok(edges)
+}
+
+pub(crate) fn sides(row: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    row.iter().copied().zip(row.iter().copied().cycle().skip(1))
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {

@@ -2,10 +2,9 @@
 //! Blender Authors, node_geo_mesh_subdivide.cc, simple_subdivide_mesh
 //! (fbe6228777e7, GPL-2.0-or-later).
 
-use crate::mesh::{edge_key, PolyMesh};
-use crate::quad_ring::interpolate;
 use crate::MeshInvariants;
-use std::collections::HashSet;
+use crate::mesh::PolyMesh;
+use crate::quad_ring::interpolate;
 
 /// Four child charts in parent corner order. Interpolate each face separately
 /// so a boundary between two UV islands never samples across the seam.
@@ -23,19 +22,13 @@ impl PolyMesh {
     /// of face f and retains its lineage, tags, material and surface.
     /// Does not check input self-intersections.
     pub fn subdivide_quads(&self, op_id: u32) -> Result<Self, String> {
-        let mut seen = HashSet::new();
-        let mut edges = Vec::new();
-        for f in &self.faces {
-            if f.verts.len() != 4 {
-                return Err("Expected quad faces".into());
-            }
-            for i in 0..4 {
-                let (a, b) = edge_key(f.verts[i], f.verts[(i + 1) % 4]);
-                if seen.insert((a, b)) {
-                    edges.push([a, b]);
-                }
-            }
+        if self.faces.iter().any(|f| f.verts.len() != 4) {
+            return Err("Expected quad faces".into());
         }
+        let edges = crate::boundary::ordered_pairs(
+            self.faces.iter().map(|f| f.verts.as_slice()),
+            |_, _, _| {},
+        )?;
         let mut out = self.bisect_edges(&edges)?;
         let rings = std::mem::take(&mut out.faces);
         for (fi, ring) in rings.iter().enumerate() {
