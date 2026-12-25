@@ -1687,13 +1687,9 @@ impl PolyMesh {
         if fv.len() < 3 {
             return 0.0;
         }
-        let mut area_vec = Vec3::ZERO;
-        let v0 = self.verts[fv[0]];
-        for i in 1..(fv.len() - 1) {
-            let e1 = self.verts[fv[i]] - v0;
-            let e2 = self.verts[fv[i + 1]] - v0;
-            area_vec += e1.cross(e2);
-        }
+        let area_vec = Vec3::from_array(crate::boundary::polygon_vector(
+            fv.iter().map(|&id| self.verts[id].to_array()), true,
+        ));
         0.5 * area_vec.len()
     }
 

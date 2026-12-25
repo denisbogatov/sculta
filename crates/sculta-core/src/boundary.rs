@@ -2288,3 +2288,58 @@ pub fn checked_flat_normals(
     }
     Ok(normals)
 }
+
+/// Twice the oriented area of a polygon, in the input precision. Use
+/// the first vertex as origin to reduce cancellation, or keep the input
+/// frame to match previously sampled coordinates. The magnitude gives
+/// twice the projected area even when the ring is not flat.
+///
+/// ```
+/// use sculta_core::boundary::polygon_vector;
+/// let p = [[1f32,1.,2.], [3.,1.,2.], [3.,2.,2.], [1.,2.,2.]];
+/// assert_eq!(polygon_vector(p, true), [0.,0.,4.]);
+/// assert_eq!(sculta_core::boundary::quad_vector(p), [0.,0.,4.]);
+/// assert_eq!(polygon_vector(p.into_iter().rev(), false), [0.,0.,-4.]);
+/// ```
+pub fn polygon_vector<T>(ring: impl IntoIterator<Item = [T; 3]>, local: bool) -> [T; 3]
+where
+    T: Copy + Default + std::ops::Sub<Output = T> + std::ops::Mul<Output = T> + std::ops::AddAssign,
+{
+    let mut points = ring.into_iter();
+    let mut sum = [T::default(); 3];
+    let Some(origin) = points.next() else { return sum };
+    let translate = |p: [T; 3]| if local { difference(p, origin) } else { p };
+    let mut prev = if local {
+        let Some(p) = points.next() else { return sum };
+        translate(p)
+    } else {
+        origin
+    };
+    for next in points.map(translate).chain((!local).then_some(origin)) {
+        for (total, x) in sum.iter_mut().zip(vector_product(prev, next)) {
+            *total += x;
+        }
+        prev = next;
+    }
+    sum
+}
+
+/// Oriented double area of a quad using its two diagonals. This can
+/// differ in the last bits from a sum of triangle area vectors.
+pub fn quad_vector<T>([a, b, c, d]: [[T; 3]; 4]) -> [T; 3]
+where
+    T: Copy + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
+{
+    vector_product(difference(c, a), difference(d, b))
+}
+
+fn difference<T: Copy + std::ops::Sub<Output = T>>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+fn vector_product<T>([x, y, z]: [T; 3], [u, v, w]: [T; 3]) -> [T; 3]
+where
+    T: Copy + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
+{
+    [y * w - z * v, z * u - x * w, x * v - y * u]
+}

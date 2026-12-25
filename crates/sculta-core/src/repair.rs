@@ -90,13 +90,9 @@ fn face_area_vec(verts: &[Vec3], ring: &[usize]) -> Vec3 {
     if ring.len() < 3 {
         return Vec3::ZERO;
     }
-    let p0 = verts[ring[0]];
-    let mut sum = Vec3::ZERO;
-    for i in 1..(ring.len() - 1) {
-        let e1 = verts[ring[i]] - p0;
-        let e2 = verts[ring[i + 1]] - p0;
-        sum += e1.cross(e2);
-    }
+    let sum = Vec3::from_array(crate::boundary::polygon_vector(
+        ring.iter().map(|&id| verts[id].to_array()), true,
+    ));
     sum * 0.5
 }
 
