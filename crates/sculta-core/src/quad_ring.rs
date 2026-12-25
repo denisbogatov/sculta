@@ -1489,6 +1489,48 @@ pub fn landmark_strip(
     })
 }
 
+/// Orthonormal placement with local axes stored as columns. Translations
+/// apply to points only. Reflected frames are also supported.
+pub struct PointFrame {
+    origin: Vec3,
+    axes: [[f64; 3]; 3],
+    inverse: [[f64; 3]; 3],
+}
+
+impl PointFrame {
+    pub fn new(origin: Vec3, axes: [[f64; 3]; 3]) -> Result<Self, String> {
+        if !origin.is_finite() {
+            return Err("invalid placement origin".into());
+        }
+        let inverse: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
+        for (i, &axis) in inverse.iter().enumerate() {
+            for (j, &other) in inverse.iter().enumerate() {
+                let dot = Vec3::from_array(axis).dot(Vec3::from_array(other));
+                if !dot.is_finite() || (dot - if i == j { 1. } else { 0. }).abs() > 1e-6 {
+                    return Err("expected orthonormal placement axes".into());
+                }
+            }
+        }
+        Ok(Self {
+            origin,
+            axes,
+            inverse,
+        })
+    }
+
+    pub fn local_vector(&self, v: Vec3) -> Vec3 {
+        v.mul_mat3(&self.inverse)
+    }
+
+    pub fn local_point(&self, p: Vec3) -> Vec3 {
+        self.local_vector(p - self.origin)
+    }
+
+    pub fn placed_point(&self, p: Vec3) -> Vec3 {
+        p.mul_mat3(&self.axes) + self.origin
+    }
+}
+
 /// Preview indexed translations in a placed mesh, returning the corresponding
 /// unplaced landmarks for replay. The columns of the orthonormal placement
 /// matrix are the local axes in mesh space. Only positions use the origin.
@@ -1512,15 +1554,7 @@ pub fn placed_landmarks(
     minimum: f64,
     radius: f64,
 ) -> Result<(StripGeometry, Vec<[Vec3; 2]>), String> {
-    let inverse: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| placement[j][i]));
-    for (i, &axis) in inverse.iter().enumerate() {
-        for (j, &other) in inverse.iter().enumerate() {
-            let dot = Vec3::from_array(axis).dot(Vec3::from_array(other));
-            if !dot.is_finite() || (dot - if i == j { 1. } else { 0. }).abs() > 1e-6 {
-                return Err("expected orthonormal placement axes".into());
-            }
-        }
-    }
+    let frame = PointFrame::new(origin, placement)?;
     if shifts.is_empty()
         || !minimum.is_finite()
         || minimum < 0.
@@ -1532,8 +1566,8 @@ pub fn placed_landmarks(
     let mut local = Vec::with_capacity(shifts.len());
     for &(id, delta) in shifts {
         let &p = input.verts.get(id).ok_or("missing point index")?;
-        let anchor = (p - origin).mul_mat3(&inverse);
-        let offset = (delta * strength).mul_mat3(&inverse);
+        let anchor = frame.local_point(p);
+        let offset = frame.local_vector(delta * strength);
         if !anchor.is_finite() || !offset.is_finite() {
             return Err("nonfinite local landmark".into());
         }
@@ -1545,4 +1579,113 @@ pub fn placed_landmarks(
         return Err("placed landmark changed point index".into());
     }
     Ok((draft, local))
+}
+
+/// Resolve a fractional box and displacement against the same immutable
+/// extents. Margin is an absolute distance. A flat axis has no displacement.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, quad_ring::bounds_mask, math::Vec3};
+/// let b = make_box(2., 4., 6., 1);
+/// let upper = [Vec3::Y * 0.5, Vec3::new(1.,1.,1.)];
+/// let (mask, shift) = bounds_mask(&b, upper, Vec3::Y * 0.1, 1e-6).unwrap();
+/// assert_eq!(mask.iter().filter(|&&v| v).count(), 4);
+/// assert_eq!(shift, Vec3::Y * 0.4);
+/// ```
+pub fn bounds_mask(
+    mesh: &PolyMesh,
+    region: [Vec3; 2],
+    offset: Vec3,
+    margin: f64,
+) -> Result<(Vec<bool>, Vec3), String> {
+    let bounds = mesh.aabb();
+    if !bounds.is_valid() || !margin.is_finite() || margin < 0. {
+        return Err("invalid mask bounds or margin".into());
+    }
+    let size = bounds.size().to_array();
+    let relative = |v: Vec3| Vec3::from_array(std::array::from_fn(|i| v.to_array()[i] * size[i]));
+    let [lo, hi] = region.map(|v| bounds.min + relative(v));
+    let shift = relative(offset);
+    if !lo.is_finite()
+        || !hi.is_finite()
+        || !shift.is_finite()
+        || mesh.verts.iter().any(|p| !p.is_finite())
+    {
+        return Err("nonfinite mask or movement".into());
+    }
+    let mask = mesh
+        .verts
+        .iter()
+        .map(|p| {
+            (0..3).all(|i| {
+                let v = p.to_array()[i];
+                v >= lo.to_array()[i] - margin && v <= hi.to_array()[i] + margin
+            })
+        })
+        .collect();
+    Ok((mask, shift))
+}
+
+/// Displacements a decimal round trip will actually store. Reject any drift
+/// of a locked coordinate (one whose requested value equals its source).
+pub fn stored_displacement(
+    point: Vec3,
+    target: Vec3,
+    decimals: usize,
+    tolerance: f64,
+) -> Result<Vec3, String> {
+    let saved = decimal_position(target, decimals)?;
+    if !point.is_finite()
+        || !tolerance.is_finite()
+        || tolerance < 0.
+        || saved.iter().enumerate().any(|(i, &v)| {
+            let t = target.to_array()[i];
+            (point.to_array()[i] == t && v != t) || (v - t).abs() > tolerance
+        })
+    {
+        return Err("displacement loses precision on storage".into());
+    }
+    Ok(Vec3::from_array(saved) - point)
+}
+
+/// Keep visible edits in request order. Return each measured displacement
+/// after conversion to and from a fraction of the original bounding box.
+/// A measured edit on a flat axis cannot be represented as a fraction.
+pub fn measured_offsets(
+    mesh: &PolyMesh,
+    shifts: &[(usize, Vec3)],
+    decimals: u32,
+) -> Result<Vec<(usize, Vec3)>, String> {
+    let bounds = mesh.aabb();
+    if decimals > 16 || !bounds.is_valid() || mesh.verts.iter().any(|p| !p.is_finite()) {
+        return Err("invalid offset bounds or precision".into());
+    }
+    let size = bounds.size().to_array();
+    let scale = 10_f64.powi(decimals as i32);
+    let rounded = |p: Vec3| p.to_array().map(|x| (x * scale).round_ties_even() / scale);
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for &(id, delta) in shifts {
+        let &p = mesh.verts.get(id).ok_or("missing point index")?;
+        if !seen.insert(id) || !(p + delta).is_finite() {
+            return Err("repeated or invalid point offset".into());
+        }
+        if rounded(p) == rounded(p + delta) {
+            continue;
+        }
+        let mut row = delta.to_array();
+        for (v, span) in row.iter_mut().zip(size) {
+            if span != 0. {
+                *v = (*v / span) * span;
+            } else if *v != 0. {
+                return Err("cannot offset a collapsed local axis".into());
+            }
+        }
+        let local = Vec3::from_array(row);
+        if !local.is_finite() {
+            return Err("unrepresentable local offset".into());
+        }
+        result.push((id, local));
+    }
+    Ok(result)
 }
