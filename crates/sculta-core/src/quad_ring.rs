@@ -48,6 +48,139 @@ pub(crate) fn planar_convex_quad(input: &PolyMesh, id: usize) -> bool {
         })
 }
 
+/// Index of directed face corners for closed loops through regular quad fans.
+/// Vertex labels need not be dense. Boundaries away from the loop are allowed.
+///
+/// ```
+/// use sculta_core::quad_ring::QuadLoops;
+/// let mut rows = vec![];
+/// for base in [0,4] {
+///     for a in 0..4 {
+///         let b = (a+1)%4;
+///         rows.push([base+a, base+b, base+b+4, base+a+4]);
+///     }
+/// }
+/// let index = QuadLoops::new(rows.iter().map(|r| r.as_slice())).unwrap();
+/// let path = index.trace([4,7],4).unwrap();
+/// assert_eq!(path.vertices,[4,7,6,5]);
+/// assert_eq!(path.rails, [0,8]);
+/// assert_eq!(index.support(&[4,6,7,5]).unwrap().vertices,path.vertices);
+/// assert!(index.trace([4,0],4).is_err());
+/// assert!(index.trace([4,7],3).is_err());
+/// ```
+pub struct QuadLoops {
+    fans: HashMap<usize, Vec<[usize; 2]>>,
+}
+
+/// A directed cycle without the repeated start, and the two neighbors off
+/// the loop at the start vertex, sorted by index.
+pub struct SupportLoop {
+    pub vertices: Vec<usize>,
+    pub rails: [usize; 2],
+}
+
+impl QuadLoops {
+    pub fn new<'a>(faces: impl IntoIterator<Item = &'a [usize]>) -> Result<Self, String> {
+        let mut fans = HashMap::<usize, Vec<[usize; 2]>>::new();
+        for row in faces {
+            let n = row.len();
+            let repeated = if n <= 8 {
+                row.iter().enumerate().any(|(i, id)| row[..i].contains(id))
+            } else {
+                row.iter().copied().collect::<HashSet<_>>().len() != n
+            };
+            if n < 3 || repeated {
+                return Err("loop: invalid polygon".into());
+            }
+            for (i, &v) in row.iter().enumerate() {
+                let fan = fans.entry(v).or_default();
+                if n != 4 || fan.len() >= 4 {
+                    // Mark a pole without retaining an unbounded star.
+                    fan.resize(5, [v, v]);
+                } else {
+                    fan.push([row[(i + 3) % 4], row[(i + 1) % 4]]);
+                }
+            }
+        }
+        Ok(Self { fans })
+    }
+
+    fn fan(&self, v: usize) -> Result<&[[usize; 2]], String> {
+        self.fans
+            .get(&v)
+            .filter(|r| r.len() == 4)
+            .map(Vec::as_slice)
+            .ok_or_else(|| "loop: expected four incident quads".into())
+    }
+
+    fn around(&self, v: usize, prev: usize) -> Result<[usize; 4], String> {
+        let fan = self.fan(v)?;
+        let mut ring = [prev; 4];
+        for i in 0..4 {
+            let next = fan
+                .iter()
+                .find(|p| p[0] == ring[i])
+                .ok_or("loop: open or inconsistent fan")?[1];
+            if i == 3 {
+                if next != prev {
+                    return Err("loop: fan does not close".into());
+                }
+            } else {
+                if ring[..=i].contains(&next) {
+                    return Err("loop: ambiguous fan".into());
+                }
+                ring[i + 1] = next;
+            }
+        }
+        Ok(ring)
+    }
+
+    /// Follow the opposite edge at each vertex and verify the closing turn.
+    pub fn trace(&self, seed: [usize; 2], limit: usize) -> Result<SupportLoop, String> {
+        let [start, second] = seed;
+        let mut vertices = vec![start];
+        let mut seen = HashSet::from([start]);
+        let (mut prev, mut at) = (start, second);
+        while at != start {
+            if vertices.len() >= limit || !seen.insert(at) {
+                return Err("loop: repeated vertex or selection limit".into());
+            }
+            vertices.push(at);
+            (prev, at) = (at, self.around(at, prev)?[2]);
+        }
+        let [_, left, next, right] = self.around(start, prev)?;
+        if vertices.len() < 3 || next != second {
+            return Err("loop: inconsistent closure".into());
+        }
+        let mut rails = [left, right];
+        rails.sort_unstable();
+        Ok(SupportLoop { vertices, rails })
+    }
+
+    /// Recover a single unbranched support from a possibly unordered mask.
+    /// The first vertex stays first. The first adjacent pick sets direction.
+    pub fn support(&self, ids: &[usize]) -> Result<SupportLoop, String> {
+        let &start = ids.first().ok_or("loop: empty selection")?;
+        let fan = self.fan(start)?;
+        let &second = ids
+            .iter()
+            .find(|&&id| fan.iter().any(|e| e[0] == id))
+            .ok_or("loop: missing neighbor")?;
+        let path = self.trace([start, second], ids.len())?;
+        let mask: HashSet<_> = ids.iter().copied().collect();
+        if path.vertices.len() != ids.len()
+            || mask.len() != ids.len()
+            || path.vertices.iter().any(|v| {
+                !mask.contains(v)
+                    || self.fans[v].iter().filter(|e| mask.contains(&e[0])).count() != 2
+            })
+        {
+            return Err("loop: expected exactly one support without branches".into());
+        }
+        Ok(path)
+    }
+}
+
 /// Immutable adjacency for local previews on a closed polygon mesh.
 /// A guide checks the same ring as the final cut. Analytic surface and
 /// generated mesh checks still run at commit.
