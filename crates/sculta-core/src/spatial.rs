@@ -1831,15 +1831,9 @@ impl MirrorDistance {
         let mut maximum = 0_f64;
         let mut directed = |source: &[Vec3], target: &[Vec3]| -> Result<_, String> {
             let mut out = Vec::with_capacity(source.len());
-            for chunk in source.chunks(32) {
-                if stop() {
-                    return Err("cancelled".into());
-                }
-                for (id, sq) in nearest_points(chunk, target)? {
-                    let distance = sq.sqrt();
-                    maximum = maximum.max(distance);
-                    out.push((id, distance));
-                }
+            for (_, id, distance) in displacement_rows(source, target, None, &mut stop)? {
+                maximum = maximum.max(distance);
+                out.push((id, distance));
             }
             Ok(out)
         };
@@ -1889,15 +1883,7 @@ pub fn grid_labels(points: &[Vec3], scale: f64) -> Result<Vec<usize>, String> {
     points
         .iter()
         .map(|&point| {
-            let scaled = point * scale;
-            if !scaled.is_finite() {
-                return Err("Non-finite grid coordinate".into());
-            }
-            let key = crate::import::exact_position_key(Vec3::new(
-                scaled.x.round_ties_even(),
-                scaled.y.round_ties_even(),
-                scaled.z.round_ties_even(),
-            ));
+            let key = crate::import::exact_position_key(grid_cell(point, scale)?);
             let next = cells.len();
             Ok(*cells.entry(key).or_insert(next))
         })
@@ -2197,6 +2183,160 @@ pub fn region_mask(points: &[Vec3], boxes: &[Aabb], margin: f64) -> Result<Vec<b
             Ok(boxes.iter().any(|b| sample.overlaps(b, margin)))
         })
         .collect()
+}
+
+fn grid_cell(point: Vec3, scale: f64) -> Result<Vec3, String> {
+    let scaled = point * scale;
+    if !scaled.is_finite() {
+        return Err("Non-finite grid coordinate".into());
+    }
+    Ok(Vec3::new(
+        scaled.x.round_ties_even(),
+        scaled.y.round_ties_even(),
+        scaled.z.round_ties_even(),
+    ))
+}
+
+/// Sample occupied cells unique to each set, sorted by XYZ in caller units.
+/// Returns [added, removed]. Reordering or duplicating a vertex is immaterial.
+/// Sampling uses a fixed stride per direction to bound downstream queries.
+///
+/// ```
+/// use sculta_core::{spatial::grid_changes,math::Vec3};
+/// let a=[Vec3::X,Vec3::ZERO,Vec3::X];
+/// let b=[Vec3::Y,Vec3::X];
+/// let [added,removed]=grid_changes(&a,&b,1000.,8).unwrap();
+/// assert_eq!(added,[Vec3::Y]);
+/// assert_eq!(removed,[Vec3::ZERO]);
+/// ```
+pub fn grid_changes(
+    before: &[Vec3],
+    after: &[Vec3],
+    scale: f64,
+    budget: usize,
+) -> Result<[Vec<Vec3>; 2], String> {
+    if !scale.is_finite() || scale <= 0. || budget == 0 {
+        return Err("invalid sample grid".into());
+    }
+    let occupied = |rows: &[Vec3]| -> Result<_, String> {
+        let mut out = std::collections::HashMap::new();
+        for &p in rows {
+            let c = grid_cell(p, scale)?;
+            let value = c / scale;
+            if !value.is_finite() {
+                return Err("cell position overflow".into());
+            }
+            out.insert(crate::import::exact_position_key(c), value);
+        }
+        Ok(out)
+    };
+    let a = occupied(before)?;
+    let b = occupied(after)?;
+    let mut result = [Vec::new(), Vec::new()];
+    for (out, (current, other)) in result.iter_mut().zip([(&b, &a), (&a, &b)]) {
+        for (id, &p) in current {
+            if !other.contains_key(id) {
+                out.push(p);
+            }
+        }
+        out.sort_unstable_by(|a, b| a.to_array().partial_cmp(&b.to_array()).unwrap());
+        let stride = out.len().div_ceil(budget).max(1);
+        if stride > 1 {
+            *out = out.iter().copied().step_by(stride).collect();
+        }
+    }
+    Ok(result)
+}
+
+/// Nearest points beyond a minimum distance in descending order of displacement.
+/// A finite limit breaks equal-distance ties by original sample index.
+/// Pass None to retain all samples in input order.
+pub fn displacement_rows(
+    source: &[Vec3],
+    target: &[Vec3],
+    limit: Option<(usize, f64)>,
+    mut stop: impl FnMut() -> bool,
+) -> Result<Vec<(usize, usize, f64)>, String> {
+    let mut rows = Vec::new();
+    for (i, batch) in source.chunks(32).enumerate() {
+        if stop() {
+            return Err("cancelled".into());
+        }
+        for (j, (nearest, d2)) in nearest_points(batch, target)?.into_iter().enumerate() {
+            rows.push((i * 32 + j, nearest, d2.sqrt()));
+        }
+    }
+    if let Some((count, min)) = limit {
+        if !min.is_finite() || min < 0. {
+            return Err("invalid distance floor".into());
+        }
+        rows.retain(|row| row.2 > min);
+        rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        rows.truncate(count);
+    }
+    Ok(rows)
+}
+
+/// Candidate for directional comparison in one fixed axis frame.
+/// The first two values are the sampled and original axis coordinates.
+/// Distances use the same units. Set partner travel to zero for a
+/// forward query. Reverse queries only track stationary partners.
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorWitness {
+    pub sample: f64,
+    pub origin: f64,
+    pub travel: f64,
+    pub partner_travel: f64,
+    pub before: f64,
+    pub after: f64,
+}
+
+impl MirrorWitness {
+    /// Return the strongest new off-plane mismatch, preferring the first tie.
+    /// Require an initially matched partner within four tolerances. The
+    /// increase must exceed both the original distance and the tolerance.
+    /// The final two fields report positive side and at least triple increase.
+    ///
+    /// ```
+    /// use sculta_core::spatial::MirrorWitness;
+    /// let a=MirrorWitness{sample:2.,origin:1.,travel:1.,partner_travel:0.,before:0.,after:1.};
+    /// let b=MirrorWitness{partner_travel:2.,..a};
+    /// assert_eq!(MirrorWitness::strongest([(0,b),(1,a)],0.,0.25).unwrap(),Some((1,1.,true,true)));
+    /// ```
+    pub fn strongest(
+        rows: impl IntoIterator<Item = (usize, Self)>,
+        plane: f64,
+        tolerance: f64,
+    ) -> Result<Option<(usize, f64, bool, bool)>, String> {
+        if !plane.is_finite() || !tolerance.is_finite() || tolerance < 0. {
+            return Err("invalid mirror tolerance".into());
+        }
+        let mut best = None;
+        let mut maximum = 0.;
+        for (i, row) in rows {
+            if !row.sample.is_finite()
+                || !row.origin.is_finite()
+                || [row.travel, row.partner_travel, row.before, row.after]
+                    .iter()
+                    .any(|&v| !v.is_finite() || v < 0.)
+            {
+                return Err("invalid witness measurement".into());
+            }
+            let increase = row.after - row.before;
+            let threshold = tolerance.max(row.before);
+            if row.travel > tolerance
+                && row.partner_travel <= tolerance
+                && row.before <= 4. * tolerance
+                && increase > threshold
+                && (row.origin - plane).abs() > tolerance
+                && increase > maximum
+            {
+                maximum = increase;
+                best = Some((i, increase, row.sample > plane, increase >= 3. * threshold));
+            }
+        }
+        Ok(best)
+    }
 }
 
 #[inline]
