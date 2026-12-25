@@ -537,7 +537,6 @@ impl CrossingFilter {
         }
     }
 
-
     /// Visit proper edge crossings in both directions. Coplanar contact and
     /// grazes within the requested clearance do not qualify. Within each
     /// bounded group of candidate rows, results follow side, edge and input
@@ -689,6 +688,120 @@ impl ContactScale {
             gap: 1e-5 * span(a).max(span(b)).clamp(1e-12, 1.),
             flush: 1e-4 * span(union).max(1e-9),
         }
+    }
+}
+
+/// A measured crossing associated with its two ordered source triangles.
+/// The rows identify corresponding features during common rigid movement.
+#[derive(Clone, Copy, Debug)]
+pub struct CrossingSample {
+    pub rows: [usize; 2],
+    pub triangles: [[Vec3; 3]; 2],
+    pub point: Vec3,
+    pub depth: f64,
+}
+
+impl CrossingSample {
+    fn valid(&self) -> bool {
+        self.depth.is_finite()
+            && self.depth >= 0.
+            && self.point.is_finite()
+            && self.triangles.iter().flatten().all(|p| p.is_finite())
+    }
+
+    fn same_surfaces(&self, other: &Self, eps: f64) -> bool {
+        self.triangles
+            .iter()
+            .zip(&other.triangles)
+            .all(|(a, b)| (0..3).any(|k| (0..3).all(|i| (a[i] - b[(i + k) % 3]).len() <= eps)))
+    }
+
+    fn radii(&self) -> [f64; 6] {
+        std::array::from_fn(|i| (self.triangles[i / 3][i % 3] - self.point).len())
+    }
+
+    /// Bound the correspondence tolerance by both the pair scale and
+    /// the allowed position error during replay.
+    pub fn within_gap(
+        old: &[Self],
+        new: &[Self],
+        gap: f64,
+        position_error: f64,
+    ) -> Result<Vec<Option<usize>>, String> {
+        if !gap.is_finite() || !position_error.is_finite() {
+            return Err("invalid crossing limits".into());
+        }
+        Self::correspond(old, new, gap.min(position_error))
+    }
+
+    /// Return indices into the earlier sample set, consuming each at most once.
+    /// Prefer the same directed surfaces (allowing cyclic corner rotation), then
+    /// nearest non-deepening witness, then invariant distances for matching rows.
+    /// The caller must provide stable row correspondence for the last rule.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::CrossingSample,math::Vec3};
+    /// let p = Vec3::new(0.25,0.25,0.);
+    /// let a = CrossingSample { rows:[0,0], point:p, depth:1.,
+    ///     triangles:[[Vec3::ZERO,Vec3::X,Vec3::Y],[p-Vec3::Z,p+Vec3::Z,Vec3::new(2.,2.,0.)]] };
+    /// let mut b = a;
+    /// b.point += Vec3::X;
+    /// for p in b.triangles.iter_mut().flatten() { *p += Vec3::X; }
+    /// assert_eq!(CrossingSample::correspond(&[a], &[b,b], 1e-8).unwrap(), [Some(0),None]);
+    /// ```
+    pub fn correspond(old: &[Self], new: &[Self], eps: f64) -> Result<Vec<Option<usize>>, String> {
+        if !eps.is_finite() || eps < 0. || !old.iter().chain(new).all(Self::valid) {
+            return Err("invalid crossing samples".into());
+        }
+        let max_abs = |p: Vec3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let center = |s: &Self| {
+            let [a, b, c] = s.triangles[0];
+            (a + b + c) / 3.
+        };
+        let centers: Vec<_> = old.iter().map(center).collect();
+        let mut used = vec![false; old.len()];
+        let mut result = Vec::with_capacity(new.len());
+        for sample in new {
+            let origin = center(sample);
+            let mut found = None;
+            let mut nearest = None;
+            let mut distance = f64::INFINITY;
+            let mut moving = None;
+            let radii = sample.radii();
+            for (i, prior) in old.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                if max_abs(centers[i] - origin) <= eps && sample.same_surfaces(prior, eps) {
+                    found = Some(i);
+                    break;
+                }
+                if prior.depth + eps < sample.depth {
+                    continue;
+                }
+                let d = max_abs(prior.point - sample.point);
+                if d <= eps && d < distance {
+                    nearest = Some(i);
+                    distance = d;
+                }
+                if moving.is_none()
+                    && prior.rows == sample.rows
+                    && prior
+                        .radii()
+                        .iter()
+                        .zip(radii)
+                        .all(|(x, y)| (x - y).abs() <= eps)
+                {
+                    moving = Some(i);
+                }
+            }
+            let matched = found.or(nearest).or(moving);
+            if let Some(i) = matched {
+                used[i] = true;
+            }
+            result.push(matched);
+        }
+        Ok(result)
     }
 }
 
