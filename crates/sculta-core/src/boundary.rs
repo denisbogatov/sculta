@@ -208,6 +208,161 @@ impl crate::mesh::PolyMesh {
     }
 }
 
+/// Ordered component IDs, retaining the supplied direction of each edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentIds {
+    Vertices(Vec<usize>),
+    Edges(Vec<[usize; 2]>),
+    Faces(Vec<usize>),
+}
+
+impl ComponentIds {
+    /// Resolve explicit IDs to their vertex footprint. An optional neighbor
+    /// ordinal applies only to the first vertex of a vertex selection.
+    pub fn footprint(
+        &self,
+        mesh: &crate::mesh::PolyMesh,
+        neighbor: Option<usize>,
+    ) -> Result<std::collections::HashSet<usize>, String> {
+        use std::collections::HashSet;
+        if neighbor.is_some() && !matches!(self, Self::Vertices(_)) {
+            return Err("neighbor ordinal requires a vertex".into());
+        }
+        let mut selected = HashSet::new();
+        match self {
+            Self::Vertices(ids) => {
+                selected.extend(ids);
+                if let Some(k) = neighbor {
+                    let v = ids.first().ok_or("missing vertex")?;
+                    let table = polygon_edges(mesh.faces.iter().map(|f| f.verts.as_slice()))?;
+                    if table.neighbors.get(v).and_then(|r| r.get(k)).is_none() {
+                        return Err("missing neighbor".into());
+                    }
+                }
+            }
+            Self::Edges(edges) => {
+                let sides = polygon_edges(mesh.faces.iter().map(|f| f.verts.as_slice()))?
+                    .edges
+                    .into_iter()
+                    .collect::<HashSet<_>>();
+                for &[a, b] in edges {
+                    if !sides.contains(&[a.min(b), a.max(b)]) {
+                        return Err("missing edge".into());
+                    }
+                    selected.extend([a, b]);
+                }
+            }
+            Self::Faces(ids) => {
+                for &id in ids {
+                    let face = mesh.faces.get(id).ok_or("missing face")?;
+                    if face.verts.len() < 3 {
+                        return Err("invalid face".into());
+                    }
+                    selected.extend(face.verts.iter().copied());
+                }
+            }
+        }
+        if selected.is_empty() || selected.iter().any(|&v| v >= mesh.verts.len()) {
+            return Err("empty or invalid component selection".into());
+        }
+        Ok(selected)
+    }
+
+    /// Keep a selection across renumbering only when every incident polygon
+    /// still matches, in the same winding and with unique points in both
+    /// directions. A neighbor ordinal also requires identical index loops.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,boundary::ComponentIds};
+    /// let source=make_box(2.,2.,2.,1);
+    /// let mut target=source.clone();
+    /// target.faces.swap(0,1);
+    /// target.faces[1].verts.rotate_left(1);
+    /// let pick=ComponentIds::Faces(vec![0]);
+    /// assert_eq!(pick.rebind(&source,&target,1e-6,8,None).unwrap(), ComponentIds::Faces(vec![1]));
+    /// target.faces[1].verts.reverse();
+    /// assert!(pick.rebind(&source,&target,1e-6,8,None).is_err());
+    /// ```
+    pub fn rebind(
+        &self,
+        source: &crate::mesh::PolyMesh,
+        target: &crate::mesh::PolyMesh,
+        radius: f64,
+        limit: usize,
+        neighbor: Option<usize>,
+    ) -> Result<Self, String> {
+        use crate::mesh::{DirectedFaceIndex, PointTolerance, unique_point_matches};
+        use std::collections::{HashMap, HashSet};
+        let selected = self.footprint(source, neighbor)?;
+        if neighbor.is_some()
+            && source
+                .faces
+                .iter()
+                .map(|f| &f.verts)
+                .ne(target.faces.iter().map(|f| &f.verts))
+        {
+            return Err("neighbor order may have changed".into());
+        }
+        let ring: Vec<_> = source
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.verts.iter().any(|v| selected.contains(v)))
+            .collect();
+        let mut required = selected.clone();
+        for (_, f) in &ring {
+            required.extend(f.verts.iter().copied());
+        }
+        if required.len() > limit {
+            return Err("neighborhood exceeds the limit".into());
+        }
+        let positions =
+            |m: &crate::mesh::PolyMesh| m.verts.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+        let (a, b) = (positions(source), positions(target));
+        let eps = PointTolerance::Radius(radius);
+        let forward = unique_point_matches(&b, &a, eps)?;
+        let back = unique_point_matches(&a, &b, eps)?;
+        let mut points = HashMap::new();
+        for i in required {
+            let j = forward
+                .get(i)
+                .copied()
+                .flatten()
+                .ok_or("moved or ambiguous vertex")?;
+            if back[j] != Some(i) {
+                return Err("ambiguous correspondence".into());
+            }
+            points.insert(i, j);
+        }
+        let mapped: HashSet<_> = selected.iter().map(|v| points[v]).collect();
+        let actual: Vec<_> = target
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.verts.iter().any(|v| mapped.contains(v)))
+            .collect();
+        if ring.len() != actual.len() {
+            return Err("changed incident faces".into());
+        }
+        let mut donors = DirectedFaceIndex::new(actual.iter().map(|(_, f)| f.verts.as_slice()));
+        let mut faces = HashMap::new();
+        for (i, f) in ring {
+            let ids = f.verts.iter().map(|v| points[v]).collect::<Vec<_>>();
+            let (j, _) = donors
+                .take(&ids)
+                .ok_or("changed or ambiguous incident faces")?;
+            faces.insert(i, actual[j].0);
+        }
+        Ok(match self {
+            Self::Vertices(ids) => Self::Vertices(ids.iter().map(|v| points[v]).collect()),
+            Self::Edges(ids) => {
+                Self::Edges(ids.iter().map(|&pair| pair.map(|v| points[&v])).collect())
+            }
+            Self::Faces(ids) => Self::Faces(ids.iter().map(|v| faces[v]).collect()),
+        })
+    }
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
