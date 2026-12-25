@@ -3417,14 +3417,10 @@ impl ReflectedCopy {
             }
             source.add_face(face.verts.clone(), 0, None);
         }
-        let mut other = crate::ops::mirror_mesh(&source, label, false, 0)?;
+        let other = crate::ops::mirror_mesh(&source, label, false, 0)?;
         let channels = ReflectionChannels::new(other.faces.iter().map(|f| f.verts.len()), axis)?;
-        for face in &mut other.faces {
-            face.verts.rotate_right(1);
-        }
-        source.append_mesh(&other);
         Ok(Self {
-            mesh: source,
+            mesh: join_reflected(source, other),
             channels,
         })
     }
@@ -3585,6 +3581,201 @@ pub fn packed_x_array(
         point.x = x;
     }
     Ok(())
+}
+
+/// Placement of disconnected, strictly separated copies. A mirror
+/// transform returns only the reflected piece from the operation. An
+/// array returns all pieces. Call `join_result` on those raw results.
+#[derive(Clone, Copy)]
+pub struct CopyPlacement {
+    pub offset: Vec3,
+    pub scale: Vec3,
+    count: usize,
+    mirror: Option<usize>,
+}
+impl CopyPlacement {
+    pub fn separate(
+        points: &[Vec3],
+        count: usize,
+        step: Vec3,
+        margin: f64,
+    ) -> Result<Self, String> {
+        let size = Envelope::measure(points.iter().copied())?.size;
+        if count < 2
+            || count > 256
+            || !margin.is_finite()
+            || margin < 0.
+            || !step.is_finite()
+            || !step
+                .to_array()
+                .iter()
+                .zip(size.to_array())
+                .any(|(s, w)| s.abs() > w + margin)
+        {
+            return Err("separate the copy bounds along at least one axis".into());
+        }
+        Ok(Self {
+            offset: step,
+            scale: Vec3::new(1., 1., 1.),
+            count,
+            mirror: None,
+        })
+    }
+    pub fn reflected(
+        points: &[Vec3],
+        axis: usize,
+        plane: f64,
+        margin: f64,
+    ) -> Result<Self, String> {
+        let bounds = Envelope::measure(points.iter().copied())?.bounds;
+        if axis >= 3
+            || !(plane * 2.).is_finite()
+            || !margin.is_finite()
+            || margin < 0.
+            || (bounds.min.to_array()[axis] - margin <= plane
+                && plane <= bounds.max.to_array()[axis] + margin)
+        {
+            return Err("keep the plane clear of the original solid".into());
+        }
+        let mut offset = [0.; 3];
+        offset[axis] = 2. * plane;
+        let mut scale = [1.; 3];
+        scale[axis] = -1.;
+        Ok(Self {
+            offset: Vec3::from_array(offset),
+            scale: Vec3::from_array(scale),
+            count: 2,
+            mirror: Some(axis),
+        })
+    }
+    /// Verify every directed corner of an evaluated copy even after
+    /// renumbering. Keep the actual positions and restore just the start
+    /// of each mirrored ring for per-corner transfer.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,spatial::CopyPlacement,ops,math::Vec3};
+    /// let mut m=make_box(1.,1.,1.,1);
+    /// m.translate(Vec3::X*2.);
+    /// let p=CopyPlacement::reflected(&m.verts,0,0.5,0.).unwrap();
+    /// let mut raw=ops::mirror_mesh(&m,'x',false,0).unwrap();
+    /// raw.translate(p.offset);
+    /// let full=p.join_result(&m,raw,0.,0.).unwrap();
+    /// assert_eq!(full.verts.len(),2*m.verts.len());
+    /// ```
+    pub fn join_result(
+        &self,
+        source: &crate::mesh::PolyMesh,
+        raw: crate::mesh::PolyMesh,
+        abs: f64,
+        rel: f64,
+    ) -> Result<crate::mesh::PolyMesh, String> {
+        if !abs.is_finite() || abs < 0. || !rel.is_finite() || rel < 0. {
+            return Err("invalid packing tolerance".into());
+        }
+        let expected = if let Some(axis) = self.mirror {
+            let mut copy = crate::ops::mirror_mesh(source, ['x', 'y', 'z'][axis], false, 0)?;
+            copy.translate(self.offset);
+            copy
+        } else {
+            crate::ops::array_linear_bounded(
+                source,
+                self.count,
+                self.offset,
+                false,
+                raw.faces.len(),
+                0,
+            )?
+        };
+        let map = ordered_sources(&expected, &raw).ok_or("copy changed ordered topology")?;
+        for (p, i) in raw.verts.iter().zip(map) {
+            let q = expected.verts[i];
+            if !p.is_finite()
+                || !q.is_finite()
+                || p.to_array()
+                    .iter()
+                    .zip(q.to_array())
+                    .any(|(a, b)| (a - b).abs() > abs + rel * b.abs())
+            {
+                return Err("copy changed directed corner positions".into());
+            }
+        }
+        if self.mirror.is_none() {
+            return Ok(raw);
+        }
+        Ok(join_reflected(source.clone(), raw))
+    }
+}
+fn join_reflected(
+    mut original: crate::mesh::PolyMesh,
+    mut raw: crate::mesh::PolyMesh,
+) -> crate::mesh::PolyMesh {
+    for f in &mut raw.faces {
+        f.verts.rotate_right(1);
+        if f.uvs.len() == f.verts.len() {
+            f.uvs.rotate_right(1);
+        }
+        if f.colors.len() == f.verts.len() {
+            f.colors.rotate_right(1);
+        }
+    }
+    original.append_mesh(&raw);
+    original
+}
+
+/// Separate inherited corner attributes from identities. Copies have
+/// polygon donors but only the unmodified first piece keeps source IDs.
+pub struct CopyReceipt {
+    pub parents: Vec<usize>,
+    pub starts: Vec<(usize, usize)>,
+    pub retained_points: Vec<(usize, usize)>,
+    pub retained_faces: Vec<(usize, usize)>,
+}
+impl CopyReceipt {
+    pub fn verify(
+        source: &crate::mesh::PolyMesh,
+        output: &crate::mesh::PolyMesh,
+        count: usize,
+    ) -> Result<Self, String> {
+        let n = source.verts.len();
+        let m = source.faces.len();
+        if n == 0
+            || m == 0
+            || count < 2
+            || n.checked_mul(count) != Some(output.verts.len())
+            || m.checked_mul(count) != Some(output.faces.len())
+            || source.verts != output.verts[..n]
+            || source
+                .faces
+                .iter()
+                .zip(&output.faces)
+                .any(|(a, b)| a.verts != b.verts)
+        {
+            return Err("copy changed the original topology or positions".into());
+        }
+        check_copy_shells(output, m)?;
+        let mut parents = Vec::with_capacity(output.faces.len());
+        let mut starts = std::collections::BTreeMap::new();
+        for (i, face) in output.faces.iter().enumerate() {
+            let parent = i % m;
+            let donor = &source.faces[parent];
+            if donor.verts.len() != face.verts.len() || face.verts.iter().any(|&v| v / n != i / m) {
+                return Err("unexpected copy polygon boundaries".into());
+            }
+            if starts
+                .insert(face.verts[0], donor.verts[0])
+                .is_some_and(|id| id != donor.verts[0])
+            {
+                return Err("ambiguous first corner correspondence".into());
+            }
+            parents.push(parent);
+        }
+        Ok(Self {
+            parents,
+            starts: starts.into_iter().collect(),
+            retained_points: (0..n).map(|i| (i, i)).collect(),
+            retained_faces: (0..m).map(|i| (i, i)).collect(),
+        })
+    }
 }
 
 #[inline]
