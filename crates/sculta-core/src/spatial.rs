@@ -735,7 +735,8 @@ impl CrossingSample {
     }
 
     /// Return indices into the earlier sample set, consuming each at most once.
-    /// Prefer the same directed surfaces (allowing cyclic corner rotation), then
+    /// Reserve unchanged rows and witnesses first, so a duplicate cannot
+    /// steal a later hit. Then prefer the same directed surfaces, then
     /// nearest non-deepening witness, then invariant distances for matching rows.
     /// The caller must provide stable row correspondence for the last rule.
     ///
@@ -744,6 +745,9 @@ impl CrossingSample {
     /// let p = Vec3::new(0.25,0.25,0.);
     /// let a = CrossingSample { rows:[0,0], point:p, depth:1.,
     ///     triangles:[[Vec3::ZERO,Vec3::X,Vec3::Y],[p-Vec3::Z,p+Vec3::Z,Vec3::new(2.,2.,0.)]] };
+    /// let mut copy = a;
+    /// copy.rows[0] = 1;
+    /// assert_eq!(CrossingSample::correspond(&[a], &[copy,a], 1e-8).unwrap(), [None,Some(0)]);
     /// let mut b = a;
     /// b.point += Vec3::X;
     /// for p in b.triangles.iter_mut().flatten() { *p += Vec3::X; }
@@ -760,8 +764,32 @@ impl CrossingSample {
         };
         let centers: Vec<_> = old.iter().map(center).collect();
         let mut used = vec![false; old.len()];
-        let mut result = Vec::with_capacity(new.len());
-        for sample in new {
+        let mut by_row = std::collections::HashMap::<_, Vec<usize>>::new();
+        for (i, sample) in old.iter().enumerate() {
+            by_row.entry(sample.rows).or_default().push(i);
+        }
+        let mut result = vec![None; new.len()];
+        for (slot, sample) in result.iter_mut().zip(new) {
+            let Some(indices) = by_row.get(&sample.rows) else {
+                continue;
+            };
+            for &i in indices {
+                let prior = &old[i];
+                if !used[i]
+                    && max_abs(prior.point - sample.point) <= eps
+                    && (prior.depth - sample.depth).abs() <= eps
+                    && sample.same_surfaces(prior, eps)
+                {
+                    *slot = Some(i);
+                    used[i] = true;
+                    break;
+                }
+            }
+        }
+        for (slot, sample) in result.iter_mut().zip(new) {
+            if slot.is_some() {
+                continue;
+            }
             let origin = center(sample);
             let mut found = None;
             let mut nearest = None;
@@ -799,9 +827,75 @@ impl CrossingSample {
             if let Some(i) = matched {
                 used[i] = true;
             }
-            result.push(matched);
+            *slot = matched;
         }
         Ok(result)
+    }
+}
+
+/// Broad-phase evidence for two bounds. Negative overlap is separation
+/// along at least one world axis. Neither flag proves solid penetration.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactBounds {
+    pub overlap: f64,
+    pub separated: bool,
+    pub shallow: bool,
+}
+
+impl ContactBounds {
+    fn minimum_overlap(a: Aabb, b: Aabb) -> f64 {
+        let d = a.max.min(b.max) - a.min.max(b.min);
+        d.x.min(d.y).min(d.z)
+    }
+
+    pub fn between(a: Aabb, b: Aabb) -> Result<Self, String> {
+        for bb in [a, b] {
+            if !bb.min.is_finite() || !bb.max.is_finite() || !bb.is_valid() {
+                return Err("invalid contact bounds".into());
+            }
+        }
+        let flush = ContactScale::from_bounds(a, b).flush;
+        let overlap = Self::minimum_overlap(a, b);
+        if !overlap.is_finite() || !flush.is_finite() {
+            return Err("contact bounds overflow".into());
+        }
+        Ok(Self {
+            overlap,
+            separated: overlap < -flush,
+            shallow: overlap <= flush,
+        })
+    }
+
+    /// Check only changed surface rows against each candidate box.
+    /// A size change invalidates all row correspondences.
+    pub fn reached(
+        old: &[[Vec3; 3]],
+        current: &[[Vec3; 3]],
+        candidates: &[Aabb],
+    ) -> Result<Vec<bool>, String> {
+        let mut delta = Vec::new();
+        for (i, &tri) in current.iter().enumerate() {
+            if tri.iter().any(|p| !p.is_finite()) {
+                return Err("nonfinite surface".into());
+            }
+            if old.len() == current.len() && old[i] == tri {
+                continue;
+            }
+            let mut bounds = Aabb::empty();
+            for p in tri {
+                bounds.include(p);
+            }
+            delta.push(bounds);
+        }
+        candidates
+            .iter()
+            .map(|bb| {
+                if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() {
+                    return Err("invalid candidate bounds".into());
+                }
+                Ok(delta.iter().any(|d| d.overlaps(bb, 0.)))
+            })
+            .collect()
     }
 }
 
@@ -1057,11 +1151,8 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = 1e-12 * scale;
     let contact_eps2 = contact_eps * contact_eps;
-    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
-    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
-    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
     let flush_eps = 1e-4 * scale;
-    let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
+    let aabb_strictly_overlaps = ContactBounds::minimum_overlap(bba, bbb) > flush_eps;
     let touching = d2 < contact_eps2;
     let contained = !touching
         && d2.is_finite()
@@ -1760,11 +1851,8 @@ pub fn classify_contact(
 
     // Disambiguate flush mating contact vs volumetric interpenetration:
     // if AABBs overlap by <= 1e-4*scale along any axis, the parts only touch along a plane.
-    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
-    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
-    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
     let flush_eps = thresholds.flush;
-    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
+    if ContactBounds::minimum_overlap(bba, bbb) <= flush_eps {
         return (ContactKind::FlushContact, 0.0);
     }
 
