@@ -149,3 +149,104 @@ pub fn packed_division(
     }
     Ok(division)
 }
+
+/// First-use vertex correspondence after reading a divided surface back.
+/// Selected segments use ascending endpoint pairs. The first segment keeps
+/// the source selection slot and the remaining segments follow the split order.
+pub struct DivisionReadback {
+    /// Output vertex for each source vertex.
+    pub retained: Vec<usize>,
+    /// Inserted vertices in directed edge order.
+    pub inserted: Vec<usize>,
+    pub selected: Vec<[usize; 2]>,
+    /// Ordered source corner labels and interpolation numerators.
+    pub corners: Vec<Vec<([usize; 2], u8)>>,
+}
+
+/// Verify a packed division, including the first corner and direction of
+/// every face. The reader must number vertices in first-use order.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,edge_split::{packed_division,division_readback}};
+/// let b = make_box(2.,4.,6.,1);
+/// let q = &b.faces[0].verts;
+/// let edges = [[q[0], q[1]], [q[0], q[3]]];
+/// let mut m = packed_division(&b, &edges, 1).unwrap().mesh;
+/// let mut ids = vec![usize::MAX; m.verts.len()];
+/// let old = std::mem::take(&mut m.verts);
+/// for f in &mut m.faces {
+///     for v in &mut f.verts {
+///         if ids[*v] == usize::MAX {
+///             ids[*v] = m.verts.len();
+///             m.verts.push(old[*v]);
+///         }
+///         *v = ids[*v];
+///     }
+/// }
+/// let proof = division_readback(&b, &m, &edges, 1, &edges).unwrap();
+/// assert_eq!(proof.selected, [[0,1],[0,5],[1,2],[4,5]]);
+/// m.faces[0].verts.rotate_left(1);
+/// assert!(division_readback(&b, &m, &edges, 1, &edges).is_err());
+/// ```
+pub fn division_readback(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    edges: &[[usize; 2]],
+    cuts: usize,
+    selected: &[[usize; 2]],
+) -> Result<DivisionReadback, String> {
+    let division = packed_division(source, edges, cuts)?;
+    let expected = &division.mesh;
+    if expected.verts.len() != target.verts.len() || expected.faces.len() != target.faces.len() {
+        return Err("changed edge division dimensions".into());
+    }
+    let mut ids = vec![usize::MAX; expected.verts.len()];
+    let mut points = Vec::with_capacity(ids.len());
+    for (a, b) in expected.faces.iter().zip(&target.faces) {
+        if a.verts.len() != b.verts.len() {
+            return Err("changed division polygon".into());
+        }
+        for (&v, &actual) in a.verts.iter().zip(&b.verts) {
+            let id = crate::quad_ring::first_use(v, &expected.verts, &mut ids, &mut points)?;
+            if actual != id {
+                return Err("changed division corner order".into());
+            }
+        }
+    }
+    if points != target.verts {
+        return Err("changed division positions".into());
+    }
+    let inserted = ids.split_off(source.verts.len());
+    let split: HashMap<_, _> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, &[a, b])| (edge_key(a, b), (i, a)))
+        .collect();
+    let incidence = source.build_adjacency();
+    let mut seen = HashSet::new();
+    let mut picks = Vec::new();
+    let pair = |a: usize, b: usize| [a.min(b), a.max(b)];
+    for &[a, b] in selected {
+        let key = edge_key(a, b);
+        if !seen.insert(key) || !incidence.edge_faces.contains_key(&key) {
+            return Err("missing or repeated selected edge".into());
+        }
+        picks.push(match split.get(&key) {
+            Some(&(i, start)) => pair(ids[start], inserted[i * cuts]),
+            None => pair(ids[a], ids[b]),
+        });
+    }
+    for (i, &[a, b]) in edges.iter().enumerate() {
+        if seen.contains(&edge_key(a, b)) {
+            let row = &inserted[i * cuts..(i + 1) * cuts];
+            picks.extend(row.windows(2).map(|p| pair(p[0], p[1])));
+            picks.push(pair(row[cuts - 1], ids[b]));
+        }
+    }
+    Ok(DivisionReadback {
+        retained: ids,
+        inserted,
+        selected: picks,
+        corners: division.corners,
+    })
+}
