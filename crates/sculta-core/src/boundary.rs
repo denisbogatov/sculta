@@ -2080,3 +2080,78 @@ impl CornerTriangulator {
         Ok(out)
     }
 }
+
+/// Bind interleaved draw triangles to the original polygon corners.
+/// Return local indices per face in draw order without retriangulating.
+/// The input uses one position per corner, in polygon order.
+///
+/// ```
+/// use sculta_core::boundary::draw_corner_order;
+/// let p = [[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.]];
+/// let read = |t: &[[u32;3]]| draw_corner_order(&p, &[4], &[0,1,2,3], &p, t);
+/// assert_eq!(read(&[[2,1,0],[0,3,2]]).unwrap()[0], [2,1,0,0,3,2]);
+/// assert!(read(&[[2,1,0],[2,1,0]]).is_err());
+/// ```
+pub fn draw_corner_order(
+    points: &[[f32; 3]],
+    sizes: &[u32],
+    labels: &[u32],
+    positions: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+) -> Result<Vec<Vec<u32>>, String> {
+    use std::collections::HashSet;
+    if labels.len() != positions.len()
+        || sizes.iter().map(|&s| s as u64).sum::<u64>() != labels.len() as u64
+        || labels
+            .iter()
+            .zip(positions)
+            .any(|(&i, p)| points.get(i as usize) != Some(p) || p.iter().any(|v| !v.is_finite()))
+    {
+        return Err("draw vertex does not match polygon corner".into());
+    }
+    let mut owners = Vec::with_capacity(labels.len());
+    let mut offsets = Vec::with_capacity(sizes.len());
+    for (i, &n) in sizes.iter().enumerate() {
+        if n < 3 {
+            return Err("incomplete polygon".into());
+        }
+        offsets.push(owners.len());
+        owners.resize(owners.len() + n as usize, i);
+    }
+    let mut out = vec![Vec::new(); sizes.len()];
+    for tri in triangles {
+        let i = *owners.get(tri[0] as usize).ok_or("invalid draw vertex")?;
+        for &v in tri {
+            if owners.get(v as usize) != Some(&i) {
+                return Err("triangle crosses face boundary".into());
+            }
+            out[i].push((v as usize - offsets[i]) as u32);
+        }
+    }
+    let mut sides = HashSet::new();
+    for (&n, row) in sizes.iter().zip(&out) {
+        if row.len() != 3 * (n as usize - 2) {
+            return Err("incomplete face triangulation".into());
+        }
+        sides.clear();
+        for t in row.chunks_exact(3) {
+            for j in 0..3 {
+                let (u, v) = (t[j], t[(j + 1) % 3]);
+                if u == v || !sides.insert((u, v)) {
+                    return Err("invalid directed triangle sides".into());
+                }
+            }
+        }
+        let forward = sides.contains(&(0, 1));
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if !sides.remove(&if forward { (i, j) } else { (j, i) }) {
+                return Err("missing polygon side".into());
+            }
+        }
+        if sides.iter().any(|&(u, v)| !sides.contains(&(v, u))) {
+            return Err("unpaired interior side".into());
+        }
+    }
+    Ok(out)
+}
