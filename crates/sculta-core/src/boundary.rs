@@ -81,6 +81,84 @@ pub(crate) fn sides(row: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ 
     row.iter().copied().zip(row.iter().copied().cycle().skip(1))
 }
 
+/// Index parent corners for diagonal splits without relying on planarity.
+/// This subset relation differs from an exact directed face match: one
+/// polygon may donate to several children.
+#[derive(Default)]
+pub struct SubfaceIndex {
+    positions: std::collections::HashMap<usize, BTreeMap<usize, usize>>,
+}
+
+impl SubfaceIndex {
+    /// Source IDs are the zero-based positions in this iterator.
+    pub fn new<'a>(faces: impl IntoIterator<Item = &'a [usize]>) -> Result<Self, String> {
+        let mut index = Self::default();
+        for (i, row) in faces.into_iter().enumerate() {
+            if row.len() < 3 {
+                return Err("incomplete polygon".into());
+            }
+            for (slot, &v) in row.iter().enumerate() {
+                if index
+                    .positions
+                    .entry(v)
+                    .or_default()
+                    .insert(i, slot)
+                    .is_some()
+                {
+                    return Err("repeated parent corner".into());
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// Look up a renumbered child using a target-to-source vertex map.
+    /// A newly inserted corner has no direct donor.
+    pub fn locate_mapped(
+        &self,
+        child: &[usize],
+        source: &std::collections::HashMap<usize, usize>,
+    ) -> Option<(usize, Vec<usize>)> {
+        let vertices = child
+            .iter()
+            .map(|id| source.get(id).copied())
+            .collect::<Option<Vec<_>>>()?;
+        self.locate(&vertices)
+    }
+
+    /// Return the unique parent and its local corners in child order.
+    /// Require a single containing polygon even before checking winding.
+    ///
+    /// ```
+    /// use sculta_core::boundary::SubfaceIndex;
+    /// let index=SubfaceIndex::new([&[5,7,9,2][..],&[7,5,8]]).unwrap();
+    /// assert_eq!(index.locate(&[9,5,7]),Some((0,vec![2,0,1])));
+    /// assert_eq!(index.locate_mapped(&[0,1,3],&[(0,9),(1,5),(3,7)].into()),Some((0,vec![2,0,1])));
+    /// assert_eq!(index.locate(&[9,7,5]),None);
+    /// assert_eq!(index.locate(&[9,5,8]),None);
+    /// ```
+    pub fn locate(&self, child: &[usize]) -> Option<(usize, Vec<usize>)> {
+        if child.len() < 3 {
+            return None;
+        }
+        let candidates = self.positions.get(child.first()?)?;
+        let mut parents = candidates.keys().filter(|&&id| {
+            child
+                .iter()
+                .all(|v| self.positions.get(v).is_some_and(|r| r.contains_key(&id)))
+        });
+        let &parent = parents.next()?;
+        if parents.next().is_some() {
+            return None;
+        }
+        let indices = child
+            .iter()
+            .map(|v| self.positions[v][&parent])
+            .collect::<Vec<_>>();
+        (sides(&indices).filter(|(x, y)| x >= y).count() == 1).then_some((parent, indices))
+    }
+}
+
 /// None requests the entire domain. Explicit picks are deduplicated in
 /// caller order. Edge endpoints may be supplied in either direction.
 pub enum ComponentQuery<'a> {
