@@ -2499,11 +2499,17 @@ fn spans_plane(points: &[Vec3], tolerance: f64) -> Result<bool, String> {
         return Ok(false);
     }
     let mut rows: Vec<_> = points.iter().map(|&p| (p - points[0]).to_array()).collect();
+    let (_, lengths) = orthogonal_columns(&mut rows)?;
+    Ok(lengths.into_iter().filter(|&v| v > tolerance).count() >= 2)
+}
+
+fn orthogonal_columns(rows: &mut [[f64; 3]]) -> Result<([[f64; 3]; 3], [f64; 3]), String> {
+    let mut axes = AnchorMotion::IDENTITY;
     for _ in 0..24 {
         let mut converged = true;
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
             let (mut a, mut b, mut c) = (0., 0., 0.);
-            for row in &rows {
+            for row in rows.iter() {
                 a += row[i] * row[i];
                 b += row[j] * row[j];
                 c += row[i] * row[j];
@@ -2518,7 +2524,7 @@ fn spans_plane(points: &[Vec3], tolerance: f64) -> Result<bool, String> {
             let t = c / (diff + diff.hypot(c).copysign(diff));
             let cos = 1. / t.hypot(1.);
             let sin = t * cos;
-            for row in &mut rows {
+            for row in rows.iter_mut().chain(&mut axes) {
                 let (u, v) = (row[i], row[j]);
                 row[i] = u * cos - v * sin;
                 row[j] = u * sin + v * cos;
@@ -2526,10 +2532,8 @@ fn spans_plane(points: &[Vec3], tolerance: f64) -> Result<bool, String> {
             converged = false;
         }
         if converged {
-            return Ok((0..3)
-                .filter(|&i| rows.iter().map(|r| r[i] * r[i]).sum::<f64>().sqrt() > tolerance)
-                .count()
-                >= 2);
+            let lengths = std::array::from_fn(|i| rows.iter().map(|r| r[i] * r[i]).sum::<f64>().sqrt());
+            return Ok((axes, lengths));
         }
     }
     Err("unstable support rank".into())
@@ -2907,6 +2911,213 @@ pub fn resize_fit(
         }
     }
     Some((Vec3::from_array(factors), Vec3::from_array(shift)))
+}
+
+fn centroid(rows: &[[f64; 3]]) -> Vec3 {
+    rows.iter()
+        .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
+        / (rows.len() as f64)
+}
+
+/// Check a vertex permutation against every directed face. Corner starts
+/// can rotate, but ambiguous donors and duplicate claims are rejected.
+pub fn verify_sources(
+    source: &[&[usize]],
+    target: &[&[usize]],
+    pairs: Vec<Option<usize>>,
+) -> Option<Vec<usize>> {
+    let ids: Vec<_> = pairs.into_iter().collect::<Option<_>>()?;
+    if ids.is_empty() || source.len() != target.len() {
+        return None;
+    }
+    let mut used = vec![false; ids.len()];
+    for &i in &ids {
+        if std::mem::replace(used.get_mut(i)?, true) {
+            return None;
+        }
+    }
+    let mut index = crate::mesh::DirectedFaceIndex::new(source.iter().copied());
+    let mut row = Vec::new();
+    for face in target {
+        row.clear();
+        for &id in *face {
+            row.push(*ids.get(id)?);
+        }
+        index.take(&row)?;
+    }
+    Some(ids)
+}
+
+/// Undo the mean displacement before unique matching so coincident
+/// positions across a translation do not take another vertex's identity.
+///
+/// ```
+/// use sculta_core::spatial::translated_sources;
+/// let a=[[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]];
+/// let b=[[2.,0.,0.],[1.,1.,0.],[1.,0.,0.]];
+/// let faces=&[&[0,1,2][..]];
+/// assert_eq!(translated_sources(&a,&b,faces,faces,1e-6),Some(vec![1,2,0]));
+/// assert_eq!(translated_sources(&a,&b,faces,&[&[2,1,0]],1e-6),None);
+/// ```
+pub fn translated_sources(
+    source: &[[f64; 3]],
+    target: &[[f64; 3]],
+    old: &[&[usize]],
+    new: &[&[usize]],
+    epsilon: f64,
+) -> Option<Vec<usize>> {
+    if source.is_empty() || source.len() != target.len() || old.is_empty() || old.len() != new.len()
+    {
+        return None;
+    }
+    let shift = centroid(source) - centroid(target);
+    let local: Vec<_> = target
+        .iter()
+        .map(|&v| (Vec3::from_array(v) + shift).to_array())
+        .collect();
+    let map = crate::mesh::unique_point_matches(
+        source,
+        &local,
+        crate::mesh::PointTolerance::PerAxis(epsilon),
+    )
+    .ok()?;
+    verify_sources(old, new, map)
+}
+
+fn full_rank(values: [f64; 3], floor: f64, rcond: f64) -> bool {
+    let max = values.into_iter().fold(floor, f64::max);
+    values.iter().all(|&v| v > rcond * max)
+}
+
+/// ```
+/// use sculta_core::spatial::affine_match;
+/// let a=[[0.,0.,0.],[1.,0.,0.],[0.,2.,0.],[0.,0.,3.],[1.,2.,3.]];
+/// let mut b=a.map(|[x,y,z]|[x+0.25*y,y-z,2.*z+5.]);
+/// assert!(affine_match(&a,&b,1e-6,1e-8));
+/// b[4][0]+=0.01;
+/// assert!(!affine_match(&a,&b,1e-6,1e-8));
+/// ```
+/// Check a full-rank, orientation-preserving affine fit. Per-coordinate
+/// uncertainty applies to both sets of samples. Does not infer topology.
+pub fn affine_match(source: &[[f64; 3]], target: &[[f64; 3]], epsilon: f64, rcond: f64) -> bool {
+    if source.len() != target.len()
+        || source.len() < 4
+        || !rcond.is_finite()
+        || rcond <= 0.
+        || !epsilon.is_finite()
+        || epsilon < 0.
+    {
+        return false;
+    }
+    let center = |rows: &[[f64; 3]]| {
+        let c = centroid(rows);
+        rows.iter()
+            .map(|&p| (Vec3::from_array(p) - c).to_array())
+            .collect::<Vec<_>>()
+    };
+    let x = center(source);
+    let y = center(target);
+    let mut projected = x.clone();
+    let Ok((axes, lengths)) = orthogonal_columns(&mut projected) else {
+        return false;
+    };
+    if !full_rank(lengths, 0., rcond) {
+        return false;
+    }
+    let mut fit = [[0.; 3]; 3];
+    for i in 0..3 {
+        let mut value = Vec3::ZERO;
+        for (p, &q) in projected.iter().zip(&y) {
+            value += Vec3::from_array(q) * p[i];
+        }
+        fit[i] = (value / (lengths[i] * lengths[i])).to_array();
+    }
+    let matrix = crate::instancing::mat3_mul(&axes, &fit);
+    let [a, b, c] = matrix.map(Vec3::from_array);
+    if a.dot(b.cross(c)) <= 0. {
+        return false;
+    }
+    let mut cols = matrix;
+    let Ok((_, scales)) = orthogonal_columns(&mut cols) else {
+        return false;
+    };
+    if !full_rank(scales, 1., rcond) {
+        return false;
+    }
+    let transpose = std::array::from_fn(|i| matrix.map(|row| row[i]));
+    let limits = transpose.map(|row| epsilon * (1. + row.iter().map(|v| v.abs()).sum::<f64>()));
+    x.into_iter().zip(y).all(|(p, q)| {
+        let d = Vec3::from_array(p).mul_mat3(&transpose) - Vec3::from_array(q);
+        d.to_array().iter().zip(limits).all(|(v, t)| v.abs() <= t)
+    })
+}
+
+/// Resolve a complete mapping where local point indices are in first-use
+/// order. Prefer proven translation over a general affine explanation.
+/// Isolated edits require at least two stationary neighbors per moving point.
+pub fn corresponding_sources(
+    source: &[[f64; 3]],
+    target: &[[f64; 3]],
+    old: &[&[usize]],
+    new: &[&[usize]],
+    epsilon: f64,
+    rcond: f64,
+) -> Option<Vec<usize>> {
+    if source.is_empty()
+        || source.len() != target.len()
+        || old.is_empty()
+        || old.len() != new.len()
+        || !epsilon.is_finite()
+        || epsilon <= 0.
+        || !source.iter().chain(target).flatten().all(|x| x.is_finite())
+    {
+        return None;
+    }
+    if old
+        .iter()
+        .chain(new)
+        .any(|row| row.len() < 3 || row.iter().any(|&v| v >= source.len()))
+    {
+        return None;
+    }
+    let mut index = crate::mesh::DirectedFaceIndex::new(old.iter().copied());
+    let aligned = new
+        .iter()
+        .enumerate()
+        .all(|(i, f)| index.take(f).is_some_and(|(j, _)| i == j));
+    let identity = || (0..source.len()).collect::<Vec<_>>();
+    let mut affine = false;
+    if aligned {
+        let movement: Vec<_> = source
+            .iter()
+            .zip(target)
+            .map(|(&p, &q)| Vec3::from_array(q) - Vec3::from_array(p))
+            .collect();
+        if Envelope::measure(movement.iter().copied()).ok()?.longest < 2. * epsilon {
+            return Some(identity());
+        }
+        affine = affine_match(source, target, epsilon, rcond);
+        if !affine {
+            let fixed: Vec<_> = movement
+                .iter()
+                .map(|p| p.to_array().iter().all(|x| x.abs() < epsilon))
+                .collect();
+            let adjacency = crate::boundary::polygon_edges(new.iter().copied()).ok()?;
+            if fixed.iter().enumerate().all(|(i, &still)| {
+                still
+                    || adjacency.neighbors.get(&i).is_some_and(|row| {
+                        row.iter()
+                            .filter(|&&v| fixed.get(v) == Some(&true))
+                            .take(2)
+                            .count()
+                            == 2
+                    })
+            }) {
+                return Some(identity());
+            }
+        }
+    }
+    translated_sources(source, target, old, new, 2. * epsilon).or_else(|| affine.then(identity))
 }
 
 #[inline]
