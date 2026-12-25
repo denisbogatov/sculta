@@ -325,6 +325,164 @@ pub(crate) fn first_use(
     Ok(*target)
 }
 
+/// Recover pre-rounding positions for a polygon subset after storage with
+/// fixed decimal precision. Each reference coordinate is first cast to f32,
+/// then rounded to `decimals` fractional digits and stored as f32. Vertices
+/// can be renumbered, but the complete ordered corner relation must survive.
+/// Returns (placed vertex, original f32 position) pairs for the group only.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::group_positions};
+/// let a=make_box(2.,2.,2.,1);
+/// let mut b=a.clone();
+/// let ids=(0..a.faces.len()).collect::<Vec<_>>();
+/// assert_eq!(group_positions(&a,&b,&ids,6).unwrap().len(),a.verts.len());
+/// b.faces[0].verts.reverse();
+/// assert!(group_positions(&a,&b,&ids,6).is_err());
+/// ```
+pub fn group_positions(
+    original: &PolyMesh,
+    placed: &PolyMesh,
+    group: &[usize],
+    decimals: usize,
+) -> Result<Vec<(usize, Vec3)>, String> {
+    if decimals > 16 || group.is_empty() || group.len() != original.faces.len() {
+        return Err("invalid group size or precision".into());
+    }
+    let mut ids = HashSet::new();
+    let mut vertices = Vec::new();
+    let mut points = Vec::new();
+    let mut source = vec![usize::MAX; original.verts.len()];
+    let mut target = vec![usize::MAX; placed.verts.len()];
+    for (face, &id) in original.faces.iter().zip(group) {
+        let Some(row) = placed.faces.get(id) else {
+            return Err("missing target polygon".into());
+        };
+        if !ids.insert(id) || face.verts.len() < 3 || face.verts.len() != row.verts.len() {
+            return Err("invalid polygon correspondence".into());
+        }
+        for (&v, &w) in face.verts.iter().zip(&row.verts) {
+            let j = first_use(v, &original.verts, &mut source, &mut points)?;
+            let index = target.get_mut(w).ok_or("missing target vertex")?;
+            if *index == usize::MAX {
+                *index = vertices.len();
+                vertices.push(w);
+            }
+            if *index != j {
+                return Err("changed corner correspondence".into());
+            }
+        }
+    }
+    if vertices.len() != points.len() {
+        return Err("incomplete vertex correspondence".into());
+    }
+    let mut recovered = Vec::with_capacity(vertices.len());
+    for (id, pos) in vertices.into_iter().zip(points) {
+        let values = pos.to_array().map(|x| x as f32);
+        for (x, y) in values.into_iter().zip(placed.verts[id].to_array()) {
+            if !x.is_finite()
+                || !y.is_finite()
+                || format!("{x:.decimals$}")
+                    .parse::<f64>()
+                    .map(|n| f64::from(n as f32))
+                    .ok()
+                    != Some(y)
+            {
+                return Err("group position differs from rounded source".into());
+            }
+        }
+        recovered.push((id, Vec3::from_array(values.map(f64::from))));
+    }
+    Ok(recovered)
+}
+
+fn valid_cut_row(len: usize, count: usize) -> bool {
+    len == 1 || count.checked_add(1) == Some(len)
+}
+
+/// Gather the corners of a cut strip embedded in a larger mesh.
+/// Each pair is (output face, source face). Retained faces are one-to-one,
+/// children replace an input face as a consecutive run. Offsets include the
+/// terminal corner count (up to 2^24 corners). Refuse missing, duplicated or unrelated donors.
+///
+/// ```
+/// use sculta_core::quad_ring::cut_corner_indices;
+/// let get=|rows:&[(usize,usize)]| cut_corner_indices(&[4,5], &[1,2,3], &[(0,3),(3,5)], rows, &[0,3,7,11,15], 1);
+/// assert_eq!(get(&[(1,4),(2,4)]).unwrap(), (3..15).collect::<Vec<_>>());
+/// assert!(get(&[(1,4),(2,5)]).is_err());
+/// ```
+pub fn cut_corner_indices(
+    before: &[usize],
+    after: &[usize],
+    retained: &[(usize, usize)],
+    children: &[(usize, usize)],
+    offsets: &[usize],
+    cuts: usize,
+) -> Result<Vec<usize>, String> {
+    if cuts == 0
+        || cuts >= after.len()
+        || before.is_empty()
+        || after.len() <= before.len()
+        || offsets.last().is_some_and(|&n| n > 16_777_216)
+        || offsets.first() != Some(&0)
+        || offsets
+            .windows(2)
+            .any(|s| !matches!(s[1].checked_sub(s[0]), Some(3..)))
+        || retained.len().checked_add(children.len()) != Some(offsets.len() - 1)
+    {
+        return Err("invalid cut dimensions".into());
+    }
+    let mut rows = vec![None; offsets.len() - 1];
+    let mut intact = HashSet::new();
+    for (&(j, i), fixed) in retained
+        .iter()
+        .map(|e| (e, true))
+        .chain(children.iter().map(|e| (e, false)))
+    {
+        if rows
+            .get_mut(j)
+            .ok_or("missing output polygon")?
+            .replace(i)
+            .is_some()
+            || (fixed && !intact.insert(i))
+        {
+            return Err("duplicate polygon assignment".into());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut used = HashSet::new();
+    let mut corners = Vec::new();
+    let mut index = 0;
+    for &i in before {
+        if !seen.insert(i) {
+            return Err("duplicate source polygon".into());
+        }
+        let start = index;
+        while let Some(&j) = after.get(index) {
+            if rows.get(j) != Some(&Some(i)) {
+                break;
+            }
+            if !used.insert(j) {
+                return Err("duplicate output polygon".into());
+            }
+            corners.extend(offsets[j]..offsets[j + 1]);
+            index += 1;
+        }
+        let len = index - start;
+        if !valid_cut_row(len, cuts) || (len == 1) != intact.contains(&i) {
+            return Err("cut children do not match source order".into());
+        }
+    }
+    if index != after.len()
+        || children
+            .iter()
+            .any(|(j, i)| !used.contains(j) || intact.contains(i))
+    {
+        return Err("unexpected cut children".into());
+    }
+    Ok(corners)
+}
+
 /// First-use polygon buffers for a cut or a strip joining two rims.
 /// The geometry remains in the coordinate system of the original mesh.
 pub struct BandLayout {
@@ -365,9 +523,7 @@ pub fn band_layout(
     if let Some(count) = cuts {
         if count == 0
             || count > edges.len()
-            || children
-                .iter()
-                .any(|row| row.len() != 1 && row.len() != count + 1)
+            || children.iter().any(|row| !valid_cut_row(row.len(), count))
             || !children
                 .iter()
                 .filter(|row| row.len() > 1)
