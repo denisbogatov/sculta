@@ -520,22 +520,33 @@ impl PolyMesh {
     /// Like [PolyMesh::subdivide_quad_sheet], but with the incoming midpoint
     /// first in each child loop. Does not change point or face numbering.
     pub fn subdivide_sheet_incoming(&self, op_id: u32) -> Result<Self, String> {
-        fn shift<T: Copy>(values: &mut [T]) -> Result<(), String> {
-            let row: &mut [T; 4] = values.try_into().map_err(|_| "invalid child corner count")?;
-            *row = incoming_first(*row);
+        let mut mesh = self.subdivide_quad_sheet(op_id)?;
+        mesh.shift_quads(true)?;
+        Ok(mesh)
+    }
+
+    fn shift_quads(&mut self, incoming: bool) -> Result<(), String> {
+        fn shift<T: Copy>(values: &mut [T], incoming: bool) -> Result<(), String> {
+            let row: &mut [T; 4] = values
+                .try_into()
+                .map_err(|_| "invalid child corner count")?;
+            *row = if incoming {
+                incoming_first(*row)
+            } else {
+                anchor_first(*row)
+            };
             Ok(())
         }
-        let mut mesh = self.subdivide_quad_sheet(op_id)?;
-        for face in &mut mesh.faces {
-            shift(&mut face.verts)?;
+        for face in &mut self.faces {
+            shift(&mut face.verts, incoming)?;
             if !face.uvs.is_empty() {
-                shift(&mut face.uvs)?;
+                shift(&mut face.uvs, incoming)?;
             }
             if !face.colors.is_empty() {
-                shift(&mut face.colors)?;
+                shift(&mut face.colors, incoming)?;
             }
         }
-        Ok(mesh)
+        Ok(())
     }
 }
 
@@ -578,6 +589,16 @@ pub fn refined_layout(
     refined: &PolyMesh,
     decimals: usize,
     oriented: bool,
+) -> Result<RefinedLayout, String> {
+    layout_order(source, refined, decimals, oriented, false)
+}
+
+fn layout_order(
+    source: &PolyMesh,
+    refined: &PolyMesh,
+    decimals: usize,
+    oriented: bool,
+    incoming: bool,
 ) -> Result<RefinedLayout, String> {
     use crate::{
         boundary::ComponentRemap,
@@ -631,7 +652,7 @@ pub fn refined_layout(
         let base = i / 4 * 4;
         let [a, b, c, d] = std::array::from_fn(|j| base + (i + j) % 4);
         parents.push(i / 4);
-        donors.extend(if oriented {
+        let row = if oriented {
             [[a; 4], [b, a, b, a], [c, d, a, b], [d, a, d, a]]
         } else {
             [
@@ -640,7 +661,8 @@ pub fn refined_layout(
                 [base, base + 1, base + 2, base + 3],
                 [a, d, a, d],
             ]
-        });
+        };
+        donors.extend(if incoming { incoming_first(row) } else { row });
     }
     let retained = labels
         .iter()
@@ -649,7 +671,12 @@ pub fn refined_layout(
         .map(|(i, &j)| (j, i))
         .collect::<Vec<_>>();
     let map = ComponentRemap::new(source.verts.len(), stored.len(), &retained)?;
-    map.refined_picks(&before, &faces, &[], &[])?;
+    if incoming {
+        let anchors = faces.iter().copied().map(anchor_first).collect::<Vec<_>>();
+        map.refined_picks(&before, &anchors, &[], &[])?;
+    } else {
+        map.refined_picks(&before, &faces, &[], &[])?;
+    }
     let mut placed = vec![[0.; 3]; stored.len()];
     for (id, p) in labels.into_iter().zip(stored) {
         *placed.get_mut(id).ok_or("unreferenced vertex")? = p;
@@ -683,4 +710,137 @@ impl RefinedLayout {
         }
         Ok(())
     }
+}
+
+/// Verify a creased subdivision through the original anchor-first layout.
+/// Unlike incoming loops this order nests each level under the first
+/// vertex of its parent. Require exact first-use numbering in the output.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, quad_refine::{check_creased_levels,refined_layout}, math::Vec3};
+/// let b = make_box(2.,4.,6.,1);
+/// let mut m = b.subdivide_quads(2).unwrap();
+/// let layout = refined_layout(&b, &m, 6, false).unwrap();
+/// m.verts = layout.stored.into_iter().map(Vec3::from_array).collect();
+/// for (face,row) in m.faces.iter_mut().zip(layout.faces) { face.verts.copy_from_slice(&row); }
+/// check_creased_levels(&b, &m, 1, 6).unwrap();
+/// m.verts[0].x += 0.01;
+/// assert!(check_creased_levels(&b, &m, 1, 6).is_err());
+/// ```
+pub fn check_creased_levels(
+    source: &PolyMesh,
+    output: &PolyMesh,
+    levels: u8,
+    decimals: usize,
+) -> Result<(), String> {
+    if !(1..=2).contains(&levels) {
+        return Err("expected one or two refinement levels".into());
+    }
+    crate::box_grid::box_panels(source)?;
+    let mut previous = source.clone();
+    for level in 1..=levels {
+        let next = previous.subdivide_quads(0)?;
+        if level == levels {
+            // Derive the first-use ordering without rounding the intermediate level.
+            let ids: Vec<_> = (0..next.faces.len()).collect();
+            let recovered = crate::quad_ring::group_positions(&next, output, &ids, decimals)?;
+            if next.faces.len() != output.faces.len()
+                || recovered.len() != output.verts.len()
+                || recovered.iter().enumerate().any(|(i, (j, _))| i != *j)
+            {
+                return Err("unexpected creased vertex or face order".into());
+            }
+        }
+        previous = next;
+    }
+    Ok(())
+}
+
+/// Subdivide with incoming half-edge order and the matching first-use
+/// vertex permutation. Face labels stay grouped by parent.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, quad_refine::incoming_layout};
+/// let b = make_box(2.,4.,6.,1);
+/// let (mesh, plan) = incoming_layout(&b, 6, true).unwrap();
+/// assert_eq!(mesh.faces[0].verts[1], b.faces[0].verts[0]);
+/// assert_eq!(plan.donors[1], [0;4]);
+/// assert_eq!(plan.donors[0], [3,0,3,0]);
+/// assert_eq!(mesh.anchor_loops().unwrap().faces[0].verts, b.subdivide_quads(1).unwrap().faces[0].verts);
+/// ```
+pub fn incoming_layout(
+    source: &PolyMesh,
+    decimals: usize,
+    oriented: bool,
+) -> Result<(PolyMesh, RefinedLayout), String> {
+    let mut refined = source.subdivide_quads(1)?;
+    refined.shift_quads(true)?;
+    let layout = layout_order(source, &refined, decimals, oriented, true)?;
+    Ok((refined, layout))
+}
+
+impl PolyMesh {
+    /// Restore the anchor-first order of incoming loops with their corner layers.
+    pub fn anchor_loops(&self) -> Result<Self, String> {
+        let mut mesh = self.clone();
+        mesh.shift_quads(false)?;
+        Ok(mesh)
+    }
+}
+
+/// Recover only complete sibling selections from validated anchor-first loops.
+/// Points retain selection order. Edges and faces follow parent traversal.
+/// Unpaired half-edges, interior picks and partial quartets fail.
+///
+/// ```
+/// use sculta_core::quad_refine::parent_picks;
+/// let before = [[0,1,2,3]];
+/// let after = [[0,4,8,7],[1,5,8,4],[2,6,8,5],[3,7,8,6]];
+/// let map = [(0,0),(1,1),(2,2),(3,3)];
+/// let picks = |e:&[[usize;2]]| parent_picks(&before,&after,9,&map,&[2,0],e,&[3,2,1,0]);
+/// assert!(picks(&[[0,4]]).is_err());
+/// assert_eq!(picks(&[[0,4],[4,1]]).unwrap(), (vec![2,0],vec![[0,1]],vec![0]));
+/// ```
+pub fn parent_picks(
+    before: &[[usize; 4]],
+    after: &[[usize; 4]],
+    count: usize,
+    retained: &[(usize, usize)],
+    points: &[usize],
+    edges: &[[usize; 2]],
+    faces: &[usize],
+) -> Result<(Vec<usize>, Vec<[usize; 2]>, Vec<usize>), String> {
+    use crate::boundary::{ComponentRemap, directed_edges};
+    use std::collections::{HashMap, HashSet};
+    let map = ComponentRemap::new(retained.len(), count, retained)?;
+    let (all, _) = directed_edges(&before.iter().map(|q| q.as_slice()).collect::<Vec<_>>())?;
+    let ends = all.into_iter().map(|edge| edge.ends).collect::<Vec<_>>();
+    let (pairs, _) = map.refined_picks(before, after, &ends, &[])?;
+    let sources = retained.iter().copied().collect::<HashMap<_, _>>();
+    let points = points
+        .iter()
+        .map(|k| sources.get(k).copied().ok_or("expected original point"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let selected = edges
+        .iter()
+        .map(|&[a, b]| [a.min(b), a.max(b)])
+        .collect::<HashSet<_>>();
+    let whole = ends
+        .into_iter()
+        .zip(pairs.chunks_exact(2))
+        .filter_map(|(e, p)| p.iter().all(|half| selected.contains(half)).then_some(e))
+        .collect::<Vec<_>>();
+    let panels = faces.iter().copied().collect::<HashSet<_>>();
+    let parents = (0..before.len())
+        .filter(|&i| (4 * i..4 * i + 4).all(|k| panels.contains(&k)))
+        .collect::<Vec<_>>();
+    if points.iter().collect::<HashSet<_>>().len() != points.len()
+        || selected.len() != edges.len()
+        || whole.len() * 2 != edges.len()
+        || panels.len() != faces.len()
+        || parents.len() * 4 != faces.len()
+    {
+        return Err("expected distinct anchors, paired halves and complete sibling groups".into());
+    }
+    Ok((points, whole, parents))
 }
