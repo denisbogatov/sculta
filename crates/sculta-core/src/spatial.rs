@@ -1239,9 +1239,9 @@ impl WitnessGap {
     }
 }
 
-/// Lower bound on Euclidean surface distance, in squared model units.
+/// Lower bound on Euclidean surface distance, squared and in model units.
 /// A zero value alone does not establish contact.
-pub fn box_gap_squared(a: Aabb, b: Aabb) -> Result<f64, String> {
+pub fn box_gap(a: Aabb, b: Aabb) -> Result<[f64; 2], String> {
     for bb in [a, b] {
         if !bb.min.is_finite() || !bb.max.is_finite() || !bb.is_valid() {
             return Err("invalid distance bounds".into());
@@ -1249,7 +1249,7 @@ pub fn box_gap_squared(a: Aabb, b: Aabb) -> Result<f64, String> {
     }
     let gap = aabb_dist_sq(&a, &b);
     if gap.is_finite() {
-        Ok(gap)
+        Ok([gap, gap.sqrt()])
     } else {
         Err("box distance overflow".into())
     }
