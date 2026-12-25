@@ -40,14 +40,90 @@ fn center_of(points: [crate::math::Vec3; 4], weights: [f64; 4]) -> crate::math::
         .fold(crate::math::Vec3::ZERO, |s, (p, w)| s + p * w)
 }
 
-fn weighted_charts<const N: usize>(values: [[f32; N]; 4], weights: [f64; 4]) -> [[[f32; N]; 4]; 4] {
-    let center = std::array::from_fn(|k| {
+/// Sample equally weighted corner rows from an ordered edge or quad split.
+/// Repeated labels carry weight. Labels address face corners, not vertices:
+/// both sides of a seam may refer to different samples at the same point.
+///
+/// ```
+/// use sculta_core::quad_refine::sample_rows;
+/// let chart = [[0.,0.], [1.,0.], [1.,1.], [0.,1.]];
+/// let rows = vec![vec![0,1], vec![0,1,2,3], vec![3,2]];
+/// assert_eq!(sample_rows(&chart, &rows).unwrap(), [[0.5,0.], [0.5,0.5], [0.5,1.]]);
+/// assert!(sample_rows(&chart, &[vec![0,4]]).is_err());
+/// ```
+pub fn sample_rows<const N: usize>(
+    values: &[[f32; N]],
+    rows: &[Vec<usize>],
+) -> Result<Vec<[f32; N]>, String> {
+    if N == 0 || !values.iter().flatten().all(|v| v.is_finite()) {
+        return Err("invalid corner sample".into());
+    }
+    rows.iter()
+        .map(|row| {
+            if row.iter().any(|&i| i >= values.len()) {
+                return Err("missing corner sample".into());
+            }
+            match row.as_slice() {
+                &[a, b] => Ok(interpolate(values, a, b, 0.5)),
+                &[a, b, c, d] => Ok(chart_center(
+                    &[values[a], values[b], values[c], values[d]],
+                    [0.25; 4],
+                )),
+                _ => Err("expected two or four corner labels".into()),
+            }
+        })
+        .collect()
+}
+
+/// Check that a linear split retained unit normals and the directed donor
+/// samples. Do not normalize the result: doing so can hide a changed normal.
+///
+/// ```
+/// use sculta_core::quad_refine::check_split_normals;
+/// let n = [0.,1.,0.];
+/// let rows = [vec![0,1]];
+/// assert!(check_split_normals(&[n,n], &[n], &rows, 1e-6).is_ok());
+/// assert!(check_split_normals(&[n,n], &[[1.,0.,0.]], &rows, 1e-6).is_err());
+/// ```
+pub fn check_split_normals(
+    before: &[[f32; 3]],
+    after: &[[f32; 3]],
+    rows: &[Vec<usize>],
+    tolerance: f64,
+) -> Result<(), String> {
+    if after.len() != rows.len() || !tolerance.is_finite() || !(0.0..1.0).contains(&tolerance) {
+        return Err("invalid split normal request".into());
+    }
+    for n in before.iter().chain(after) {
+        let length = crate::math::Vec3::from_array(n.map(f64::from)).len();
+        if !length.is_finite() || (length - 1.).abs() > tolerance {
+            return Err("expected unit corner normals".into());
+        }
+    }
+    let expected = sample_rows(before, rows)?;
+    if after
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .any(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() > tolerance)
+    {
+        return Err("split changed ordered normals".into());
+    }
+    Ok(())
+}
+
+fn chart_center<const N: usize>(values: &[[f32; N]; 4], weights: [f64; 4]) -> [f32; N] {
+    std::array::from_fn(|k| {
         values
             .iter()
             .zip(weights)
             .map(|(p, w)| f64::from(p[k]) * w)
             .sum::<f64>() as f32
-    });
+    })
+}
+
+fn weighted_charts<const N: usize>(values: [[f32; N]; 4], weights: [f64; 4]) -> [[[f32; N]; 4]; 4] {
+    let center = chart_center(&values, weights);
     let mid: [[f32; N]; 4] = std::array::from_fn(|i| interpolate(&values, i, (i + 1) % 4, 0.5));
     std::array::from_fn(|i| [values[i], mid[i], center, mid[(i + 3) % 4]])
 }
