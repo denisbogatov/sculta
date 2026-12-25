@@ -398,22 +398,36 @@ pub fn stored_position(point: Vec3, decimals: usize) -> Result<[f64; 3], String>
     )
 }
 
+fn fixed_coordinates(point: Vec3, decimals: usize) -> [f64; 3] {
+    point.to_array().map(|x| {
+        format!("{x:.decimals$}")
+            .parse::<f64>()
+            .expect("fixed f64 output is valid f64 input")
+    })
+}
+
+/// Read back the fixed six-place position emitted by the OBJ writer.
+/// Retain double precision until the consumer selects its storage type.
+///
+/// ```
+/// use sculta_core::{math::Vec3, quad_ring::obj_position};
+/// let p = obj_position(Vec3::new(-0.0, 0.1234567, 1.0));
+/// assert_eq!(p[0].to_bits(), (-0.0f64).to_bits());
+/// assert_eq!(p[1], 0.123457);
+/// ```
+pub fn obj_position(point: Vec3) -> [f64; 3] {
+    fixed_coordinates(point, 6)
+}
+
 /// Round a double-precision position to fixed decimal places before the
 /// first conversion to a single-precision buffer.
 pub fn decimal_position(point: Vec3, decimals: usize) -> Result<[f64; 3], String> {
     if decimals > 16 {
         return Err("unsupported decimal precision".into());
     }
-    let mut row = point.to_array();
-    for x in &mut row {
-        let v = *x;
-        *x = format!("{v:.decimals$}")
-            .parse::<f64>()
-            .map(|n| f64::from(n as f32))
-            .map_err(|_| "invalid decimal position")?;
-        if !x.is_finite() {
-            return Err("nonfinite stored position".into());
-        }
+    let row = fixed_coordinates(point, decimals).map(|v| f64::from(v as f32));
+    if row.iter().any(|x| !x.is_finite()) {
+        return Err("nonfinite stored position".into());
     }
     Ok(row)
 }

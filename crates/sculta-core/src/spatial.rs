@@ -2808,6 +2808,107 @@ impl AnchorMotion {
     }
 }
 
+/// Match corners in authored order. Use this only when both the face
+/// sequence and each starting corner are meaningful. A cyclic shift is
+/// significant here, unlike a directed face lookup.
+pub fn ordered_sources(
+    source: &crate::mesh::PolyMesh,
+    target: &crate::mesh::PolyMesh,
+) -> Option<Vec<usize>> {
+    let count = source.verts.len();
+    if count == 0 || target.verts.len() != count || source.faces.len() != target.faces.len() {
+        return None;
+    }
+    let mut origin = vec![None; count];
+    let mut destination = vec![None; count];
+    for (a, b) in source.faces.iter().zip(&target.faces) {
+        if a.verts.len() < 3 || a.verts.len() != b.verts.len() {
+            return None;
+        }
+        for (&i, &j) in a.verts.iter().zip(&b.verts) {
+            if *origin.get_mut(j)?.get_or_insert(i) != i
+                || *destination.get_mut(i)?.get_or_insert(j) != j
+            {
+                return None;
+            }
+        }
+    }
+    origin.into_iter().collect()
+}
+
+/// Fit a positive, axis-aligned resize to a complete target-to-source
+/// vertex permutation. The absolute allowance is in source units before
+/// scaling. The relative allowance covers rounding at both placements.
+/// The fit describes the transform only. Keep the actual target points.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,spatial::{ordered_sources,resize_fit},math::Vec3};
+/// let a=make_box(2.,4.,6.,1);
+/// let mut b=a.clone();
+/// b.translate(Vec3::X*2.);
+/// let ids=ordered_sources(&a,&b).unwrap();
+/// let (_,shift)=resize_fit(&a,&b,&ids,1e-6,2.*f32::EPSILON as f64).unwrap();
+/// assert_eq!(shift,Vec3::X*2.);
+/// ```
+pub fn resize_fit(
+    source: &crate::mesh::PolyMesh,
+    target: &crate::mesh::PolyMesh,
+    ids: &[usize],
+    absolute: f64,
+    relative: f64,
+) -> Option<(Vec3, Vec3)> {
+    if ids.len() != source.verts.len()
+        || ids.len() != target.verts.len()
+        || !absolute.is_finite()
+        || absolute < 0.
+        || !relative.is_finite()
+        || relative < 0.
+    {
+        return None;
+    }
+    let mut seen = vec![false; ids.len()];
+    for &id in ids {
+        if std::mem::replace(seen.get_mut(id)?, true) {
+            return None;
+        }
+    }
+    let a = Envelope::measure(source.verts.iter().copied()).ok()?;
+    let b = Envelope::measure(target.verts.iter().copied()).ok()?;
+    let mut factors = [1.; 3];
+    let mut shift = [0.; 3];
+    let mut limits = [0.; 3];
+    for axis in 0..3 {
+        let span = a.size.to_array()[axis];
+        let width = b.size.to_array()[axis];
+        if span > 0. {
+            let ratio = width / span;
+            if !ratio.is_finite() || ratio <= 0. {
+                return None;
+            }
+            if (ratio - 1.).abs() > relative {
+                factors[axis] = ratio;
+            }
+        }
+        let x = a.center.to_array()[axis] * factors[axis];
+        let y = b.center.to_array()[axis];
+        shift[axis] = y - x;
+        limits[axis] = absolute * factors[axis] + relative * (width + y.abs() + x.abs());
+        if !shift[axis].is_finite() || !limits[axis].is_finite() {
+            return None;
+        }
+    }
+    for (&i, &p) in ids.iter().zip(&target.verts) {
+        let q = source.verts[i].to_array();
+        for k in 0..3 {
+            let error = q[k] * factors[k] + shift[k] - p.to_array()[k];
+            if !error.is_finite() || error.abs() > limits[k] {
+                return None;
+            }
+        }
+    }
+    Some((Vec3::from_array(factors), Vec3::from_array(shift)))
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
