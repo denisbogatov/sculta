@@ -252,3 +252,71 @@ pub fn laplacian_box_transform(input: &PolyMesh, strength: f64) -> Result<(Vec3,
     }
     Ok((Vec3::from_array(scale), translation))
 }
+
+/// Check an outward cuboid after a rigid transform and f32 storage.
+/// Allows four steps of the largest packed magnitude along each world
+/// axis for rectangle and support-plane tests. Does not alter coordinates
+/// or enable axis-aligned grid operations on a rotated mesh.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, box_grid::check_packed_cuboid};
+/// let mut m = make_box(2., 3., 1., 0);
+/// for p in &mut m.verts {
+///     (p.x, p.y) = ((0.8*p.x-0.6*p.y) as f32 as f64, (0.6*p.x+0.8*p.y) as f32 as f64);
+/// }
+/// assert!(check_packed_cuboid(&m).is_ok());
+/// m.verts[0].z += 0.01;
+/// assert!(check_packed_cuboid(&m).is_err());
+/// ```
+pub fn check_packed_cuboid(mesh: &PolyMesh) -> Result<(), String> {
+    if mesh.verts.len() != 8 || mesh.faces.len() != 6 {
+        return Err("expected eight corners and six panels".into());
+    }
+    let mut peak = [0f32; 3];
+    for point in &mesh.verts {
+        for (limit, x) in peak.iter_mut().zip(point.to_array()) {
+            let value = x.abs() as f32;
+            if value >= f32::MAX || f64::from(value) != x.abs() {
+                return Err("expected finite packed corners".into());
+            }
+            *limit = limit.max(value);
+        }
+    }
+    let envelope = peak.map(|x| 4.0 * f64::from(f32::from_bits(x.to_bits() + 1) - x));
+    let bound = |v: Vec3| v.to_array().into_iter().zip(envelope)
+        .map(|(x, e)| x.abs() * e).sum::<f64>();
+    let mut uses = [0; 8];
+    for (i, face) in mesh.faces.iter().enumerate() {
+        let ids: [usize; 4] = face.verts.as_slice().try_into().map_err(|_| "expected quads")?;
+        for (j, &v) in ids.iter().enumerate() {
+            if v >= 8 || ids[..j].contains(&v) {
+                return Err("invalid panel index".into());
+            }
+            uses[v] += 1;
+        }
+        let [a,b,c,d] = ids.map(|id| mesh.verts[id]);
+        let (u, v) = (b-a, d-a);
+        if (u+v-(c-a)).to_array().into_iter().zip(envelope).any(|(x,e)| x.abs() > e)
+            || u.dot(v).abs() > bound(u) + bound(v) {
+            return Err("nonrectangular panel".into());
+        }
+        let n = mesh.face_normal(i);
+        let tolerance = bound(n);
+        for (id, p) in mesh.verts.iter().enumerate() {
+            let height = (*p-a).dot(n);
+            let outside = if ids.contains(&id) { height.abs() > tolerance } else { height >= -tolerance };
+            if outside {
+                return Err("expected an outward supporting rectangle".into());
+            }
+        }
+        if !mesh.faces.iter().any(|other| other.verts.iter().all(|id| !ids.contains(id))) {
+            return Err("missing opposite panel".into());
+        }
+    }
+    let topology = mesh.build_adjacency().surface_report()?;
+    if uses != [3; 8] || topology.boundary_edges != 0 || topology.overused_edges != 0
+        || topology.inconsistent_edges != 0 || !topology.disconnected_fans.is_empty() {
+        return Err("invalid cuboid connectivity".into());
+    }
+    Ok(())
+}
