@@ -596,6 +596,86 @@ impl ComponentRemap {
         Ok(out)
     }
 
+    /// Map directed picks through four children per quad. Each child starts
+    /// at a retained vertex, followed by its outgoing midpoint, the common
+    /// center and the incoming midpoint. Indices may be relabeled. Emit the
+    /// first child of each selected face first, then its three appended siblings
+    /// in input order. This leaves storage and vertex labels unchanged.
+    ///
+    /// ```
+    /// use sculta_core::boundary::ComponentRemap;
+    /// let map = ComponentRemap::new(4, 9, &[(0,0),(1,1),(2,2),(3,3)]).unwrap();
+    /// let before = [[0,1,2,3]];
+    /// let mut after = [[0,4,8,7],[1,5,8,4],[2,6,8,5],[3,7,8,6]];
+    /// let (edges, faces) = map.refined_picks(&before,&after,&[[1,0]],&[0]).unwrap();
+    /// assert_eq!(edges, [[1,4],[0,4]]);
+    /// assert_eq!(faces, [0,1,2,3]);
+    /// after[0][1] = 5;
+    /// assert!(map.refined_picks(&before,&after,&[],&[]).is_err());
+    /// ```
+    pub fn refined_picks(
+        &self,
+        before: &[[usize; 4]],
+        after: &[[usize; 4]],
+        edges: &[[usize; 2]],
+        faces: &[usize],
+    ) -> Result<(Vec<[usize; 2]>, Vec<usize>), String> {
+        use std::collections::{HashMap, HashSet};
+        if before.len().checked_mul(4) != Some(after.len()) || self.targets.len() != self.before {
+            return Err("incomplete refinement".into());
+        }
+        let mut used: HashSet<_> = self.targets.values().copied().collect();
+        let mut midpoints = HashMap::new();
+        let pair = |u: usize, v: usize| [u.min(v), u.max(v)];
+        for (face, rows) in before.iter().zip(after.chunks_exact(4)) {
+            let center = rows[0][2];
+            if center >= self.sources.len() || !used.insert(center) {
+                return Err("invalid or reused center".into());
+            }
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                let [anchor, mid, c, _] = rows[i];
+                let key = pair(face[i], face[j]);
+                if self.targets.get(&face[i]) != Some(&anchor)
+                    || face[..i].contains(&face[i])
+                    || c != center
+                    || mid >= self.sources.len()
+                    || rows[j][3] != mid
+                    || match midpoints.insert(key, mid) {
+                        Some(old) => old != mid,
+                        None => !used.insert(mid),
+                    }
+                {
+                    return Err("inconsistent child ordering or shared midpoint".into());
+                }
+            }
+        }
+        if used.len() != self.sources.len() {
+            return Err("unexpected refinement vertices".into());
+        }
+        let mut split = Vec::new();
+        for &[a, b] in edges {
+            let &mid = midpoints.get(&pair(a, b)).ok_or("missing source edge")?;
+            split.extend([a, b].map(|v| pair(self.targets[&v], mid)));
+        }
+        let mut children = Vec::new();
+        for &face in faces {
+            if face >= before.len() {
+                return Err("invalid source face".into());
+            }
+            children.push(face * 4);
+        }
+        for &face in faces {
+            children.extend(face * 4 + 1..face * 4 + 4);
+        }
+        if split.iter().collect::<HashSet<_>>().len() != split.len()
+            || children.iter().collect::<HashSet<_>>().len() != children.len()
+        {
+            return Err("duplicate refinement selection".into());
+        }
+        Ok((split, children))
+    }
+
     /// Recover a revision from a sparse set of retained labels when dense
     /// source positions are unavailable. Supply the original counter so
     /// retired labels cannot be reused.
