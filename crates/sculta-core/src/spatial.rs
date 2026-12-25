@@ -448,24 +448,248 @@ fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
 /// and edge pair still a positive distance apart. Coplanar contact is already
 /// covered by the vertex/face and edge/edge distance tests below.
 fn piercing_point(edges: &[Vec3; 3], face: &[Vec3; 3]) -> Option<Vec3> {
+    edge_hits(edges, face, None).next().map(|(_, p, _)| p)
+}
+
+/// Parameters for proper surface crossings. Plane depth is in model units,
+/// barycentric clearance is dimensionless, and the determinant is cubic.
+#[derive(Clone, Copy)]
+pub struct CrossingFilter {
+    pub depth: f64,
+    pub barycentric: f64,
+    pub determinant: f64,
+}
+
+fn edge_hits<'a>(
+    edges: &'a [Vec3; 3],
+    face: &'a [Vec3; 3],
+    strict: Option<CrossingFilter>,
+) -> impl Iterator<Item = (usize, Vec3, f64)> + 'a {
     let normal = (face[1] - face[0]).cross(face[2] - face[0]);
     let heights = edges.map(|p| (p - face[0]).dot(normal));
-    for i in 0..3 {
+    (0..3).filter_map(move |i| {
         let j = (i + 1) % 3;
         let (a, b) = (heights[i], heights[j]);
-        if a == b || a.min(b) > 0.0 || a.max(b) < 0.0 {
-            continue;
+        if a == b || a.min(b) > 0. || a.max(b) < 0. {
+            return None;
         }
+        let depth = if let Some(filter) = strict {
+            let depth = a.abs().min(b.abs()) / normal.len().max(1e-14);
+            if (a - b).abs() <= filter.determinant || depth <= filter.depth {
+                return None;
+            }
+            depth
+        } else {
+            0.
+        };
         let p = edges[i].lerp(edges[j], a / (a - b));
         let inside = (0..3).all(|k| {
             let edge = face[(k + 1) % 3] - face[k];
-            edge.cross(p - face[k]).dot(normal) >= 0.0
+            let side = edge.cross(p - face[k]).dot(normal);
+            match strict {
+                Some(filter) => side > filter.barycentric * normal.len_sq(),
+                None => side >= 0.,
+            }
         });
-        if inside {
-            return Some(p);
+        inside.then_some((i, p, depth))
+    })
+}
+
+/// A directed edge passing through the interior of a triangle.
+/// The input triangle pair stays in left/right order even when the
+/// piercing edge belongs to the right triangle.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceCrossing {
+    pub pair: [usize; 2],
+    pub from_right: bool,
+    pub edge: usize,
+    pub point: Vec3,
+    pub depth: f64,
+}
+
+fn overlap_clearance(a: &[Vec3; 3], b: &[Vec3; 3], tolerance: f64) -> bool {
+    let edges = |t: &[Vec3; 3]| [t[1] - t[0], t[2] - t[1], t[0] - t[2]];
+    let (u, v) = (edges(a), edges(b));
+    let separated = |axis: Vec3| {
+        let size = axis.len();
+        if size < 1e-14 {
+            return false;
+        }
+        let project = |tri: &[Vec3; 3]| {
+            let [x, y, z] = tri.map(|p| (p - a[0]).dot(axis));
+            (x.min(y).min(z), x.max(y).max(z))
+        };
+        let ((l0, h0), (l1, h1)) = (project(a), project(b));
+        (h0 - l1).min(h1 - l0) <= tolerance * size
+    };
+    !separated(u[0].cross(u[1]))
+        && !separated(v[0].cross(v[1]))
+        && !u.iter().any(|e| v.iter().any(|f| separated(e.cross(*f))))
+}
+
+impl CrossingFilter {
+    /// Contact classifier gap or an explicit minimum penetration, in metres.
+    pub fn metres(scale: ContactScale, depth: Option<f64>) -> Self {
+        Self {
+            depth: depth.unwrap_or(scale.gap),
+            barycentric: 1e-6,
+            determinant: 1e-13,
         }
     }
-    None
+
+
+    /// Visit proper edge crossings in both directions. Coplanar contact and
+    /// grazes within the requested clearance do not qualify. Within each
+    /// bounded group of candidate rows, results follow side, edge and input
+    /// pair order. Returning false stops the query after the current witness.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::CrossingFilter,math::Vec3};
+    /// let a = [[Vec3::ZERO,Vec3::X,Vec3::Y]];
+    /// let p = Vec3::new(0.25,0.25,0.);
+    /// let b = [[p-Vec3::Z,p+Vec3::Z,Vec3::new(2.,2.,0.)]];
+    /// let filter = CrossingFilter {depth:1e-6,barycentric:1e-6,determinant:1e-13};
+    /// let mut hits = vec![];
+    /// filter.visit(&a,&b,64,1024,|hit| { hits.push(hit); true }).unwrap();
+    /// assert!(hits.iter().any(|h| h.from_right && h.point==p && h.depth==1.));
+    /// filter.visit(&a,&a,64,1024,|_| panic!("coplanar")).unwrap();
+    /// ```
+    pub fn visit(
+        self,
+        left: &[[Vec3; 3]],
+        right: &[[Vec3; 3]],
+        rows: usize,
+        pairs: usize,
+        mut emit: impl FnMut(SurfaceCrossing) -> bool,
+    ) -> Result<(), String> {
+        if rows == 0
+            || pairs == 0
+            || [self.depth, self.barycentric, self.determinant]
+                .iter()
+                .any(|&v| !v.is_finite() || v < 0.)
+        {
+            return Err("invalid crossing query".into());
+        }
+        let prepare = |input: &[[Vec3; 3]]| -> Result<_, String> {
+            if input.len() > u32::MAX as usize {
+                return Err("too many triangle rows".into());
+            }
+            let mut bounds = Aabb::empty();
+            let mut tris = Vec::with_capacity(input.len());
+            for &v in input {
+                let mut aabb = Aabb::empty();
+                for p in v {
+                    if !p.is_finite() {
+                        return Err("nonfinite triangle".into());
+                    }
+                    aabb.include(p);
+                    bounds.include(p);
+                }
+                tris.push(FastTri { v, aabb });
+            }
+            Ok((tris, bounds))
+        };
+        let (a, ab) = prepare(left)?;
+        let (b, bb) = prepare(right)?;
+        if a.is_empty() || b.is_empty() || !ab.overlaps(&bb, 0.) {
+            return Ok(());
+        }
+        let active: Vec<_> = a
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.aabb.overlaps(&bb, 0.))
+            .collect();
+        let columns = b.iter().filter(|t| t.aabb.overlaps(&ab, 0.)).count();
+        let stride = rows.min((pairs / columns.max(1)).max(1));
+        let index = SpatialBvh::build(&b);
+        let mut ids = Vec::new();
+        let mut hits = Vec::new();
+        for group in active.chunks(stride) {
+            for &(i, first) in group {
+                ids.clear();
+                index.query_overlap(&first.aabb, &mut ids);
+                for &id in &ids {
+                    let j = id as usize;
+                    let second = &b[j];
+                    if !first.aabb.overlaps(&second.aabb, 0.) {
+                        continue;
+                    }
+                    let mut accepted = false;
+                    'pair: for from_right in [false, true] {
+                        let (u, v) = if from_right {
+                            (&second.v, &first.v)
+                        } else {
+                            (&first.v, &second.v)
+                        };
+                        for (edge, point, depth) in edge_hits(u, v, Some(self)) {
+                            if !accepted && !overlap_clearance(u, v, self.depth) {
+                                break 'pair;
+                            }
+                            accepted = true;
+                            hits.push(SurfaceCrossing {
+                                pair: [i, j],
+                                from_right,
+                                edge,
+                                point,
+                                depth,
+                            });
+                        }
+                    }
+                }
+            }
+            hits.sort_unstable_by_key(|h| (h.from_right, h.edge, h.pair));
+            for h in hits.drain(..) {
+                if !emit(h) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Distance thresholds used by the contact classifier for an AABB pair.
+/// A missing set contributes no span to the scale.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactScale {
+    pub gap: f64,
+    pub flush: f64,
+}
+
+impl ContactScale {
+    pub fn from_points(
+        a: impl IntoIterator<Item = Vec3>,
+        b: impl IntoIterator<Item = Vec3>,
+    ) -> Result<Self, String> {
+        fn bounds(points: impl IntoIterator<Item = Vec3>) -> Result<Aabb, String> {
+            let mut bb = Aabb::empty();
+            for p in points {
+                if !p.is_finite() {
+                    return Err("nonfinite contact point".into());
+                }
+                bb.include(p);
+            }
+            Ok(bb)
+        }
+        let scale = Self::from_bounds(bounds(a)?, bounds(b)?);
+        if !scale.flush.is_finite() {
+            return Err("contact scale overflow".into());
+        }
+        Ok(scale)
+    }
+
+    pub fn from_bounds(a: Aabb, b: Aabb) -> Self {
+        let span = |bb: Aabb| if bb.is_valid() { bb.size().len() } else { 0. };
+        let mut union = a;
+        if b.is_valid() {
+            union.include(b.min);
+            union.include(b.max);
+        }
+        Self {
+            gap: 1e-5 * span(a).max(span(b)).clamp(1e-12, 1.),
+            flush: 1e-4 * span(union).max(1e-9),
+        }
+    }
 }
 
 #[inline]
@@ -1406,8 +1630,8 @@ pub fn classify_contact(
         None
     };
     let (d2, _, _) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
-    let cscale = bba.size().len().max(bbb.size().len()).max(1e-12);
-    let contact_eps = (1e-5 * cscale).min(1e-5);
+    let thresholds = ContactScale::from_bounds(bba, bbb);
+    let contact_eps = thresholds.gap;
     let intersecting = d2 < contact_eps * contact_eps
         || (d2.is_finite()
             && bba.overlaps(&bbb, 0.0)
@@ -1426,7 +1650,7 @@ pub fn classify_contact(
     let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
     let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
-    let flush_eps = 1e-4 * scale;
+    let flush_eps = thresholds.flush;
     if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
         return (ContactKind::FlushContact, 0.0);
     }
