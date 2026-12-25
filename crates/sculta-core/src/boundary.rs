@@ -2343,3 +2343,77 @@ where
 {
     [y * w - z * v, z * u - x * w, x * v - y * u]
 }
+
+/// All directed uses of a polygon edge, in face order. Each boolean is true
+/// when the face follows the ascending endpoint labels.
+#[derive(Debug)]
+pub struct DirectedEdge {
+    pub ends: [usize; 2],
+    pub uses: Vec<(usize, bool)>,
+}
+
+/// Read face directions without welding points or choosing a triangulation.
+/// The second result maps every outgoing corner to an edge in first-use order.
+pub fn directed_edges(rows: &[&[usize]]) -> Result<(Vec<DirectedEdge>, Vec<usize>), String> {
+    let mut edges = Vec::<DirectedEdge>::new();
+    let mut corners = Vec::new();
+    let mut start = rows.iter().flat_map(|row| row.iter());
+    ordered_pairs(rows.iter().copied(), |face, id, ends| {
+        if edges.len() == id {
+            edges.push(DirectedEdge { ends, uses: Vec::new() });
+        }
+        edges[id].uses.push((face, start.next() == Some(&ends[0])));
+        corners.push(id);
+    })?;
+    Ok((edges, corners))
+}
+
+impl DirectedEdge {
+    /// Edge length and optional signed fold in radians. The magnitude is
+    /// the angle between the two supplied face normals. Only the sign uses
+    /// the edge direction, even on warped faces. Requires opposite traversals
+    /// and a defined bend direction for a nonzero fold.
+    ///
+    /// ```
+    /// use sculta_core::{boundary::directed_edges, math::Vec3};
+    /// let (e, _) = directed_edges(&[&[0,1,2], &[1,0,3]]).unwrap();
+    /// let normals = [Vec3::Z, Vec3::new(1.,-1.,1.)];
+    /// let (length, fold) = e[0].measure(&[Vec3::ZERO, Vec3::X], &normals).unwrap();
+    /// assert_eq!(length, 1.);
+    /// let expected = 2_f64.sqrt().atan();
+    /// assert!((fold.unwrap() - expected).abs() < 1e-14);
+    /// let (_, reversed) = e[0].measure(&[Vec3::X, Vec3::ZERO], &normals).unwrap();
+    /// assert!((reversed.unwrap() + expected).abs() < 1e-14);
+    /// ```
+    pub fn measure(&self, points: &[crate::math::Vec3], normals: &[crate::math::Vec3])
+        -> Result<(f64, Option<f64>), String> {
+        let [u,v] = self.ends;
+        let edge = *points.get(v).ok_or("missing endpoint")? - *points.get(u).ok_or("missing endpoint")?;
+        let length = edge.len();
+        if !length.is_finite() {
+            return Err("invalid edge length".into());
+        }
+        let &[(i, forward), (j, other)] = self.uses.as_slice() else {
+            return Ok((length, None));
+        };
+        if i == j || forward == other || length == 0. {
+            return Ok((length, None));
+        }
+        let a = *normals.get(i).ok_or("missing first normal")?;
+        let b = *normals.get(j).ok_or("missing second normal")?;
+        if !a.is_finite() || !b.is_finite() {
+            return Err("invalid orientation".into());
+        }
+        let (a,b) = (a.normalized(), b.normalized());
+        if a.len_sq() == 0. || b.len_sq() == 0. {
+            return Ok((length, None));
+        }
+        let cross = a.cross(b);
+        let direction = cross.dot(edge) * if forward { 1. } else { -1. };
+        let angle = cross.len().atan2(a.dot(b));
+        if direction == 0. && angle != 0. {
+            return Ok((length, None));
+        }
+        Ok((length, Some(angle.copysign(direction))))
+    }
+}
