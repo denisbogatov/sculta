@@ -1431,6 +1431,65 @@ pub fn directed_subedges(
     Ok(result)
 }
 
+impl PolygonEdges {
+    /// Transfer nonnegative edge weights using outgoing corner correspondence.
+    /// Split sides may reference the same donor repeatedly. Interior cuts
+    /// without a donor start at zero. Refuse missing weighted corners,
+    /// mismatched values on opposite sides and mixed weighted origins.
+    ///
+    /// ```
+    /// use sculta_core::boundary::polygon_edges;
+    /// let src=polygon_edges([&[0,1,2][..]]).unwrap();
+    /// let dst=polygon_edges([&[0,3,2][..], &[3,1,2]]).unwrap();
+    /// let ids=[Some(0),None,Some(2),Some(0),Some(1),None];
+    /// let out=src.carry_weights(&[2.5,0.,0.],&dst,&ids).unwrap();
+    /// assert_eq!(out,[2.5,0.,0.,2.5,0.,0.]);
+    /// ```
+    pub fn carry_weights(
+        &self,
+        weights: &[f32],
+        target: &Self,
+        donors: &[Option<usize>],
+    ) -> Result<Vec<f32>, String> {
+        if self.corner_edges.len() != weights.len() || target.corner_edges.len() != donors.len() {
+            return Err("expected one weight or donor per outgoing corner".into());
+        }
+        let mut source = vec![None; self.edges.len()];
+        for (&edge, &value) in self.corner_edges.iter().zip(weights) {
+            if value < 0. || !value.is_finite() {
+                return Err("invalid edge weight".into());
+            }
+            let slot = source.get_mut(edge).ok_or("invalid source edge")?;
+            if slot.replace(value).is_some_and(|v| v != value) {
+                return Err("inconsistent edge weights".into());
+            }
+        }
+        let mut used = vec![false; weights.len()];
+        let mut origins = vec![None; target.edges.len()];
+        let mut out = Vec::with_capacity(donors.len());
+        for (&edge, &donor) in target.corner_edges.iter().zip(donors) {
+            let mut weighted = None;
+            let mut value = 0.;
+            if let Some(i) = donor {
+                value = *weights.get(i).ok_or("unknown weight donor")?;
+                used[i] = true;
+                if value > 0. {
+                    weighted = Some(self.corner_edges[i]);
+                }
+            }
+            let slot = origins.get_mut(edge).ok_or("invalid target edge")?;
+            if slot.replace(weighted).is_some_and(|old| old != weighted) {
+                return Err("conflicting weight donors".into());
+            }
+            out.push(value);
+        }
+        if weights.iter().zip(used).any(|(&w, seen)| w > 0. && !seen) {
+            return Err("lost weighted side".into());
+        }
+        Ok(out)
+    }
+}
+
 /// A simple open border in cap winding, without a repeated closing vertex.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapLoop {
