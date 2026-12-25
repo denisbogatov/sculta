@@ -4,9 +4,10 @@
 //! editmesh_loopcut.cc, edgering_select and loopcut_exec (fbe6228777e7).
 //! The fractions here are linear edge parameters, not a screen-space slide.
 
-use crate::mesh::{edge_key, PolyMesh};
 use crate::MeshInvariants;
-use std::collections::HashSet;
+use crate::mesh::{PolyMesh, edge_key};
+use crate::{math::Vec3, mesh::EdgeAdjacency};
+use std::collections::{HashMap, HashSet};
 
 /// Original vertices keep their indices. Face order follows the input.
 pub struct RingCut {
@@ -47,6 +48,276 @@ pub(crate) fn planar_convex_quad(input: &PolyMesh, id: usize) -> bool {
         })
 }
 
+/// Immutable adjacency for local previews on a closed polygon mesh.
+/// A guide checks the same ring as the final cut. Analytic surface and
+/// generated mesh checks still run at commit.
+///
+/// ```
+/// use sculta_core::{primitives::make_box, quad_ring::{QuadRingIndex, cut_quad_ring, ring_fractions}};
+/// let mesh = make_box(2.,2.,2.,1);
+/// let index = QuadRingIndex::new(mesh.clone()).unwrap();
+/// let guide = index.guide([0,1], 32).unwrap();
+/// let fractions = ring_fractions(2, 0.).unwrap();
+/// let samples = sculta_core::quad_ring::ring_samples(&guide,2,0.).unwrap();
+/// let cut = cut_quad_ring(&mesh,[0,1],&fractions,2).unwrap();
+/// for (i,pair) in guide.iter().enumerate() {
+///     for (j,&t) in fractions.iter().enumerate() {
+///         assert_eq!(samples[j][i], cut.mesh.verts[8+2*i+j]);
+///         assert_eq!(pair[0].lerp(pair[1],t), cut.mesh.verts[8+2*i+j]);
+///     }
+/// }
+/// assert_eq!(sculta_core::quad_ring::ring_cycles(&cut.edges, 2).unwrap().len(),2);
+/// assert!(index.guide([0,1],3).is_err());
+/// ```
+pub struct QuadRingIndex {
+    mesh: PolyMesh,
+    adjacency: EdgeAdjacency,
+}
+
+impl QuadRingIndex {
+    /// Validate the complete source once, before any cursor queries.
+    pub fn new(mesh: PolyMesh) -> Result<Self, String> {
+        validate_ring_input(&mesh)?;
+        let adjacency = mesh.build_adjacency();
+        Ok(Self { mesh, adjacency })
+    }
+
+    /// Ordered directed sides, with the seed first. Stop at the sample budget.
+    pub fn guide(&self, seed: [usize; 2], limit: usize) -> Result<Vec<[Vec3; 2]>, String> {
+        let trace = trace_ring(&self.mesh, &self.adjacency, seed, limit)?;
+        Ok(trace
+            .lanes
+            .into_iter()
+            .map(|edge| edge.map(|i| self.mesh.verts[i]))
+            .collect())
+    }
+}
+
+/// Continuous displacement from the normalized location of the middle of
+/// a band. At 0.5 the cuts divide the sides into equal intervals.
+pub fn ring_slide(center: f64) -> Result<f64, String> {
+    if !center.is_finite() || !(0. < center && center < 1.) {
+        return Err("Expected an interior band center".into());
+    }
+    Ok(2. * center - 1.)
+}
+
+/// Quantize a point projected onto the first rail. Explicit increments
+/// that would land outside the allowed interval are rejected.
+pub fn ring_station(
+    pair: [Vec3; 2],
+    point: Vec3,
+    intervals: u32,
+    range: std::ops::RangeInclusive<u32>,
+    step: Option<u32>,
+) -> Option<u32> {
+    if range.is_empty() || *range.end() >= intervals || *range.start() == 0 || step == Some(0) {
+        return None;
+    }
+    let scaled = edge_parameter(pair, point)? * f64::from(intervals);
+    if let Some(step) = step {
+        let at = (scaled / f64::from(step)).round() * f64::from(step);
+        if at < f64::from(*range.start()) || at > f64::from(*range.end()) {
+            return None;
+        }
+        Some(at as u32)
+    } else {
+        Some((scaled.round() as u32).clamp(*range.start(), *range.end()))
+    }
+}
+
+/// Positions in increasing fraction order, then directed rail order.
+pub fn ring_samples(
+    band: &[[Vec3; 2]],
+    count: usize,
+    slide: f64,
+) -> Result<Vec<Vec<Vec3>>, String> {
+    if band.len() < 3
+        || band.len().saturating_mul(count) > 1_000_000
+        || band.iter().flatten().any(|p| !p.is_finite())
+    {
+        return Err("Invalid ring or sample budget".into());
+    }
+    Ok(ring_fractions(count, slide)?
+        .into_iter()
+        .map(|t| band.iter().map(|&[a, b]| a.lerp(b, t)).collect())
+        .collect())
+}
+
+/// Resolve interleaved directed cross edges after vertex renumbering.
+/// The first edge encountered in each cycle determines its start.
+pub fn ring_cycles(edges: &[[usize; 2]], count: usize) -> Result<Vec<Vec<usize>>, String> {
+    if count == 0 || edges.len() % count != 0 || edges.len() / count < 3 {
+        return Err("Expected equally sized closed rings".into());
+    }
+    let mut next: HashMap<_, _> = edges.iter().map(|&[a, b]| (a, b)).collect();
+    if next.len() != edges.len() {
+        return Err("Branch in ring edges".into());
+    }
+    let mut rings = Vec::new();
+    for &[start, _] in edges {
+        if !next.contains_key(&start) {
+            continue;
+        }
+        let mut v = start;
+        let mut row = Vec::new();
+        for _ in 0..edges.len() / count {
+            row.push(v);
+            v = next.remove(&v).ok_or("Incomplete ring")?;
+        }
+        if v != start {
+            return Err("Unexpected ring length".into());
+        }
+        rings.push(row);
+    }
+    Ok(rings)
+}
+
+/// Even spacing with an optional common displacement in units of one interval.
+/// A single sample with zero displacement is the exact midpoint.
+pub fn ring_fractions(count: usize, slide: f64) -> Result<Vec<f64>, String> {
+    if !(1..=1_000_000).contains(&count) || !slide.is_finite() || slide.abs() >= 1. {
+        return Err("Expected interior samples with a finite sub-interval displacement".into());
+    }
+    Ok((1..=count)
+        .map(|k| (k as f64 + slide) / (count + 1) as f64)
+        .collect())
+}
+
+/// Return a parameter along a nonzero directed edge, projected onto its line.
+pub fn edge_parameter([a, b]: [Vec3; 2], point: Vec3) -> Option<f64> {
+    let ray = b - a;
+    let t = (point - a).dot(ray) / ray.len_sq();
+    t.is_finite().then_some(t)
+}
+
+/// Resolve the closest quantized ring meeting the seed at right angles
+/// on both sides. Only a linear interpolation of corresponding rails is used.
+pub fn perpendicular_station(
+    band: &[[Vec3; 2]],
+    requested: u32,
+    range: std::ops::RangeInclusive<u32>,
+    intervals: u32,
+) -> Option<u32> {
+    if band.len() < 3
+        || !range.contains(&requested)
+        || *range.end() >= intervals
+        || *range.start() == 0
+    {
+        return None;
+    }
+    let [a, b] = band[0];
+    let len = (b - a).len();
+    if !len.is_finite() || len <= 1e-8 {
+        return None;
+    }
+    let axis = (b - a) / len;
+    let sides = [band[1], band[band.len() - 1]];
+    let mut candidates = vec![requested];
+    for [left, right] in sides {
+        let lo = (left - a).dot(axis);
+        let slope = (right - b).dot(axis) - lo;
+        if slope.abs() > 1e-7 {
+            let at = (-lo / slope * f64::from(intervals)).round() as u32;
+            candidates.push(at.clamp(*range.start(), *range.end()));
+        }
+    }
+    candidates.sort_by_key(|v| v.abs_diff(requested));
+    candidates.into_iter().find(|&at| {
+        let t = f64::from(at) / f64::from(intervals);
+        let center = a.lerp(b, t);
+        sides.iter().all(|&[left, right]| {
+            let d = left.lerp(right, t) - center;
+            let span = d.len();
+            span > 1e-8 && d.dot(axis).abs() <= 1e-5 * span
+        })
+    })
+}
+
+struct RingTrace {
+    lanes: Vec<[usize; 2]>,
+    placement: HashMap<usize, (usize, usize)>,
+}
+
+fn validate_ring_input(input: &PolyMesh) -> Result<MeshInvariants, String> {
+    if input.verts.iter().any(|p| !p.is_finite())
+        || input
+            .faces
+            .iter()
+            .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= input.verts.len()))
+    {
+        return Err("ring cut: invalid vertex or face".into());
+    }
+    let before = MeshInvariants::compute(input);
+    if !before.is_valid_solid() || before.degenerate_faces != 0 {
+        return Err("ring cut: expected a closed oriented solid".into());
+    }
+
+    Ok(before)
+}
+
+fn trace_ring(
+    input: &PolyMesh,
+    adjacency: &EdgeAdjacency,
+    seed: [usize; 2],
+    limit: usize,
+) -> Result<RingTrace, String> {
+    let mut visited = HashSet::new();
+    let mut lanes = Vec::new();
+    let mut placement = HashMap::new();
+    let mut edge = seed;
+    loop {
+        if lanes.len() >= limit {
+            return Err("Ring exceeds the sample budget".into());
+        }
+        let [a, b] = edge;
+        if !visited.insert(a) || !visited.insert(b) {
+            return Err("ring cut: repeated endpoint before closure".into());
+        }
+        let (id, start) = adjacency
+            .edge_faces
+            .get(&edge_key(a, b))
+            .and_then(|owners| {
+                owners.iter().find_map(|&id| {
+                    let q = &input.faces[id].verts;
+                    let start = q.iter().position(|&v| v == a)?;
+                    (q[(start + 1) % q.len()] == b).then_some((id, start))
+                })
+            })
+            .ok_or("ring cut: missing directed edge")?;
+        let face = &input.faces[id];
+        let q = &face.verts;
+        if q.len() != 4 || placement.contains_key(&id) {
+            return Err("ring cut: expected distinct quadrilaterals".into());
+        }
+        if (!face.uvs.is_empty() && face.uvs.len() != 4)
+            || (!face.colors.is_empty() && face.colors.len() != 4)
+            || face
+                .uvs
+                .iter()
+                .flatten()
+                .chain(face.colors.iter().flatten())
+                .any(|x| !x.is_finite())
+        {
+            return Err("ring cut: incomplete or non-finite corner data".into());
+        }
+        if !planar_convex_quad(input, id) {
+            return Err("ring cut: expected a planar convex quad".into());
+        }
+        placement.insert(id, (lanes.len(), start));
+        lanes.push(edge);
+        edge = [q[(start + 3) % 4], q[(start + 2) % 4]];
+        if edge == seed {
+            break;
+        }
+    }
+    if lanes.len() < 3 {
+        return Err("ring cut: invalid ring length or too many generated vertices".into());
+    }
+
+    Ok(RingTrace { lanes, placement })
+}
+
 /// Subdivide a simple quad ring on a closed oriented solid. Each fraction
 /// runs from the first seed vertex toward the second, carried consistently
 /// across opposite edges. The fractions must increase strictly inside (0,1).
@@ -66,70 +337,13 @@ pub fn cut_quad_ring(
     {
         return Err("ring cut: expected increasing interior fractions".into());
     }
-    if input.verts.iter().any(|p| !p.is_finite())
-        || input
-            .faces
-            .iter()
-            .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= input.verts.len()))
-    {
-        return Err("ring cut: invalid vertex or face".into());
-    }
-    let before = MeshInvariants::compute(input);
-    if !before.is_valid_solid() || before.degenerate_faces != 0 {
-        return Err("ring cut: expected a closed oriented solid".into());
-    }
-
-    let adjacency = input.build_adjacency();
-    let mut visited = HashSet::new();
-    let mut lanes = Vec::new();
-    let mut placement = vec![None; input.faces.len()];
-    let mut edge = seed;
-    loop {
-        let [a, b] = edge;
-        if !visited.insert(a) || !visited.insert(b) {
-            return Err("ring cut: repeated endpoint before closure".into());
-        }
-        let (id, start) = adjacency
-            .edge_faces
-            .get(&edge_key(a, b))
-            .and_then(|owners| {
-                owners.iter().find_map(|&id| {
-                    let q = &input.faces[id].verts;
-                    let start = q.iter().position(|&v| v == a)?;
-                    (q[(start + 1) % q.len()] == b).then_some((id, start))
-                })
-            })
-            .ok_or("ring cut: missing directed edge")?;
-        let face = &input.faces[id];
-        let q = &face.verts;
-        if q.len() != 4 || placement[id].is_some() {
-            return Err("ring cut: expected distinct quadrilaterals".into());
-        }
-        if (!face.uvs.is_empty() && face.uvs.len() != 4)
-            || (!face.colors.is_empty() && face.colors.len() != 4)
-            || face
-                .uvs
-                .iter()
-                .flatten()
-                .chain(face.colors.iter().flatten())
-                .any(|x| !x.is_finite())
-        {
-            return Err("ring cut: incomplete or non-finite corner data".into());
-        }
-        if !planar_convex_quad(input, id) {
-            return Err("ring cut: expected a planar convex quad".into());
-        }
-        placement[id] = Some((lanes.len(), start));
-        lanes.push(edge);
-        edge = [q[(start + 3) % 4], q[(start + 2) % 4]];
-        if edge == seed {
-            break;
-        }
-    }
-    if lanes.len() < 3 || lanes.len().saturating_mul(fractions.len()) > 1_000_000 {
-        return Err("ring cut: invalid ring length or too many generated vertices".into());
-    }
-
+    let before = validate_ring_input(input)?;
+    let RingTrace { lanes, placement } = trace_ring(
+        input,
+        &input.build_adjacency(),
+        seed,
+        1_000_000 / fractions.len(),
+    )?;
     let mut mesh = input.clone();
     mesh.faces.clear();
     let mut samples = Vec::with_capacity(lanes.len());
@@ -147,7 +361,7 @@ pub fn cut_quad_ring(
     let mut source_faces = Vec::new();
     let mut edges = Vec::new();
     for (id, face) in input.faces.iter().enumerate() {
-        let Some((lane, start)) = placement[id] else {
+        let Some(&(lane, start)) = placement.get(&id) else {
             mesh.faces.push(face.clone());
             source_faces.push(id);
             continue;

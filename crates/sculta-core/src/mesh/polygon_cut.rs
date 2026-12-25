@@ -231,6 +231,22 @@ impl PolygonPaths {
         Ok(self.trace(path)?.into_iter().map(|(i, _)| i).collect())
     }
 
+    /// Distance between two indexed positions in the original input units.
+    pub fn distance(&self, from: usize, to: usize) -> Option<f64> {
+        let distance = (*self.points.get(from)? - *self.points.get(to)?).len();
+        distance.is_finite().then_some(distance)
+    }
+
+    /// Build a separate closed-ring index on demand from this snapshot.
+    pub fn quad_rings(&self) -> Result<crate::quad_ring::QuadRingIndex, String> {
+        let mut mesh = super::PolyMesh::new();
+        mesh.verts = self.points.clone();
+        for row in &self.faces {
+            mesh.add_face(row.clone(), 0, None);
+        }
+        crate::quad_ring::QuadRingIndex::new(mesh)
+    }
+
     /// Smallest angle in radians between a ray and incident edges.
     pub fn nearest_edge(&self, from: usize, to: usize) -> Option<(usize, f64)> {
         let center = *self.points.get(from)?;
