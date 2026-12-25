@@ -2339,6 +2339,39 @@ impl MirrorWitness {
     }
 }
 
+/// Reorder and sign-flip point components without arithmetic on other axes.
+/// One-based source axes, e.g. [1,3,-2] maps (x,y,z) to (x,z,-y).
+/// Unlike a rotation matrix this preserves signed zero for bitwise replay.
+/// Reflections are allowed. The caller owns polygon winding.
+///
+/// ```
+/// use sculta_core::{spatial::signed_axes, math::Vec3};
+/// let a = signed_axes(&[Vec3::X], [1,3,-2]).unwrap();
+/// assert_eq!(a[0].z.to_bits(),(-0.0_f64).to_bits());
+/// let b = signed_axes(&a, [1,-3,2]).unwrap();
+/// assert_eq!(b[0].y.to_bits(),0.0_f64.to_bits());
+/// ```
+pub fn signed_axes(points: &[Vec3], axes: [i8; 3]) -> Result<Vec<Vec3>, String> {
+    let mut ids = axes.map(i8::unsigned_abs);
+    ids.sort_unstable();
+    if ids != [1, 2, 3] {
+        return Err("expected signed permutation of XYZ".into());
+    }
+    points
+        .iter()
+        .map(|p| {
+            if !p.is_finite() {
+                return Err("invalid axis input".into());
+            }
+            let source = p.to_array();
+            Ok(Vec3::from_array(axes.map(|axis| {
+                let v = source[usize::from(axis.unsigned_abs()) - 1];
+                if axis < 0 { -v } else { v }
+            })))
+        })
+        .collect()
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
