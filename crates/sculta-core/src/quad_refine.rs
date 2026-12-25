@@ -483,3 +483,65 @@ impl PolyMesh {
         Ok(out)
     }
 }
+
+/// Express a refined quad in incoming half-edge order. Its parent corner
+/// is then second, and the face center is last. Use the same permutation
+/// for vertex labels, outgoing edge attributes and all corner samples.
+/// Cyclic order matters even on a square when diagonal ties use local indices.
+///
+/// ```
+/// use sculta_core::quad_refine::{incoming_first, anchor_first, quad_sides};
+/// use sculta_core::{PolyMesh, math::Vec3};
+/// let mut m = PolyMesh::new();
+/// m.verts = vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+/// m.add_face([0,1,2,3], 0, None);
+/// m.faces[0].uvs = vec![[0.,0.],[1.,0.],[1.,1.],[0.,1.]];
+/// let result = m.subdivide_sheet_incoming(1).unwrap();
+/// assert_eq!(result.faces[0].verts[1], 0);
+/// assert_eq!(result.faces[0].uvs, [[0.,0.5],[0.,0.],[0.5,0.],[0.5,0.5]]);
+/// let labels = [5, 6, 9, 8];
+/// assert_eq!(incoming_first(labels), [8, 5, 6, 9]);
+/// assert_eq!(anchor_first(incoming_first(labels)), labels);
+/// let sides = quad_sides([7, 2, 0, 3], 1).map(incoming_first);
+/// assert_eq!(sides[0], [3, 7, 1, 1]);
+/// assert_eq!(sides[1], [7, 2, 1, 1]);
+/// ```
+pub fn incoming_first<T>([anchor, outgoing, center, incoming]: [T; 4]) -> [T; 4] {
+    [incoming, anchor, outgoing, center]
+}
+
+/// Restore the child order used by [PolyMesh::subdivide_quad_sheet] and
+/// [crate::boundary::ComponentRemap::refined_picks].
+pub fn anchor_first<T>([incoming, anchor, outgoing, center]: [T; 4]) -> [T; 4] {
+    [anchor, outgoing, center, incoming]
+}
+
+impl PolyMesh {
+    /// Like [PolyMesh::subdivide_quad_sheet], but with the incoming midpoint
+    /// first in each child loop. Does not change point or face numbering.
+    pub fn subdivide_sheet_incoming(&self, op_id: u32) -> Result<Self, String> {
+        fn shift<T: Copy>(values: &mut [T]) -> Result<(), String> {
+            let row: &mut [T; 4] = values.try_into().map_err(|_| "invalid child corner count")?;
+            *row = incoming_first(*row);
+            Ok(())
+        }
+        let mut mesh = self.subdivide_quad_sheet(op_id)?;
+        for face in &mut mesh.faces {
+            shift(&mut face.verts)?;
+            if !face.uvs.is_empty() {
+                shift(&mut face.uvs)?;
+            }
+            if !face.colors.is_empty() {
+                shift(&mut face.colors)?;
+            }
+        }
+        Ok(mesh)
+    }
+}
+
+/// Convert the four consecutive child loops of one parent back to
+/// anchor-first order for [sheet_corner_normals].
+pub fn anchor_samples<T: Copy>(samples: [T; 16]) -> [T; 16] {
+    let order = anchor_first([0, 1, 2, 3]);
+    std::array::from_fn(|i| samples[i / 4 * 4 + order[i % 4]])
+}
