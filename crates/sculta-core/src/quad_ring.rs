@@ -1264,3 +1264,173 @@ pub fn dissolved_quad_uvs(
     }
     Some(chart)
 }
+
+/// Coordinate-addressed vertex shifts and midpoint cuts, in input units.
+/// The result is a polygon draft. Attribute propagation, manifold checks
+/// and application to the authoritative mesh belong to the caller.
+pub struct StripGeometry {
+    pub points: Vec<Vec3>,
+    pub faces: Vec<Vec<usize>>,
+    pub moved: Vec<usize>,
+}
+
+/// Resolve all shifts and cut endpoints against the unmodified mesh. Optional
+/// bounds rebase the input landmarks and displacements to the current box.
+/// Strength scales shifts and midpoint offsets respectively, after rebasing.
+/// A single cut can terminate on a triangle or quad. Two cuts on a face
+/// must be opposite sides of a quad. New indices follow request order.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::landmark_strip,math::Vec3};
+/// let b=make_box(2.,4.,6.,1);
+/// let d=Vec3::new(0.,0.,0.25);
+/// let step=[[b.verts[4],d]];
+/// let edges=[[4,5],[0,1],[2,3],[6,7]];
+/// let cuts=edges.map(|[a,c]| [b.verts[a],b.verts[c],Vec3::new(0.,0.,0.)]);
+/// let out=landmark_strip(&b,&step,&cuts,None,[1.,1.],1e-6).unwrap();
+/// assert_eq!((out.points.len(),out.faces.len()),(12,10));
+/// assert_eq!(out.points[8].z,3.125);
+/// assert!(landmark_strip(&b,&[step[0],step[0]],&cuts,None,[1.,1.],1e-6).is_err());
+/// ```
+pub fn landmark_strip(
+    input: &PolyMesh,
+    moves: &[[Vec3; 2]],
+    cuts: &[[Vec3; 3]],
+    reference: Option<[Vec3; 2]>,
+    strength: [f64; 2],
+    radius: f64,
+) -> Result<StripGeometry, String> {
+    use crate::boundary::polygon_vector;
+    use crate::mesh::{PointTolerance, unique_point_matches};
+    if !radius.is_finite() || strength.iter().any(|x| !x.is_finite()) {
+        return Err("invalid strip tolerance or strength".into());
+    }
+    if input.verts.is_empty()
+        || input
+            .faces
+            .iter()
+            .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= input.verts.len()))
+    {
+        return Err("invalid strip mesh".into());
+    }
+    let bounds = input.aabb();
+    let mut factor = [1.; 3];
+    if let Some([a, b]) = reference {
+        let span = (b - a).to_array();
+        if span.iter().any(|&s| !s.is_finite() || s < 1e-8) {
+            return Err("insufficient reference extent".into());
+        }
+        let extent = (bounds.max - bounds.min).to_array();
+        factor = std::array::from_fn(|i| extent[i] / span[i]);
+    }
+    let scale = |v: Vec3| Vec3::from_array(std::array::from_fn(|i| v.to_array()[i] * factor[i]));
+    let place = |p: Vec3| match reference {
+        Some([lo, _]) => bounds.min + scale(p - lo),
+        None => p,
+    };
+    let mut locations = Vec::new();
+    let mut labels = HashMap::new();
+    let mut label = |p: Vec3| {
+        let target = place(p).to_array();
+        *labels
+            .entry(target.map(|x| (x + 0.).to_bits()))
+            .or_insert_with(|| {
+                locations.push(target);
+                locations.len() - 1
+            })
+    };
+    let shifts: Vec<_> = moves.iter().map(|&[p, d]| (label(p), scale(d))).collect();
+    let spans: Vec<_> = cuts
+        .iter()
+        .map(|&[a, b, d]| (label(a), label(b), scale(d)))
+        .collect();
+    let source: Vec<_> = input.verts.iter().map(|v| v.to_array()).collect();
+    let ids = unique_point_matches(
+        &source,
+        &locations,
+        PointTolerance::Radius(radius.next_down()),
+    )?;
+    let resolve = |i: usize| {
+        ids[i].ok_or_else(|| {
+            let point = Vec3::from_array(locations[i]);
+            let mut nearest: Vec<_> = input.verts.iter().enumerate()
+                .map(|(i, &p)| ((p - point).len_sq(), i)).collect();
+            nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let candidates: Vec<_> = nearest.iter().take(3).map(|p| p.1).collect();
+            format!(
+                "missing, repeated or ambiguous strip landmark {:?}, nearest indices {candidates:?}",
+                locations[i]
+            )
+        })
+    };
+    let mut points = input.verts.clone();
+    let mut moved = Vec::new();
+    let mut seen = HashSet::new();
+    for (p, d) in shifts {
+        let v = resolve(p)?;
+        if !seen.insert(v) {
+            return Err("repeated strip landmark".into());
+        }
+        moved.push(v);
+        points[v] = points[v] + d * strength[0];
+    }
+    let mut split = HashMap::new();
+    for (a, b, d) in spans {
+        let (u, v) = (resolve(a)?, resolve(b)?);
+        if u == v
+            || split
+                .insert(edge_key(u, v), (points.len(), 0usize))
+                .is_some()
+        {
+            return Err("repeated strip edge".into());
+        }
+        points.push((points[u] + points[v]) * 0.5 + d * strength[1]);
+    }
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err("nonfinite strip position".into());
+    }
+    let mut faces = Vec::new();
+    for face in &input.faces {
+        let mut q = face.verts.to_vec();
+        if q.iter().any(|i| seen.contains(i)) {
+            let normal = |verts: &[Vec3]| {
+                Vec3::from_array(polygon_vector(q.iter().map(|&i| verts[i].to_array()), true))
+            };
+            let dot = normal(&input.verts).dot(normal(&points));
+            if !dot.is_finite() || dot <= 0. {
+                return Err("strip flipped or collapsed a face".into());
+            }
+        }
+        let mut hits = Vec::new();
+        for (i, &a) in q.iter().enumerate() {
+            if let Some((id, n)) = split.get_mut(&edge_key(a, q[(i + 1) % q.len()])) {
+                *n += 1;
+                hits.push((i, *id));
+            }
+        }
+        if hits.is_empty() {
+            faces.push(q);
+            continue;
+        }
+        q.rotate_left(hits[0].0);
+        match hits.as_slice() {
+            &[(i, m), (j, n)] if q.len() == 4 && j == i + 2 => {
+                faces.extend([vec![q[0], m, n, q[3]], vec![m, q[1], q[2], n]])
+            }
+            &[(_, m)] if matches!(q.len(), 3 | 4) => {
+                faces.push(vec![m, q[1], q[2]]);
+                q[1] = m;
+                faces.push(q);
+            }
+            _ => return Err("expected opposite strip edges on a quad".into()),
+        }
+    }
+    if split.values().any(|&(_, n)| n != 2) {
+        return Err("strip crosses an open or missing edge".into());
+    }
+    Ok(StripGeometry {
+        points,
+        faces,
+        moved,
+    })
+}
