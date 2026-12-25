@@ -1239,6 +1239,123 @@ impl WitnessGap {
     }
 }
 
+/// Lower bound on Euclidean surface distance, in squared model units.
+/// A zero value alone does not establish contact.
+pub fn box_gap_squared(a: Aabb, b: Aabb) -> Result<f64, String> {
+    for bb in [a, b] {
+        if !bb.min.is_finite() || !bb.max.is_finite() || !bb.is_valid() {
+            return Err("invalid distance bounds".into());
+        }
+    }
+    let gap = aabb_dist_sq(&a, &b);
+    if gap.is_finite() {
+        Ok(gap)
+    } else {
+        Err("box distance overflow".into())
+    }
+}
+
+/// Compare approximate bounds supplied as centres and full extents.
+/// Rounding uncertainty applies to the gap only, not the centre plane.
+pub struct BoxAlignment {
+    pub gap: f64,
+    pub relative_gap: f64,
+    pub relative_distance: f64,
+    pub axis: usize,
+    pub midpoint: f64,
+    pub relative_size_difference: f64,
+    pub relative_lateral: f64,
+    pub relative_axial: f64,
+    pub proportions: [[f64; 3]; 2],
+}
+impl BoxAlignment {
+    /// Compare extents, transverse alignment and axial separation in units
+    /// of the smaller diagonal. This is only a candidate for symmetry.
+    pub fn aligned(&self, size: f64, lateral: f64, axial: f64) -> bool {
+        self.relative_size_difference < size
+            && self.relative_lateral < lateral
+            && self.relative_axial > axial
+    }
+
+    /// Check for a slender member near a broad panel, in either order.
+    pub fn slender_pair(&self, span: f64, thickness: f64, width: f64) -> [bool; 2] {
+        let [a, b] = self.proportions;
+        [(a, b), (b, a)].map(|(x, y)| {
+            y[1] > span * x[2] && y[0] < thickness * y[1] && x[1] < width * x[2]
+        })
+    }
+
+
+    /// Equal axial offsets prefer X, then Y, then Z.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::BoxAlignment,math::Vec3};
+    /// let size=Vec3::new(1.,2.,3.);
+    /// let r=BoxAlignment::measure([Vec3::ZERO,Vec3::X*2.],[size,size],0.25,0.01).unwrap();
+    /// assert_eq!((r.axis,r.midpoint,r.gap),(0,1.,0.75));
+    /// ```
+    pub fn measure(
+        centres: [Vec3; 2],
+        sizes: [Vec3; 2],
+        uncertainty: f64,
+        floor: f64,
+    ) -> Result<Self, String> {
+        if !floor.is_finite()
+            || floor <= 0.
+            || !uncertainty.is_finite()
+            || uncertainty < 0.
+            || sizes
+                .iter()
+                .flat_map(|v| v.to_array())
+                .any(|x| !x.is_finite() || x < 0.)
+            || centres.iter().any(|c| !c.is_finite())
+        {
+            return Err("invalid box descriptors".into());
+        }
+        let offset = centres[1] - centres[0];
+        let mut components = offset.to_array().map(f64::abs);
+        let mut axis = 0;
+        for i in 1..3 {
+            if components[i] > components[axis] {
+                axis = i;
+            }
+        }
+        let extent = (sizes[0] + sizes[1]) * 0.5;
+        let gap = (Vec3::from_array(components)
+            - extent
+            - Vec3::new(uncertainty, uncertainty, uncertainty))
+        .max(Vec3::ZERO)
+        .len();
+        let scale = sizes[0].len().min(sizes[1].len()).max(floor);
+        let axial = components[axis];
+        components[axis] = 0.;
+        let midpoint = centres[0].to_array()[axis] * 0.5 + centres[1].to_array()[axis] * 0.5;
+        if !gap.is_finite()
+            || !offset.len().is_finite()
+            || !scale.is_finite()
+            || !(sizes[0] - sizes[1]).len().is_finite()
+        {
+            return Err("box descriptor overflow".into());
+        }
+        let proportions = sizes.map(|v| {
+            let mut p = v.to_array();
+            p.sort_by(f64::total_cmp);
+            p
+        });
+        Ok(Self {
+            gap,
+            relative_gap: gap / scale,
+            relative_distance: offset.len() / scale,
+            axis,
+            midpoint,
+            relative_size_difference: (sizes[0] - sizes[1]).len() / scale,
+            relative_lateral: Vec3::from_array(components).len() / scale,
+            relative_axial: axial / scale,
+            proportions,
+        })
+    }
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
