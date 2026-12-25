@@ -42,6 +42,147 @@ pub fn recover_quad_sides<T: Copy + PartialEq>(
     (quad_sides(parent, interior) == children).then_some(parent)
 }
 
+/// Largest displacement from a parent plane after packing four child quads.
+#[derive(Debug, Clone, Copy)]
+pub struct QuadPacking {
+    pub max_distance: f64,
+    pub bound_at_max: f64,
+    pub max_normal_delta: f64,
+}
+
+/// Check a parent and its four children in face-corner order. Distances
+/// use the input length unit. Samples are evaluated at nearest f32 precision.
+/// The caller checks that the stored samples correspond to these positions.
+/// Only a connected patch may retain donor normals after rounding.
+///
+/// ```
+/// use sculta_core::{math::Vec3, quad_refine::check_quad_packing};
+/// let q = [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+/// let points = [Vec3::new(0.5, 0.5, 0.0); 16];
+/// let mut generated = [Vec3::Z; 16];
+/// let check = |n: &[Vec3; 16]| check_quad_packing(q, &points, n, &[Vec3::Z; 4], false);
+/// assert!(check(&generated).unwrap().is_none());
+/// generated[3] = Vec3::X;
+/// assert!(check(&generated).is_err());
+/// ```
+pub fn check_quad_packing(
+    parent: [crate::math::Vec3; 4],
+    exact: &[crate::math::Vec3; 16],
+    generated: &[crate::math::Vec3; 16],
+    donors: &[crate::math::Vec3; 4],
+    independent: bool,
+) -> Result<Option<QuadPacking>, String> {
+    use crate::bvh4::{f64_to_f32_down, f64_to_f32_up};
+    use crate::math::Vec3;
+    let [a, b, c, d] = parent;
+    let axis = (b - a).cross(c - a) + (c - a).cross(d - a);
+    let len = axis.len();
+    let unit = axis.normalized();
+    if !len.is_finite()
+        || len <= 1e-12
+        || (0..4).any(|i| {
+            let v = parent[i];
+            let w = parent[(i + 1) % 4];
+            let t = parent[(i + 2) % 4];
+            (v - a).dot(unit).abs() > 1e-9 || (w - v).cross(t - w).dot(unit) <= 1e-12
+        })
+    {
+        return Err("expected a nondegenerate planar convex quad".into());
+    }
+    let mut report = QuadPacking {
+        max_distance: 0.,
+        bound_at_max: 0.,
+        max_normal_delta: 0.,
+    };
+    let mut excess = false;
+    for (i, p) in exact.iter().enumerate() {
+        let stored = Vec3::from_array(p.to_f32_array().map(f64::from));
+        let normal = donors[i / 4];
+        if !normal.is_finite() || normal.dot(unit) <= 0. {
+            return Err("donor normal opposes quad winding".into());
+        }
+        let error = (generated[i] - normal).len();
+        if !stored.is_finite()
+            || stored.to_array().iter().any(|v| v.abs() >= f32::MAX as f64)
+            || !error.is_finite()
+            || (stored - *p).len() > 5e-7
+        {
+            return Err("invalid packed quad sample".into());
+        }
+        let distance = (stored - a).dot(unit).abs();
+        let mut bound = 0.;
+        for ((x, y), n) in p
+            .to_array()
+            .into_iter()
+            .zip(stored.to_array())
+            .zip(unit.to_array())
+        {
+            let neighbor = if x < y {
+                f64_to_f32_down(x)
+            } else {
+                // Reach the next f32 even at an exactly represented anchor.
+                f64_to_f32_up(if x == y {
+                    y + f64::EPSILON * y.abs().max(f32::MIN_POSITIVE as f64)
+                } else {
+                    x
+                })
+            };
+            bound += 0.5 * (f64::from(neighbor) - y).abs() * n.abs();
+        }
+        bound = bound.min(5e-9);
+        excess |= distance > bound || error > 1e-7;
+        if i == 0 || distance > report.max_distance {
+            report.max_distance = distance;
+            report.bound_at_max = bound;
+        }
+        report.max_normal_delta = report.max_normal_delta.max(error);
+    }
+    if report.max_distance <= 1e-9 && report.max_normal_delta == 0. {
+        Ok(None)
+    } else if independent || excess {
+        Err("rounded quad departed from its donor plane or normal".into())
+    } else {
+        Ok(Some(report))
+    }
+}
+
+/// Check the sign of each triangle against all three outgoing corner
+/// normals. Indices address face corners, not shared position labels.
+///
+/// ```
+/// use sculta_core::quad_refine::check_corner_winding;
+/// let p = [[0.,0.,0.], [1.,0.,0.], [0.,1.,0.]];
+/// let n = [[0.,0.,1.]; 3];
+/// assert!(check_corner_winding(&p, &n, &[[0,2,1]], true).is_ok());
+/// assert!(check_corner_winding(&p, &n, &[[0,1,2]], true).is_err());
+/// ```
+pub fn check_corner_winding(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    triangles: &[[usize; 3]],
+    reverse: bool,
+) -> Result<(), String> {
+    use crate::math::Vec3;
+    if positions.len() != normals.len() || triangles.is_empty() {
+        return Err("expected matching corner positions and normals".into());
+    }
+    for &[i, j, k] in triangles {
+        let read = |q: usize| -> Result<Vec3, String> {
+            let p = positions.get(q).ok_or("invalid corner index")?;
+            Ok(Vec3::from_array(p.map(f64::from)))
+        };
+        let a = read(i)?;
+        let area = (read(j)? - a).cross(read(k)? - a);
+        for id in [i, j, k] {
+            let dot = area.dot(Vec3::from_array(normals[id].map(f64::from)));
+            if !dot.is_finite() || dot == 0. || (dot < 0.) != reverse {
+                return Err("corner normal conflicts with triangle winding".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl PolyMesh {
     /// Split each convex planar quad into four, including on oriented open sheets.
     /// Input vertices keep their indices. Shared edge midpoints follow first use,
