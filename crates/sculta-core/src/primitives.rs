@@ -2817,7 +2817,7 @@ pub(crate) fn add_sweep_rings(
     Ok(rings.into_iter().map(|ring| ring.into_iter().map(|p| m.add_vert(p)).collect()).collect())
 }
 
-fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
+pub(crate) fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
 }

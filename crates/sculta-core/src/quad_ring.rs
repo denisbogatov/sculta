@@ -1549,6 +1549,46 @@ impl PointFrame {
     }
 }
 
+/// Linear part of an oriented scale, in row-major order. Uses the same
+/// displacements as a point edit so planar and full-rank inputs agree.
+pub fn scale_matrix(axes: [Vec3; 3], factors: Vec3) -> Result<[[f64; 3]; 3], String> {
+    let basis = [Vec3::X, Vec3::Y, Vec3::Z];
+    let shifts = scale_displacements(&basis, Some(Vec3::ZERO), axes, factors)?;
+    let columns: [_; 3] = std::array::from_fn(|i| (basis[i] + shifts[i]).to_array());
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| columns[j][i])
+    }))
+}
+
+impl PointFrame {
+    /// Right-handed turn and equivalent XYZ degrees for replay.
+    /// At a pole choose zero X and put the coupled angle in Z.
+    ///
+    /// ```
+    /// use sculta_core::{math::Vec3,quad_ring::PointFrame};
+    /// let (turn, [x,y,z])=PointFrame::axis_turn(Vec3::Y,90.).unwrap();
+    /// assert_eq!([x,y,z],[0.,90.,0.]);
+    /// assert!((Vec3::X.mul_mat3(&turn)+Vec3::Z).len()<1e-12);
+    /// ```
+    pub fn axis_turn(axis: Vec3, degrees: f64) -> Result<([[f64; 3]; 3], [f64; 3]), String> {
+        let len = axis.len();
+        if !len.is_finite() || len <= 1e-12 || !degrees.is_finite() {
+            return Err("invalid axis or turn".into());
+        }
+        let unit = axis / len;
+        let columns = [Vec3::X, Vec3::Y, Vec3::Z]
+            .map(|v| crate::primitives::rodrigues(v, unit, degrees.to_radians()).to_array());
+        let m: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| columns[j][i]));
+        let cy = m[0][0].hypot(m[1][0]);
+        let (x, z) = if cy > 1e-10 {
+            (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
+        } else {
+            (0., (-m[0][1]).atan2(m[1][1]))
+        };
+        Ok((m, [x, (-m[2][0]).atan2(cy), z].map(f64::to_degrees)))
+    }
+}
+
 impl PointFrame {
     /// Apply the linear frame about its origin without translating the pivot.
     pub fn turn_offsets(&self, points: &[Vec3]) -> Result<Vec<Vec3>, String> {
