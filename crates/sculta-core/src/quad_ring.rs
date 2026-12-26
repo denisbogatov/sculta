@@ -1624,8 +1624,7 @@ impl EdgeTurn {
         points: &[Vec3],
         pivot: Vec3,
     ) -> Result<([f64; 3], [[f64; 3]; 3]), String> {
-        let swap = |m: [[f64; 3]; 3]| [0, 2, 1].map(|i| [0, 2, 1].map(|j| m[i][j]));
-        let m = swap(self.basis);
+        let m = PointFrame::swap_yz(self.basis);
         let [x, z, y] = PointFrame::xyz_angles(m).map(|d| {
             if d.to_radians().abs() <= 1e-6 {
                 0.
@@ -1633,7 +1632,7 @@ impl EdgeTurn {
                 -(d * 1e8).round_ties_even() / 1e8
             }
         });
-        let restored = swap(Vec3::euler_xyz_deg_matrix(-x, -z, -y));
+        let restored = PointFrame::reflected_xzy([x, y, z])?;
         if points.is_empty()
             || [x, y, z] == [0.; 3]
             || self.basis.iter().zip(restored).any(|(a, b)| {
@@ -2016,6 +2015,133 @@ pub fn verify_displacements(
 /// Compare transformed samples in their original order. A normal uses only
 /// the linear part of a frame, regardless of the location of the pivot.
 impl PointFrame {
+    fn swap_yz(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        [0, 2, 1].map(|i| [0, 2, 1].map(|j| m[i][j]))
+    }
+
+    /// Convert XYZ channel values (degrees) from a reflected XZY coordinate system.
+    pub fn reflected_xzy([x, y, z]: [f64; 3]) -> Result<[[f64; 3]; 3], String> {
+        if ![x, y, z].iter().all(|n| n.is_finite()) {
+            return Err("nonfinite rotation".into());
+        }
+        Ok(Self::swap_yz(Vec3::euler_xyz_deg_matrix(-x, -z, -y)))
+    }
+
+    /// Compare flat normals with their ordered polygon loops after f32 storage.
+    /// Use zero tolerance to require the exact generated channel.
+    pub fn check_flat_samples(
+        rings: &[[[f64; 3]; 4]],
+        normals: &[[f32; 3]],
+        tolerance: f64,
+    ) -> Result<(), String> {
+        if rings.is_empty()
+            || normals.len() != 4 * rings.len()
+            || !tolerance.is_finite()
+            || tolerance < 0.
+        {
+            return Err("invalid flat sample count or tolerance".into());
+        }
+        for (ring, group) in rings.iter().zip(normals.chunks_exact(4)) {
+            let vector = Vec3::from_array(crate::boundary::polygon_vector(*ring, true));
+            let length = vector.len();
+            if !length.is_finite() || length <= 1e-12 {
+                return Err("degenerate face".into());
+            }
+            let flat = Vec3::from_array((vector / length).to_array().map(|n| f64::from(n as f32)));
+            if group.iter().any(|row| {
+                !Self::accepts_sample(Vec3::from_array(row.map(f64::from)) - flat, tolerance)
+            }) {
+                return Err("corner differs from flat direction".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Return rotated directions and the largest component discrepancy from
+    /// independently reconstructed directions in the target buffer.
+    pub fn direction_delta(
+        &self,
+        before: &[Vec3],
+        after: &[Vec3],
+    ) -> Result<(Vec<Vec3>, f64), String> {
+        if before.len() != after.len() || before.is_empty() {
+            return Err("expected matching directions".into());
+        }
+        let mut peak = 0f64;
+        let mut result = Vec::with_capacity(before.len());
+        for (&v, &expected) in before.iter().zip(after) {
+            let turned = v.mul_mat3(&self.axes);
+            let error = turned - expected;
+            if !error.is_finite() {
+                return Err("nonfinite direction".into());
+            }
+            peak = error
+                .to_array()
+                .into_iter()
+                .map(f64::abs)
+                .fold(peak, f64::max);
+            result.push(turned);
+        }
+        Ok((result, peak))
+    }
+
+    fn turn_error(&self, before: Vec3, after: Vec3, epsilon: f64) -> Result<f64, String> {
+        let err = self.placed_point(before - self.origin) - after;
+        if !Self::accepts_sample(err, epsilon) {
+            return Err("position differs from requested pivot or rotation".into());
+        }
+        Ok(err.to_array().into_iter().map(f64::abs).fold(0., f64::max))
+    }
+
+    /// Return peak absolute component errors per moving group, requiring
+    /// exact retention of all stationary positions in the same index space.
+    ///
+    /// ```
+    /// use sculta_core::{quad_ring::PointFrame,math::Vec3};
+    /// let basis=PointFrame::reflected_xzy([0.,0.,90.]).unwrap();
+    /// let frame=PointFrame::new(Vec3::ZERO,basis).unwrap();
+    /// let p=[Vec3::X,Vec3::Y];
+    /// let q=[Vec3::Y,Vec3::Y];
+    /// assert!(frame.check_turn_groups(&p,&q,&[vec![0]],1e-6).is_ok());
+    /// assert!(frame.check_turn_groups(&p,&[Vec3::Y,Vec3::X],&[vec![0]],1e-6).is_err());
+    /// ```
+    pub fn check_turn_groups(
+        &self,
+        before: &[Vec3],
+        after: &[Vec3],
+        groups: &[Vec<usize>],
+        epsilon: f64,
+    ) -> Result<Vec<f64>, String> {
+        if groups.is_empty() || before.len() != after.len() || !epsilon.is_finite() || epsilon < 0.
+        {
+            return Err("invalid turn samples".into());
+        }
+        let mut moving = vec![false; before.len()];
+        let mut errors = Vec::with_capacity(groups.len());
+        for group in groups {
+            if group.is_empty() {
+                return Err("missing moving points".into());
+            }
+            let mut peak = 0f64;
+            for &i in group {
+                if i >= before.len() || moving[i] {
+                    return Err("duplicate or invalid turn sample".into());
+                }
+                moving[i] = true;
+                peak = peak.max(self.turn_error(before[i], after[i], epsilon)?);
+            }
+            errors.push(peak);
+        }
+        if moving
+            .iter()
+            .enumerate()
+            .any(|(i, &m)| !m && (!before[i].is_finite() || before[i] != after[i]))
+        {
+            return Err("turn moved a stationary point".into());
+        }
+        Ok(errors)
+    }
+
     fn accepts_sample(error: Vec3, epsilon: f64) -> bool {
         error.is_finite() && error.to_array().iter().all(|v| v.abs() <= epsilon)
     }
@@ -2057,10 +2183,7 @@ impl PointFrame {
             return Err("invalid rigid samples".into());
         }
         for (&v, &expected) in before.iter().zip(after) {
-            let err = self.placed_point(v - self.origin) - expected;
-            if !Self::accepts_sample(err, epsilon) {
-                return Err("position differs from requested pivot or rotation".into());
-            }
+            self.turn_error(v, expected, epsilon)?;
         }
         normals
             .iter()
