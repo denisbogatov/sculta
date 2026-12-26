@@ -6348,6 +6348,314 @@ impl Envelope {
     }
 }
 
+/// Extend a connected pair by one edge neighbor whose polygon changes
+/// in a valid disk layout. Prefer fewer triangles, then less visible
+/// bending, then better minimum corner sine. Preserve source order on ties.
+///
+/// ```
+/// use sculta_core::{spatial::wider_patch,math::Vec3};
+/// let points=(0..8).map(|i|{let a=i as f64*std::f64::consts::FRAC_PI_4;
+///     Vec3::new(a.cos(),a.sin(),0.)}).collect::<Vec<_>>();
+/// let rows:&[&[usize]]=&[&[0,5,6,7],&[0,1,2,3],&[0,3,4,5]];
+/// assert_eq!(wider_patch(&points,rows,[0,2],[1,2,3],0.00025,0.02).unwrap(),Some(1));
+/// assert_eq!(wider_patch(&points,rows,[0,1],[1,2,3],0.00025,0.02).unwrap(),None);
+/// ```
+pub fn wider_patch(
+    points: &[Vec3],
+    rows: &[&[usize]],
+    pair: [usize; 2],
+    axes: [i8; 3],
+    min_edge: f64,
+    min_turn: f64,
+) -> Result<Option<usize>, String> {
+    use crate::boundary::{PolygonFrame, directed_edges};
+    use std::collections::BTreeSet;
+    if pair[0] == pair[1]
+        || !pair
+            .iter()
+            .all(|&i| rows.get(i).is_some_and(|q| (3..=4).contains(&q.len())))
+    {
+        return Err("Expected two distinct triangle or quad rows".into());
+    }
+    let mut near = BTreeSet::new();
+    let mut joined = false;
+    for edge in directed_edges(rows)?.0 {
+        if let &[(i, a), (j, b)] = edge.uses.as_slice() {
+            if i == j || a == b {
+                continue;
+            }
+            match (pair.contains(&i), pair.contains(&j)) {
+                (true, true) => joined = true,
+                (true, false) => {
+                    near.insert(j);
+                }
+                (false, true) => {
+                    near.insert(i);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !joined {
+        return Ok(None);
+    }
+    let normal = |j: usize| -> Result<Vec3, String> {
+        let xyz = rows[j]
+            .iter()
+            .map(|&id| {
+                points
+                    .get(id)
+                    .map(|p| p.to_array())
+                    .ok_or("Unknown patch corner")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PolygonFrame::measure(&xyz, true, 1e-14)?.normal)
+    };
+    let n = normal(pair[0])?;
+    let mut best = None;
+    let mut map = vec![usize::MAX; points.len()];
+    let bend = |r: f64| (r.to_degrees() * 100.).round_ties_even() as i64;
+    for j in near {
+        if !(3..=4).contains(&rows[j].len()) || normal(j)?.dot(n) < 0.9 {
+            continue;
+        }
+        let mut local = Vec::new();
+        let mut loops = Vec::new();
+        for i in [pair[0], pair[1], j] {
+            let mut ids = Vec::new();
+            for &id in rows[i] {
+                ids.push(crate::quad_ring::first_use(
+                    id, points, &mut map, &mut local,
+                )?)
+            }
+            loops.push(ids)
+        }
+        let region = loops.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        for i in [pair[0], pair[1], j] {
+            for &id in rows[i] {
+                map[id] = usize::MAX
+            }
+        }
+        let choices = match patch_layouts(&local, &region, min_edge, min_turn) {
+            Ok(choices) => choices,
+            Err(e)
+                if e.starts_with("cap loops:")
+                    || matches!(
+                        e.as_str(),
+                        "Expected a small disk without interior vertices"
+                            | "Expected one patch rim"
+                            | "Invalid patch rim"
+                    ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let before = PatchMeasures::read(&local, &region, axes, min_edge)?;
+        for choice in choices {
+            if choice
+                .iter()
+                .any(|q| q.len() == region[2].len() && q.iter().all(|id| region[2].contains(id)))
+            {
+                continue;
+            }
+            let layout = choice.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let after = PatchMeasures::read(&local, &layout, axes, min_edge)?;
+            let rank = (
+                after.triangles as i64 - before.triangles as i64,
+                bend(after.draw) - bend(before.draw),
+                -(after.turn * 10000.).round_ties_even() as i64,
+                j,
+            );
+            if best.is_none_or(|score| rank < score) {
+                best = Some(rank)
+            }
+        }
+    }
+    Ok(best.map(|r| r.3))
+}
+
+/// Extend a quad strip across opposite edges, visiting the second seed
+/// first. Stop at scope boundaries, ambiguous crossings and repeated vertices.
+/// This is an open selection, so it never closes a ring.
+///
+/// ```
+/// use sculta_core::spatial::grow_quad_strip;
+/// let rows:&[&[usize]]=&[&[0,1,6,5],&[1,2,7,6],&[2,3,8,7],&[3,4,9,8]];
+/// let result=grow_quad_strip(rows,&[0,1,2,3],[1,2],[2,7],7).unwrap();
+/// assert_eq!(result,[1,2,3,0]);
+/// ```
+pub fn grow_quad_strip(
+    rows: &[&[usize]],
+    scope: &[usize],
+    pair: [usize; 2],
+    edge: [usize; 2],
+    limit: usize,
+) -> Result<Vec<usize>, String> {
+    use crate::mesh::{EdgeAdjacency, edge_key};
+    use std::collections::HashSet;
+    let allowed = scope.iter().copied().collect::<HashSet<_>>();
+    if limit < 2
+        || pair[0] == pair[1]
+        || !pair.iter().all(|i| allowed.contains(i))
+        || scope.iter().any(|&i| {
+            !rows.get(i).is_some_and(|q| {
+                q.len() == 4 && q.iter().enumerate().all(|(k, v)| !q[..k].contains(v))
+            })
+        })
+    {
+        return Err("Expected two selected quads and a valid scope".into());
+    }
+    let graph = EdgeAdjacency::from_loops(rows.iter().copied());
+    let seed = edge_key(edge[0], edge[1]);
+    let across = |key: (usize, usize), current: usize| -> Option<usize> {
+        let &[a, b] = graph.edge_faces.get(&key)?.as_slice() else {
+            return None;
+        };
+        if graph.directed_counts.get(&key) != Some(&1)
+            || graph.directed_counts.get(&(key.1, key.0)) != Some(&1)
+        {
+            return None;
+        }
+        if a == current {
+            Some(b)
+        } else if b == current {
+            Some(a)
+        } else {
+            None
+        }
+    };
+    let mut used = pair
+        .iter()
+        .flat_map(|&i| rows[i].iter().copied())
+        .collect::<HashSet<_>>();
+    if across(seed, pair[0]) != Some(pair[1]) || used.len() != 6 {
+        return Err("Expected a shared seed edge".into());
+    }
+    let mut region = pair.to_vec();
+    for mut current in pair.into_iter().rev() {
+        let mut shared = seed;
+        while region.len() < limit {
+            let q = rows[current];
+            let j = (0..4)
+                .find(|&j| edge_key(q[j], q[(j + 1) % 4]) == shared)
+                .ok_or("Missing strip edge")?;
+            shared = edge_key(q[(j + 2) % 4], q[(j + 3) % 4]);
+            let Some(next) = across(shared, current) else {
+                break;
+            };
+            if !allowed.contains(&next)
+                || rows[next].iter().filter(|v| used.contains(*v)).count() != 2
+            {
+                break;
+            }
+            region.push(next);
+            used.extend(rows[next].iter().copied());
+            current = next;
+        }
+    }
+    Ok(region)
+}
+
+/// A raised or recessed candidate on a strip without interior vertices.
+/// The new points follow rim order. New polygon labels follow the existing
+/// vertex buffer. This is a replacement patch, not a closed solid.
+pub struct StripCollar {
+    pub added: Vec<Vec3>,
+    pub rows: Vec<Vec<usize>>,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl StripCollar {
+    /// Retain the supplied internal seams and offset the entire perimeter
+    /// in a common direction. Bound the miter near folds and reject poor turns.
+    /// Distances in metres. Callers still need a full intersection check.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::StripCollar,math::Vec3};
+    /// let p=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y,Vec3::X*2.,Vec3::X*2.+Vec3::Y];
+    /// let r=StripCollar::build(&p,&[&[0,1,2,3],&[1,4,5,2]],Vec3::Z,0.003).unwrap().unwrap();
+    /// assert_eq!((r.added.len(),r.rows.len()),(6,8));
+    /// ```
+    pub fn build(
+        points: &[Vec3],
+        region: &[&[usize]],
+        normal: Vec3,
+        depth: f64,
+    ) -> Result<Option<Self>, String> {
+        use crate::boundary::PolygonFrame;
+        if !normal.is_finite() || (normal.len() - 1.).abs() > 1e-6 || !depth.is_finite() {
+            return Err("Expected unit direction and finite depth".into());
+        }
+        let Ok(rim) = patch_rim(region, true) else {
+            return Ok(None);
+        };
+        let n = rim.len();
+        let mut inward = Vec::with_capacity(n);
+        let mut width = 0.025f64;
+        for i in 0..n {
+            let a = points.get(rim[i]).ok_or("Missing strip point")?;
+            let b = points.get(rim[(i + 1) % n]).ok_or("Missing strip point")?;
+            let edge = *b - *a;
+            let len = edge.len();
+            if !len.is_finite() {
+                return Err("Invalid strip edge".into());
+            }
+            width = width.min(0.19 * len);
+            inward.push(normal.cross(edge / len.max(1e-10)));
+        }
+        if width <= 0.0005 {
+            return Ok(None);
+        }
+        let height = depth.clamp(-width * 1.6, width * 1.6);
+        let mut added = Vec::with_capacity(n);
+        let mut lookup = std::collections::BTreeMap::new();
+        for (i, &id) in rim.iter().enumerate() {
+            let (a, b) = (inward[(i + n - 1) % n], inward[i]);
+            let step = (a + b) / (1. + a.dot(b)).max(0.3);
+            added.push(points[id] + step * width + normal * height);
+            lookup.insert(id, points.len() + i);
+        }
+        let mut rows = Vec::with_capacity(region.len() + n);
+        for row in region {
+            rows.push(
+                row.iter()
+                    .map(|id| lookup.get(id).copied().ok_or("Interior strip vertex"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        }
+        for i in 0..n {
+            let (a, b) = (rim[i], rim[(i + 1) % n]);
+            rows.push(vec![a, b, lookup[&b], lookup[&a]]);
+        }
+        for row in &rows {
+            let xyz = row
+                .iter()
+                .map(|&i| {
+                    if i < points.len() {
+                        points[i]
+                    } else {
+                        added[i - points.len()]
+                    }
+                })
+                .map(Vec3::to_array)
+                .collect::<Vec<_>>();
+            let mut frame = PolygonFrame::measure(&xyz, true, 1e-14)?;
+            frame.normal = normal;
+            if frame.minimum_turn(&xyz, 0.00025) <= 0.17 {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            added,
+            rows,
+            width,
+            height,
+        }))
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
