@@ -6875,6 +6875,100 @@ pub fn checked_interface(
     crate::boundary::interface_corners(rows, marked)
 }
 
+/// Return exact source corner offsets for a replacement disk, without
+/// inventing a polygon parent. All vertices must remain on one directed
+/// rim with the same positions. Samples may include several joined channels.
+/// A discontinuity at a vertex of a matched disk is an error, not a reason
+/// to project a different chart.
+///
+/// ```
+/// use sculta_core::{spatial::retiled_corners,math::Vec3};
+/// let p=[Vec3::ZERO,Vec3::X,Vec3::X*2.,Vec3::X*2.+Vec3::Y,Vec3::X+Vec3::Y,Vec3::Y];
+/// let labels=(0..6).map(|i|(i,i)).collect::<Vec<_>>();
+/// let old:&[&[usize]]=&[&[0,1,2,3],&[3,4,5,0]];
+/// let new:&[&[usize]]=&[&[1,2,3,4],&[4,5,0,1]];
+/// let mut samples=[[0.;2];8];
+/// assert_eq!(retiled_corners(&p,&p,old,new,&labels,&samples).unwrap().unwrap(),[1,2,3,5,5,6,0,1]);
+/// samples[7][0]=f32::EPSILON;
+/// assert!(retiled_corners(&p,&p,old,new,&labels,&samples).is_err());
+/// ```
+pub fn retiled_corners<const N: usize>(
+    source: &[Vec3],
+    target: &[Vec3],
+    before: &[&[usize]],
+    after: &[&[usize]],
+    labels: &[(usize, usize)],
+    samples: &[[f32; N]],
+) -> Result<Option<Vec<usize>>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    fn disk(rows: &[&[usize]]) -> Option<Vec<usize>> {
+        if rows.is_empty()
+            || rows.iter().any(|q| {
+                !(3..=4).contains(&q.len())
+                    || q.iter().enumerate().any(|(i, id)| q[..i].contains(id))
+            })
+        {
+            return None;
+        }
+        let rim = patch_rim(rows, false).ok()?;
+        let ids = rim.iter().copied().collect::<BTreeSet<_>>();
+        let count = rows.iter().map(|q| q.len()).sum::<usize>();
+        if ids.len() != rim.len()
+            || count != rim.len() + 2 * (rows.len() - 1)
+            || rows.iter().any(|q| q.iter().any(|id| !ids.contains(id)))
+        {
+            return None;
+        }
+        Some(rim)
+    }
+    let Some(rim) = disk(before) else {
+        return Ok(None);
+    };
+    let Some(target_rim) = disk(after) else {
+        return Ok(None);
+    };
+    let used = target_rim.into_iter().collect::<BTreeSet<_>>();
+    let mut map = BTreeMap::new();
+    let mut claimed = BTreeSet::new();
+    for &(to, from) in labels {
+        if used.contains(&to) && (map.insert(to, from).is_some() || !claimed.insert(from)) {
+            return Ok(None);
+        }
+    }
+    let mut mapped = Vec::new();
+    for row in after {
+        let mut ids = Vec::new();
+        for v in *row {
+            let Some(&id) = map.get(v) else {
+                return Ok(None);
+            };
+            let point = source.get(id).ok_or("Unknown source corner")?;
+            if !point.is_finite() || target.get(*v) != Some(point) {
+                return Ok(None);
+            }
+            ids.push(id)
+        }
+        mapped.push(ids)
+    }
+    let rows = mapped.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    if disk(&rows).as_ref() != Some(&rim) {
+        return Ok(None);
+    }
+    if samples.len() != before.iter().map(|q| q.len()).sum::<usize>()
+        || samples.iter().flatten().any(|v| !v.is_finite())
+    {
+        return Err("Invalid disk samples".into());
+    }
+    let mut donors = BTreeMap::new();
+    for (i, &v) in before.iter().flat_map(|q| q.iter()).enumerate() {
+        let old = *donors.entry(v).or_insert(i);
+        if samples[old] != samples[i] {
+            return Err("Replacement crosses a corner seam".into());
+        }
+    }
+    Ok(Some(mapped.iter().flatten().map(|v| donors[v]).collect()))
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
