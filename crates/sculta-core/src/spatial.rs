@@ -1368,6 +1368,43 @@ pub struct WitnessGap {
     pub within: bool,
 }
 impl WitnessGap {
+    /// Compare metre samples to landmarks stored in micrometres. Count each
+    /// sample at most once and keep the unrounded minimum for ordering.
+    pub fn landmark_matches(
+        samples: &[[f64; 3]],
+        landmarks: &[[f64; 3]],
+        tolerance: f64,
+        radius: f64,
+        places: usize,
+    ) -> Result<Option<(usize, f64, f64)>, String> {
+        if samples.is_empty() || !radius.is_finite() || radius < tolerance {
+            return Err("invalid landmark search".into());
+        }
+        let targets: Vec<_> = landmarks
+            .iter()
+            .map(|p| Vec3::from_array(p.map(|v| v / 1_000_000.)))
+            .collect();
+        let mut count = 0;
+        let mut minimum = f64::INFINITY;
+        for batch in samples.chunks(32) {
+            let points: Vec<_> = batch.iter().copied().map(Vec3::from_array).collect();
+            for (&point, (id, _)) in points.iter().zip(nearest_points(&points, &targets)?) {
+                let gap = Self::measure(point, targets[id], tolerance)?;
+                count += usize::from(gap.within);
+                minimum = minimum.min(gap.distance);
+            }
+        }
+        if minimum > radius {
+            return Ok(None);
+        }
+        let mut mm = [0.];
+        MetricConversion::MetresToMillimetres.convert(&[minimum], &mut mm)?;
+        let rounded = crate::packed_decimal::decimal_value(
+            mm[0], places, crate::packed_decimal::DecimalTie::Even,
+        ).ok_or("invalid landmark precision")?;
+        Ok(Some((count, minimum, rounded)))
+    }
+
     /// Classify ordered edge lengths against a fraction of a reference span.
     pub fn above_fraction(
         reference: f64,
@@ -2018,6 +2055,129 @@ pub fn local_ordinals(owners: &[u32], count: usize) -> Result<Vec<u32>, String> 
         *slot += 1;
     }
     Ok(out)
+}
+
+/// Fully covered faces and their original point IDs. Each edit cloud must
+/// touch the required face independently before their coverage is combined.
+pub fn covered_region(
+    positions: &[Vec3],
+    point_count: usize,
+    clouds: &[u32],
+    sizes: &[u32],
+    corners: &[u32],
+    required: Option<usize>,
+    scale: f64,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    if point_count > positions.len() || required.is_some_and(|i| i >= sizes.len())
+        || corners.iter().any(|&v| v as usize >= point_count)
+    {
+        return Err("invalid region index".into());
+    }
+    let mut faces = Vec::with_capacity(sizes.len());
+    let mut rest = corners;
+    for &size in sizes {
+        if size < 3 || size as usize > rest.len() {
+            return Err("incomplete region face".into());
+        }
+        let (row, tail) = rest.split_at(size as usize);
+        rest = tail;
+        faces.push(row);
+    }
+    if !rest.is_empty() {
+        return Err("unexpected region corners".into());
+    }
+    let labels = grid_labels(positions, scale)?;
+    let (vertices, mut samples) = labels.split_at(point_count);
+    let mut seen = vec![0; labels.len()];
+    let mut accepted = true;
+    for (i, &size) in clouds.iter().enumerate() {
+        let n = size as usize;
+        if n > samples.len() || n + point_count > 1_000_000 {
+            return Err("invalid region cloud".into());
+        }
+        let (row, tail) = samples.split_at(n);
+        samples = tail;
+        for &label in row {
+            seen[label] = i + 1;
+        }
+        if let Some(face) = required {
+            accepted &= faces[face].iter().any(|&v| seen[vertices[v as usize]] == i + 1);
+        }
+    }
+    if !samples.is_empty() {
+        return Err("unexpected region samples".into());
+    }
+    if !accepted {
+        return Ok(None);
+    }
+    let mut region = vec![0; sizes.len()];
+    let mut support = vec![0; point_count];
+    for (i, row) in faces.into_iter().enumerate() {
+        if required == Some(i) || row.iter().all(|&v| seen[vertices[v as usize]] != 0) {
+            region[i] = 1;
+            for &v in row {
+                support[v as usize] = 1;
+            }
+        }
+    }
+    Ok(Some((region, support)))
+}
+
+/// Evidence on one side of a directed correspondence. Only changed points
+/// localize motion; unmatched polygon corners localize topology-only edits.
+pub struct ChangeFootprint {
+    pub moved: Vec<u8>,
+    pub unmatched: Vec<u8>,
+    pub changed_faces: Vec<u8>,
+}
+
+impl ChangeFootprint {
+    pub fn from_matches(
+        point_count: usize,
+        sizes: &[u32],
+        corners: &[u32],
+        points: &[u32],
+        agreement: &[u8],
+        faces: &[u32],
+    ) -> Result<Self, String> {
+        if points.len() != agreement.len() {
+            return Err("missing point agreement".into());
+        }
+        let mut moved = vec![1; point_count];
+        for (&point, &state) in points.iter().zip(agreement) {
+            let item = moved.get_mut(point as usize).ok_or("unknown matched point")?;
+            match state {
+                0 | 1 => *item = 0,
+                2 => (),
+                _ => return Err("invalid point agreement".into()),
+            }
+        }
+        let mut changed_faces = vec![1; sizes.len()];
+        for &face in faces {
+            *changed_faces.get_mut(face as usize).ok_or("unknown matched face")? = 0;
+        }
+        let mut unmatched = vec![0; point_count];
+        let mut rest = corners;
+        for (&size, changed) in sizes.iter().zip(&mut changed_faces) {
+            if size < 3 || size as usize > rest.len() {
+                return Err("incomplete polygon".into());
+            }
+            let (row, tail) = rest.split_at(size as usize);
+            rest = tail;
+            let lost = *changed != 0;
+            for &id in row {
+                let i = id as usize;
+                *changed |= moved.get(i).ok_or("invalid corner point")?;
+                if lost {
+                    unmatched[i] = 1;
+                }
+            }
+        }
+        if !rest.is_empty() {
+            return Err("unexpected polygon corners".into());
+        }
+        Ok(Self { moved, unmatched, changed_faces })
+    }
 }
 
 /// Half-open word ranges by owner and paired visibility/detail words.
@@ -4605,6 +4765,43 @@ impl PhotoWindow {
         Ok(())
     }
 
+    /// Orthographic raster coordinates, with signed depth in the same units.
+    /// A shared frame is centered in world space before rotation. A standalone
+    /// draw is centered on its projected bounds, including the depth midpoint.
+    pub fn study_projection(
+        &self, points: &[[f64; 3]], side: f64, span: Option<f64>, out: &mut [[f64; 3]],
+    ) -> Result<(), String> {
+        if points.is_empty() || points.len() != out.len() || !side.is_finite() || side <= 0.
+            || span.is_some_and(|s| !s.is_finite() || s <= 0.)
+        {
+            return Err("Invalid study projection".into());
+        }
+        let half = side * 0.5;
+        if let Some(width) = span {
+            let camera = Self {
+                axes: self.axes, center: self.center, inverse: 0.,
+                scale: WitnessSampling::overview_scale(side, width), principal: [half; 2],
+            };
+            return camera.preview(points, None, out);
+        }
+        for (&point, row) in points.iter().zip(out.iter_mut()) {
+            *row = self.camera_local(point);
+        }
+        let bounds = Envelope::measure(out.iter().copied().map(Vec3::from_array))?;
+        let scale = 0.87 * side / bounds.size.x.max(bounds.size.y);
+        if !scale.is_finite() {
+            return Err("Empty study projection".into());
+        }
+        for row in out {
+            let q = (Vec3::from_array(*row) - bounds.center) * scale;
+            *row = [q.x + half, half - q.y, q.z];
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err("Invalid study coordinates".into());
+            }
+        }
+        Ok(())
+    }
+
     /// The square window may extend beyond the shorter photo dimension.
     /// Return its origin, side, reliability and feature bounds in tile space.
     pub fn detail(
@@ -5560,6 +5757,327 @@ pub fn review_overlap(
         size.min(x1 / 2 + 21), size.min(y1 / 2 + 21),
     ];
     Ok(Some((shared as f64 / union as f64, crop)))
+}
+
+/// Camera-space intersections retain incoming polygon-edge membership. A
+/// clipping-plane segment and an internal draw diagonal are never wire edges.
+pub struct ClippedDraw {
+    pub points: [[f64; 3]; 4],
+    pub corners: usize,
+    /// Three indices and a bit mask in (0,2), (0,1), (1,2) order.
+    pub triangles: [[u8; 4]; 2],
+}
+
+impl ClippedDraw {
+    /// Called only on a mixed triangle. Equality belongs to the visible side.
+    pub fn crossing(
+        xyz: [[f64; 3]; 3], ids: [usize; 3], size: usize, plane: f64,
+    ) -> Result<Self, String> {
+        if size < 3 || !plane.is_finite() || xyz.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Invalid near-plane triangle".into());
+        }
+        let visible = xyz.map(|p| p[2] >= plane);
+        if visible == [true; 3] || visible == [false; 3] {
+            return Err("Expected a near-plane crossing".into());
+        }
+        let mut result = Self { points: [[0.; 3]; 4], corners: 0, triangles: [[0; 4]; 2] };
+        let mut edges = [0u8; 4];
+        let mut boundary = 0u8;
+        for i in 0..3 {
+            let prev = (i + 2) % 3;
+            let gap = ids[prev].abs_diff(ids[i]);
+            if gap == 0 || gap >= size {
+                return Err("Invalid expanded corner range".into());
+            }
+            if gap == 1 || gap == size - 1 {
+                boundary |= 1 << i;
+            }
+            if visible[prev] != visible[i] {
+                let (a, b) = (Vec3::from_array(xyz[prev]), Vec3::from_array(xyz[i]));
+                let q = a + (b - a) * ((plane - a.z) / (b.z - a.z));
+                if !q.is_finite() {
+                    return Err("Invalid near-plane intersection".into());
+                }
+                result.points[result.corners] = [q.x, q.y, plane];
+                edges[result.corners] = 1 << i;
+                result.corners += 1;
+            }
+            if visible[i] {
+                result.points[result.corners] = xyz[i];
+                edges[result.corners] = (1 << i) | (1 << ((i + 1) % 3));
+                result.corners += 1;
+            }
+        }
+        for end in 2..result.corners {
+            let fan = [0, end - 1, end];
+            let mut wire = 0;
+            for (bit, (a, b)) in [(0, 2), (0, 1), (1, 2)].into_iter().enumerate() {
+                if edges[fan[a]] & edges[fan[b]] & boundary != 0 {
+                    wire |= 1 << bit;
+                }
+            }
+            result.triangles[end - 2] = [0, (end - 1) as u8, end as u8, wire];
+        }
+        Ok(result)
+    }
+}
+
+/// Mark whole expanded polygons outside a square study raster. A polygon
+/// touching only the outer edge cannot cover a sample center. No depth test.
+pub fn study_outside(
+    points: &[[f64; 3]], sizes: &[u32], side: usize, outside: &mut [u8],
+) -> Result<(), String> {
+    if side == 0 || sizes.len() != outside.len() {
+        return Err("Invalid study raster".into());
+    }
+    let limit = side as f64;
+    let mut remaining = points;
+    for (&size, flag) in sizes.iter().zip(outside) {
+        let n = size as usize;
+        if n < 3 || n > remaining.len() {
+            return Err("Invalid study polygon".into());
+        }
+        let (row, next) = remaining.split_at(n);
+        remaining = next;
+        let bounds = point_bounds(row.iter().copied().map(Vec3::from_array))?;
+        *flag = u8::from(bounds.max.x <= 0. || bounds.max.y <= 0.
+            || bounds.min.x >= limit || bounds.min.y >= limit);
+    }
+    if !remaining.is_empty() {
+        return Err("Unclaimed study corners".into());
+    }
+    Ok(())
+}
+
+/// Dominant run axes (0..3) or thinnest closed-ring axes (3..6).
+/// Tied spans choose the first coordinate in XYZ order in both cases.
+pub fn flow_axes(
+    points: &[[f64; 3]], sizes: &[u32], ids: &[u32], codes: &mut [u8],
+) -> Result<(), String> {
+    if sizes.len() != codes.len() || ids.iter().any(|&id| id as usize >= points.len()) {
+        return Err("Invalid flow vertices".into());
+    }
+    let mut remaining = ids;
+    for (&size, code) in sizes.iter().zip(codes) {
+        let n = size as usize;
+        if n < 3 || n > remaining.len() {
+            return Err("Invalid flow path".into());
+        }
+        let (row, next) = remaining.split_at(n);
+        remaining = next;
+        let closed = row[0] == row[n - 1];
+        let bounds = Envelope::measure(row.iter().map(|&id| Vec3::from_array(points[id as usize])))?;
+        let span = if closed { bounds.shortest } else { bounds.longest };
+        let axis = if bounds.size.x == span { 0 } else if bounds.size.y == span { 1 } else { 2 };
+        *code = if closed { 3 + axis } else { axis };
+    }
+    if !remaining.is_empty() {
+        return Err("Unclaimed flow vertices".into());
+    }
+    Ok(())
+}
+
+/// Trace through valence-four vertices only when exactly one incident edge
+/// is neither the incoming edge nor adjacent to it in any polygon corner.
+/// Paths follow first-use edge order. Ends encode irregular, closed, boundary,
+/// invalid, nonquad, then 5 + valence for poles.
+pub fn flow_paths(
+    faces: &[&[usize]], owners: Option<&[[u32; 4]]>, ids: &mut [u32], rows: &mut [[u32; 3]],
+) -> Result<usize, String> {
+    #[derive(Default)]
+    struct Junction {
+        degree: usize,
+        edges: [usize; 4],
+        adjacent: [u8; 4],
+        stop: u32,
+    }
+
+    let (edges, corners) = crate::boundary::directed_edges(faces)?;
+    if rows.len() < edges.len() || ids.len() / 2 < edges.len() || corners.len() > 4_000_000 {
+        return Err("Invalid flow capacity".into());
+    }
+    let mut vertices = std::collections::HashMap::<usize, Junction>::new();
+    let mut uses = owners.map(|data| data.iter());
+    for (id, edge) in edges.iter().enumerate() {
+        let [a, b] = edge.ends;
+        if b > u32::MAX as usize {
+            return Err("Invalid flow vertex".into());
+        }
+        if let Some(input) = &mut uses {
+            for &(face, forward) in &edge.uses {
+                if input.next() != Some(&[a as u32, b as u32, face as u32, u32::from(forward)]) {
+                    return Err("Changed flow incidence".into());
+                }
+            }
+        }
+        for v in edge.ends {
+            let at = vertices.entry(v).or_default();
+            if at.degree < 4 {
+                at.edges[at.degree] = id;
+            }
+            at.degree += 1;
+            if edge.uses.len() != 2 || edge.uses[0].1 == edge.uses[1].1 {
+                at.stop = if edge.uses.len() == 1 { 2 } else { 3 };
+            }
+        }
+    }
+    if uses.is_some_and(|input| input.len() != 0) {
+        return Err("Extra flow incidence".into());
+    }
+    let ends: Vec<_> = edges.into_iter().map(|edge| edge.ends).collect();
+    let mut start = 0;
+    for face in faces {
+        let row = &corners[start..start + face.len()];
+        start += face.len();
+        for (i, &v) in face.iter().enumerate() {
+            let at = vertices.get_mut(&v).ok_or("Missing flow vertex")?;
+            if at.stop != 0 {
+                continue;
+            }
+            if row.len() != 4 {
+                at.stop = 4;
+            } else if at.degree == 4 {
+                let slot = |edge| at.edges.iter().position(|&id| id == edge).ok_or("Missing flow edge");
+                let a = slot(row[(i + 3) % 4])?;
+                let b = slot(row[i])?;
+                at.adjacent[a] |= 1 << b;
+                at.adjacent[b] |= 1 << a;
+            }
+        }
+    }
+    drop(corners);
+    let stop = |v| {
+        let at = &vertices[&v];
+        if at.stop == 0 && at.degree != 4 { 5 + at.degree as u32 } else { at.stop }
+    };
+    let mut seen = vec![false; ends.len()];
+    let (mut count, mut end) = (0, 0);
+    for (seed, edge) in ends.iter().enumerate() {
+        if seen[seed] {
+            continue;
+        }
+        seen[seed] = true;
+        let begin = end;
+        ids[end..end + 2].copy_from_slice(&edge.map(|v| v as u32));
+        end += 2;
+        for _ in 0..2 {
+            let mut incoming = seed;
+            loop {
+                let v = ids[end - 1] as usize;
+                if stop(v) != 0 {
+                    break;
+                }
+                let at = &vertices[&v];
+                let i = at.edges.iter().position(|&id| id == incoming).ok_or("Invalid flow step")?;
+                let choices = 15 & !(at.adjacent[i] | (1 << i));
+                if choices.count_ones() != 1 {
+                    break;
+                }
+                incoming = at.edges[choices.trailing_zeros() as usize];
+                if seen[incoming] {
+                    break;
+                }
+                seen[incoming] = true;
+                let [a, b] = ends[incoming];
+                ids[end] = if a == v { b } else { a } as u32;
+                end += 1;
+            }
+            ids[begin..end].reverse();
+        }
+        let (a, b) = (ids[begin], ids[end - 1]);
+        rows[count] = if a == b {
+            [end as u32, 1, 1]
+        } else {
+            [end as u32, stop(a as usize), stop(b as usize)]
+        };
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Identify paired rails in face-edge order. Lengths and part extent share
+/// model units. Supporting wide panels must not join an otherwise narrow strip.
+pub fn flow_rails(
+    points: &[[f64; 3]], edges: &[[[u32; 2]; 4]], lengths: &[[f64; 4]],
+    extent: f64, masks: &mut [u8],
+) -> Result<(), String> {
+    if !extent.is_finite() || extent <= 0. || edges.len() != lengths.len() || edges.len() != masks.len() {
+        return Err("Invalid flow rail extent".into());
+    }
+    for ((row, span), mask) in edges.iter().zip(lengths).zip(masks) {
+        if row.iter().any(|&[a, b]| a >= b || b as usize >= points.len())
+            || span.iter().any(|&v| !v.is_finite() || v < 0.)
+        {
+            return Err("Invalid flow rail edge".into());
+        }
+        let vector = |[a, b]: [u32; 2]| {
+            Vec3::from_array(points[b as usize]) - Vec3::from_array(points[a as usize])
+        };
+        *mask = 0;
+        for i in 0..2 {
+            let (a, b) = (span[i], span[i + 2]);
+            let longest = a.max(b);
+            if longest <= 0.012 * extent || longest >= 0.32 * extent
+                || a.min(b) < 0.74 * longest || span[1 - i].max(span[3 - i]) > 0.34 * longest
+            {
+                continue;
+            }
+            let dot = vector(row[i]).dot(vector(row[i + 2])).abs();
+            if !dot.is_finite() {
+                return Err("Invalid flow rail direction".into());
+            }
+            if dot >= 0.97 * a * b {
+                *mask |= 1 << i;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Connected sets of opposing rails in first appearance order. The first
+/// output column is a one-based accepted run, the second marks its core,
+/// and the third records a signed reversal across the whole run.
+pub fn flow_runs(
+    links: &[[u32; 2]], folds: &[f64], out: &mut [[u32; 3]],
+) -> Result<(), String> {
+    let n = folds.len();
+    if out.len() != n || folds.iter().any(|v| !v.is_finite()) {
+        return Err("Invalid flow bends".into());
+    }
+    let mut neighbors = vec![Vec::new(); n];
+    for &[a, b] in links {
+        let (a, b) = (a as usize, b as usize);
+        if a >= n || b >= n {
+            return Err("Unknown flow rail".into());
+        }
+        neighbors[a].push(b);
+        neighbors[b].push(a);
+    }
+    for row in &mut neighbors {
+        row.sort_unstable();
+        row.dedup();
+    }
+    out.fill([0; 3]);
+    let rails: Vec<_> = (0..n).collect();
+    let mut group = 0;
+    for run in crate::uv::split_connected_components(&rails, &neighbors) {
+        if run.len() < 3 {
+            continue;
+        }
+        let strong = |i: usize| folds[i].abs() > 30.;
+        let inner = |i: usize| strong(i) && neighbors[i].len() > 1;
+        if run.iter().filter(|&&i| strong(i)).count() < 2 {
+            continue;
+        }
+        group += 1;
+        let use_inner = run.iter().filter(|&&i| inner(i)).count() >= 3;
+        let reversal = run.iter().any(|&i| folds[i] < -20.) && run.iter().any(|&i| folds[i] > 20.);
+        for i in run {
+            let core = if use_inner { inner(i) } else { strong(i) };
+            out[i] = [group, u32::from(core), u32::from(reversal)];
+        }
+    }
+    Ok(())
 }
 
 /// Compare approximate bounds supplied as centres and full extents.
@@ -14095,17 +14613,8 @@ impl BevelRuns {
         if !(1..=1000).contains(&n) || (self.has_terminals() && n < 2) {
             return Err("Invalid terminal or profile resolution".into());
         }
-        // Same sector ordering as bevel patch emission and the junction sample grid.
-        let sector = if inward && self.edges > 0 {
-            0
-        } else {
-            (n / 2) * n.div_ceil(2)
-        };
-        let size = |d: usize| {
-            d.checked_mul(sector)
-                .and_then(|v| v.checked_add(n % 2))
-                .ok_or_else(|| String::from("Fan size overflow"))
-        };
+        let grid = ProfileGrid::new(n, inward && self.edges > 0)?;
+        let size = |d| grid.faces(d);
         if self.edges == 0 {
             return self.fans.iter().copied().map(size).collect();
         }
@@ -14118,6 +14627,68 @@ impl BevelRuns {
             }
         }
         Ok(widths)
+    }
+}
+
+/// Layout of the corner patches following a sequence of bevel strips.
+pub struct ProfileGrid {
+    segments: usize,
+    inward: bool,
+}
+
+impl ProfileGrid {
+    pub fn new(segments: usize, inward: bool) -> Result<Self, String> {
+        if !(1..=1000).contains(&segments) {
+            return Err("Invalid profile resolution".into());
+        }
+        Ok(Self { segments, inward })
+    }
+
+    pub fn midpoint(&self) -> usize {
+        self.segments / 2
+    }
+
+    pub fn sector(&self) -> usize {
+        self.midpoint() * self.segments.div_ceil(2)
+    }
+
+    pub fn faces(&self, sides: usize) -> Result<usize, String> {
+        let width = if self.inward { 0 } else { self.sector() };
+        sides.checked_mul(width)
+            .and_then(|v| v.checked_add(self.segments % 2))
+            .ok_or_else(|| String::from("Fan size overflow"))
+    }
+
+    /// Map vertex IDs to (first face, face count) in emission order.
+    /// Input triples contain vertex, number of selected rails, source valence.
+    /// Only junctions and single-rail terminals contribute patch rows.
+    pub fn patches(
+        &self,
+        rows: &[[usize; 3]],
+        total: usize,
+    ) -> Result<std::collections::BTreeMap<usize, (usize, usize)>, String> {
+        let mut plan = std::collections::BTreeMap::new();
+        for &[vertex, degree, valence] in rows {
+            let count = if BevelRuns::terminal(degree, valence, true) && self.segments > 1 {
+                terminal_face_count(valence, self.segments)
+            } else if degree >= 3 && degree <= valence {
+                self.faces(degree)?
+            } else {
+                return Err("Invalid bevel patch incidence".into());
+            };
+            if plan.insert(vertex, (0, count)).is_some() {
+                return Err("Duplicate bevel patch vertex".into());
+            }
+        }
+        let mut cursor = 0usize;
+        for (start, width) in plan.values_mut() {
+            *start = cursor;
+            cursor = cursor.checked_add(*width).ok_or("Bevel patch count overflow")?;
+        }
+        if cursor != total {
+            return Err("Unexpected bevel grid faces".into());
+        }
+        Ok(plan)
     }
 }
 
@@ -14681,10 +15252,10 @@ pub fn checked_grid(
         return Err("Invalid bevel grid rails".into());
     }
     let n = rails[0].len() - 1;
-    let (h, odd) = (n / 2, n % 2);
-    let sector = h * (h + odd);
-    let size = if inward { odd } else { sides * sector + odd };
-    if cells.len() != size {
+    let layout = ProfileGrid::new(n, inward)?;
+    let (h, odd) = (layout.midpoint(), n % 2);
+    let sector = layout.sector();
+    if cells.len() != layout.faces(sides)? {
         return Err("Incomplete bevel grid".into());
     }
     let index = rails

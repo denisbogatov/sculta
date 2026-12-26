@@ -15,6 +15,55 @@ pub struct PolygonEdges {
     pub neighbors: std::collections::HashMap<usize, Vec<usize>>,
 }
 
+/// Per-face half-open slices into a shared list of neighboring faces.
+/// One face may occur on more than one edge. A fan of k faces needs
+/// at most 2k slices, even when every face can reach every other one.
+pub struct FaceLinks {
+    pub faces: Vec<usize>,
+    pub ranges: Vec<Vec<[usize; 2]>>,
+}
+
+impl PolygonEdges {
+    /// Keep edges within each label and omit the querying face itself.
+    pub fn face_links(&self, labels: &[u32]) -> Result<FaceLinks, String> {
+        let mut links = FaceLinks {
+            faces: Vec::new(),
+            ranges: vec![Vec::new(); labels.len()],
+        };
+        let mut fan = Vec::new();
+        for row in &self.owners {
+            if row.iter().any(|&face| face >= labels.len()) {
+                return Err("missing face label".into());
+            }
+            if row.len() < 2 {
+                continue;
+            }
+            fan.clear();
+            fan.extend_from_slice(row);
+            fan.sort_unstable_by_key(|&face| (labels[face], face));
+            fan.dedup();
+            for group in fan.chunk_by(|&a, &b| labels[a] == labels[b]) {
+                if group.len() < 2 {
+                    continue;
+                }
+                let start = links.faces.len();
+                links.faces.extend_from_slice(group);
+                let end = links.faces.len();
+                for (offset, &face) in group.iter().enumerate() {
+                    let pivot = start + offset;
+                    if pivot > start {
+                        links.ranges[face].push([start, pivot]);
+                    }
+                    if pivot + 1 < end {
+                        links.ranges[face].push([pivot + 1, end]);
+                    }
+                }
+            }
+        }
+        Ok(links)
+    }
+}
+
 /// Index authoring polygons without welding or introducing diagonals.
 /// Sparse labels are allowed. The map's values follow first edge use,
 /// not angular order. This does not certify a manifold surface.
@@ -2060,6 +2109,98 @@ pub fn interface_corners(rows: &[&[usize]], marked: &[bool]) -> Result<Vec<usize
     }
     result.sort_unstable();
     Ok(result)
+}
+
+/// Surviving original endpoints, in (source, output) order. A retained
+/// triangular end is distinct from a point on a square profile.
+pub struct BevelAncestry {
+    pub centers: Vec<[usize; 2]>,
+    pub retained: Option<[usize; 2]>,
+    pub connected: bool,
+}
+
+/// Prove point coverage before sampling directed strip and terminal UVs.
+/// Parent links are supplied in (output, source) order. A positional
+/// coincidence alone cannot create a link.
+pub fn bevel_ancestry(
+    source: &[crate::math::Vec3],
+    output: &[crate::math::Vec3],
+    parents: &[[usize; 2]],
+    edges: &[[usize; 2]],
+    generated: &[(usize, Vec<usize>)],
+    mapped_faces: &[usize],
+    segments: usize,
+    square: bool,
+) -> Result<BevelAncestry, String> {
+    use crate::spatial::{ContactScale, PointAgreement};
+    use std::collections::HashSet;
+    const INVALID: &str = "Unexpected bevel point ancestry";
+    let count = edges.len().checked_mul(segments).ok_or(INVALID)?;
+    if count == 0 || count > generated.len() || parents.len() > source.len().min(output.len()) {
+        return Err(INVALID.into());
+    }
+    let (strips, patches) = generated.split_at(count);
+    let triangle = strips.len() == 1 && patches.len() == 1 && patches[0].1.len() == 3;
+    let mapped: HashSet<_> = mapped_faces.iter().copied().collect();
+    if strips.iter().any(|(face, _)| mapped.contains(face)) {
+        return Err(INVALID.into());
+    }
+    let endpoints: HashSet<_> = edges.iter().flatten().copied().collect();
+    let fresh: HashSet<_> = (if segments > 1 { generated } else { strips })
+        .iter()
+        .flat_map(|(_, ring)| ring.iter().copied())
+        .collect();
+    if endpoints.iter().any(|&i| i >= source.len())
+        || generated
+            .iter()
+            .any(|(_, ring)| ring.iter().any(|&j| j >= output.len()))
+    {
+        return Err(INVALID.into());
+    }
+    let mut seen = HashSet::new();
+    let mut linked = HashSet::new();
+    let mut candidates = Vec::new();
+    for &[j, i] in parents {
+        if i >= source.len() || j >= output.len() || !seen.insert(i) || !linked.insert(j) {
+            return Err(INVALID.into());
+        }
+        if endpoints.contains(&i) {
+            if (square && segments % 2 == 0 && fresh.contains(&j))
+                || (triangle && !fresh.contains(&j) && patches[0].1.contains(&j))
+            {
+                candidates.push([i, j]);
+            } else {
+                return Err(INVALID.into());
+            }
+        } else if fresh.contains(&j) {
+            return Err(INVALID.into());
+        }
+    }
+    if triangle && (candidates.len() != 1 || mapped.contains(&patches[0].0)) {
+        return Err("Unverified retained bevel endpoint".into());
+    }
+    if seen.union(&endpoints).count() != source.len()
+        || linked.union(&fresh).count() != output.len()
+    {
+        return Err(INVALID.into());
+    }
+    if !candidates.is_empty()
+        && ContactScale::point_agreement(source, output, &candidates, 0.)?
+            .iter()
+            .any(|v| *v != PointAgreement::Exact)
+    {
+        return Err(if triangle {
+            "Unverified retained bevel endpoint"
+        } else {
+            INVALID
+        }
+        .into());
+    }
+    Ok(BevelAncestry {
+        retained: if triangle { candidates.pop() } else { None },
+        centers: candidates,
+        connected: endpoints.len() != 2 * edges.len(),
+    })
 }
 
 /// Collect [face, local corner, original vertex] for UV averaging.

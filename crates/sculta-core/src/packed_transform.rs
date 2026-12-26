@@ -67,6 +67,11 @@ where
     distance / T::from(1000)
 }
 
+/// Pack signed nanometres as millimetres, narrowing before division.
+pub fn nanometres_to_millimetres(distance: i64) -> f32 {
+    distance as f32 / 1_000_000.
+}
+
 /// Express a floating-point length in millimetres, without decimal rounding.
 pub fn metres_to_millimetres<T>(distance: T) -> T
 where
