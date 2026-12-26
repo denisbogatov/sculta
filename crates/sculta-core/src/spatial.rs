@@ -1426,15 +1426,11 @@ impl PairedCenters {
         if pairs.len() < 2 || pairs.iter().flatten().chain(singles).flatten().any(|x| !x.is_finite()) {
             return Err("expected finite centers and at least two pairs".into());
         }
-        let median = |mut values: Vec<f64>| {
-            values.sort_by(f64::total_cmp);
-            let n = values.len();
-            (values[(n - 1) / 2] + values[n / 2]) * 0.5
-        };
+        let median = pair_median;
         let axis = strongest_component(std::array::from_fn(|k| {
             median(pairs.iter().map(|[a, b]| a[k] - b[k]).collect())
         }));
-        let plane = median(pairs.iter().map(|[a, b]| (a[axis] + b[axis]) * 0.5).collect());
+        let plane = Self::axis_plane(pairs, axis);
         let spacing = median(pairs.iter().map(|[a, b]| (a[axis] - b[axis]).abs()).collect());
         if !plane.is_finite() || !spacing.is_finite() { return Err("pair spacing overflow".into()); }
         if spacing < 1e-3 { return Ok(None); }
@@ -1724,6 +1720,210 @@ impl RelativeBasis {
             return Err("relative basis: invalid measurement".into());
         }
         Ok(Some(values))
+    }
+}
+
+/// Relative distance limits evaluated in the units of a measured envelope.
+/// Each limit takes an absolute floor, a fraction and a shortest-axis flag.
+pub struct ExtentBands {
+    pub frame: Envelope,
+    pub limits: Vec<f64>,
+}
+
+impl ExtentBands {
+    pub fn measure(
+        corners: [[f64; 3]; 2], scale: f64, bands: &[(f64, f64, bool)],
+    ) -> Result<Self, String> {
+        if !(scale > 0. && scale.is_finite()) || corners[0].iter().zip(corners[1]).any(|(a, b)| *a > b) {
+            return Err("invalid scale or reversed extents".into());
+        }
+        let frame = Envelope::measure(corners.map(|p| Vec3::from_array(p) * scale))?;
+        let mut limits = Vec::with_capacity(bands.len());
+        for &(floor, factor, shortest) in bands {
+            let dimension = if shortest { frame.shortest } else { frame.longest };
+            let relative = factor * dimension;
+            if !floor.is_finite() || floor < 0. || factor < 0. || !relative.is_finite() {
+                return Err("invalid extent band".into());
+            }
+            limits.push(floor.max(relative));
+        }
+        Ok(Self { frame, limits })
+    }
+
+    /// Find a robust reflection plane on an explicit axis. With insufficient
+    /// midpoints use the largest reference if unpaired, or zero if paired.
+    pub fn reflection_mm(
+        frames: &[Self], pairs: &[[usize; 2]], axis: usize,
+    ) -> Result<(usize, f64, Vec<f64>), String> {
+        if frames.is_empty() || axis >= 3 {
+            return Err("invalid reflection set".into());
+        }
+        let mut largest = 0;
+        for (i, row) in frames.iter().enumerate() {
+            if row.frame.volume > frames[largest].frame.volume { largest = i; }
+        }
+        let center = |i: usize| frames[i].frame.center.to_array();
+        let mut centers = Vec::with_capacity(pairs.len());
+        let mut limits = Vec::with_capacity(pairs.len());
+        let mut paired = false;
+        for &[a, b] in pairs {
+            if a == b || a >= frames.len() || b >= frames.len() {
+                return Err("invalid reflection pair".into());
+            }
+            paired |= a == largest || b == largest;
+            centers.push([center(a), center(b)]);
+            limits.push(frames[a].pair_tolerance_mm(&frames[b]));
+        }
+        let plane = if centers.len() < 3 {
+            if paired { 0. } else { center(largest)[axis] }
+        } else {
+            PairedCenters::axis_plane(&centers, axis)
+        };
+        if !plane.is_finite() { return Err("invalid reflection plane".into()); }
+        Ok((largest, plane, limits))
+    }
+
+    /// Five percent of the larger span, with a five millimetre floor.
+    fn pair_tolerance_mm(&self, other: &Self) -> f64 {
+        (0.05 * self.frame.longest.max(other.frame.longest)).max(5.)
+    }
+
+    /// A strictly separating plane excludes both touching and crossing bounds.
+    pub fn separated_mm(
+        frames: &[Self; 2], axis: usize, plane: f64,
+    ) -> Result<Option<(usize, f64)>, String> {
+        if axis >= 3 || !plane.is_finite() { return Err("invalid separation plane".into()); }
+        Ok((0..2).find(|&i| {
+            frames[i].frame.bounds.max.to_array()[axis] < plane
+                && frames[1-i].frame.bounds.min.to_array()[axis] > plane
+        }).map(|i| (i, frames[0].pair_tolerance_mm(&frames[1]))))
+    }
+}
+
+impl PairedCenters {
+    fn axis_plane(pairs: &[[[f64; 3]; 2]], axis: usize) -> f64 {
+        pair_median(pairs.iter().map(|[a, b]| (a[axis] + b[axis]) * 0.5).collect())
+    }
+}
+
+fn pair_median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    (values[(n - 1) / 2] + values[n / 2]) * 0.5
+}
+
+/// Compare two banks of supports in an X-lateral, Y-up coordinate system.
+/// Stations correspond by increasing Z within each bank. Orientation is
+/// unsigned: reversing a fitted principal axis does not change alignment.
+pub struct SupportSpread {
+    pub height: f64,
+    pub lateral: f64,
+    pub longitudinal: f64,
+    pub angle_degrees: f64,
+    pub deviation: f64,
+    pub witness: [f64; 3],
+}
+
+impl SupportSpread {
+    pub fn clearance_mm(spans: Vec<f64>) -> Result<f64, String> {
+        if spans.is_empty() || spans.iter().any(|&v| !v.is_finite() || v < 0.) {
+            return Err("invalid support spans".into());
+        }
+        Ok((0.03 * pair_median(spans)).max(3.))
+    }
+
+    pub fn measure(
+        clouds: &[Vec<[f64; 3]>], scale: f64, plane: f64,
+    ) -> Result<Self, String> {
+        if clouds.is_empty() || clouds.len() % 2 != 0 || !plane.is_finite()
+            || !scale.is_finite() || scale <= 0.
+        {
+            return Err("expected two equally populated support banks".into());
+        }
+        let mut contacts = Vec::new();
+        let mut centers = Vec::new();
+        let mut heights = Vec::new();
+        let mut axes: Vec<Vec3> = Vec::new();
+        let mut skew = 0_f64;
+        for cloud in clouds {
+            if cloud.len() < 3 { return Err("insufficient support samples".into()); }
+            let mut rows: Vec<_> = cloud.iter()
+                .map(|&p| (Vec3::from_array(p) * scale).to_array()).collect();
+            let frame = Envelope::measure(rows.iter().copied().map(Vec3::from_array))?;
+            let lowest = rows.iter().find(|p| p[1] == frame.bounds.min.y)
+                .ok_or("missing support contact")?;
+            contacts.push(*lowest);
+            centers.push(frame.center);
+            heights.push(frame.size.y);
+
+            let mean = landmark_center(&rows)?;
+            for p in &mut rows { *p = (Vec3::from_array(*p) - mean).to_array(); }
+            let (basis, lengths) = orthogonal_columns(&mut rows)?;
+            let shortest = (0..3).min_by(|&i, &j| lengths[i].total_cmp(&lengths[j])).unwrap();
+            let direction = Vec3::from_array(basis.map(|row| row[shortest]));
+            for other in &axes {
+                skew = skew.max(other.cross(direction).len());
+            }
+            axes.push(direction);
+        }
+
+        let floor = pair_median(contacts.iter().map(|p| p[1]).collect());
+        let mut witness = contacts[0];
+        for &at in &contacts {
+            if (at[1] - floor).abs() > (witness[1] - floor).abs() { witness = at; }
+        }
+        let ground = point_bounds(contacts.into_iter().map(Vec3::from_array))?;
+        let height = ground.size().y;
+        centers.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let (a, b) = centers.split_at_mut(clouds.len() / 2);
+        for bank in [&mut *a, &mut *b] {
+            bank.sort_by(|p, q| p.z.total_cmp(&q.z));
+        }
+        let depth = |bank: &[Vec3]| bank[bank.len() - 1].z - bank[0].z;
+        let mut longitudinal = (depth(a) - depth(b)).abs();
+        let mut lateral = 0_f64;
+        for (u, v) in a.iter().zip(b) {
+            longitudinal = longitudinal.max((u.z - v.z).abs());
+            lateral = lateral.max((u.x + v.x - 2. * plane).abs());
+        }
+        let deviation = height.max(lateral).max(longitudinal).max(pair_median(heights) * 0.5 * skew);
+        if !deviation.is_finite() { return Err("support spread overflow".into()); }
+        Ok(Self {
+            height, lateral, longitudinal, deviation, witness,
+            angle_degrees: skew.min(1.).asin().to_degrees(),
+        })
+    }
+}
+
+/// Convert contiguous metric measurements without changing their order.
+/// Squared metres are for comparisons against squared spatial query distances.
+#[derive(Clone, Copy)]
+pub enum MetricConversion {
+    MetresToMillimetres,
+    MillimetresToMetres,
+    MillimetresToSquaredMetres,
+}
+
+impl MetricConversion {
+    pub fn convert(self, input: &[f64], output: &mut [f64]) -> Result<(), String> {
+        if input.len() != output.len() {
+            return Err("metric conversion buffer length mismatch".into());
+        }
+        for (&value, result) in input.iter().zip(output) {
+            let converted = match self {
+                Self::MetresToMillimetres => value * 1000.,
+                Self::MillimetresToMetres => value * 0.001,
+                Self::MillimetresToSquaredMetres => {
+                    let metres = value * 0.001;
+                    metres * metres
+                }
+            };
+            if !converted.is_finite() {
+                return Err("nonfinite metric measurement".into());
+            }
+            *result = converted;
+        }
+        Ok(())
     }
 }
 
@@ -2548,6 +2748,54 @@ pub fn radial_samples(
             Ok((distance, t * t * (3. - 2. * t)))
         })
         .collect()
+}
+
+/// Compare a recorded set of unit weights with the current measurements.
+/// Relative tolerance alone keeps zero strictly pinned.
+pub fn weight_witness(pairs: &[[f64; 2]], relative: f64) -> Result<Vec<f64>, String> {
+    if !relative.is_finite() || !(0.0..1.0).contains(&relative) {
+        return Err("Invalid relative tolerance".into());
+    }
+    pairs
+        .iter()
+        .map(|&[current, saved]| {
+            if !(0.0..=1.0).contains(&current)
+                || !saved.is_finite()
+                || (current - saved).abs() > relative * current.max(saved.abs())
+            {
+                return Err("Inconsistent weight sample".into());
+            }
+            Ok(current)
+        })
+        .collect()
+}
+
+/// Quantize influence values once, before choosing the positive support.
+/// The output retains the original vertex order and exact seed weights.
+pub fn positive_weights(
+    weights: &[f64],
+    seeds: &[usize],
+    digits: usize,
+) -> Result<Vec<(usize, f64)>, String> {
+    if digits > 16 || seeds.iter().any(|&i| weights.get(i) != Some(&1.)) {
+        return Err("Invalid influence precision or seed".into());
+    }
+    let mut support = Vec::new();
+    for (i, &weight) in weights.iter().enumerate() {
+        if !(0.0..=1.0).contains(&weight) {
+            return Err("Invalid influence weight".into());
+        }
+        if weight == 0. {
+            continue;
+        }
+        let value: f64 = format!("{weight:.digits$}")
+            .parse()
+            .map_err(|_| "Invalid weight")?;
+        if value > 0. {
+            support.push((i, value));
+        }
+    }
+    Ok(support)
 }
 
 /// Resolve a weighted translation, optionally mirrored across one axis.

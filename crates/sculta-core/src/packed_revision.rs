@@ -368,6 +368,21 @@ impl Surface<'_> {
         exact: bool,
         eps: f32,
     ) -> Result<(), EdgeError> {
+        self.seam_at_origins(out, face, limit, exact, eps, [[0.; 3]; 2])
+    }
+
+    /// A change of local origin can change the last bit when a stored
+    /// offset is added back. Require an exact replay of that round trip
+    /// on each affected axis, bounded by the displacement tolerance.
+    pub fn seam_at_origins(
+        &self,
+        out: &Self,
+        face: usize,
+        limit: f32,
+        exact: bool,
+        eps: f32,
+        [old, new]: [[f32; 3]; 2],
+    ) -> Result<(), EdgeError> {
         if self.mesh.spans.len() != out.mesh.spans.len() {
             return Err(EdgeError::Size);
         }
@@ -378,9 +393,17 @@ impl Surface<'_> {
                 return Err(EdgeError::Size);
             }
             for (&u, &v) in src.iter().zip(dst) {
-                let d = geom::distance(self.xyz[u as usize], out.xyz[v as usize]);
+                let a = self.xyz[u as usize];
+                let b = out.xyz[v as usize];
+                let d = geom::distance(a, b);
                 let ok = if i != face || limit == 0. {
-                    d == 0.
+                    a == b
+                        || (limit > 0.
+                            && d <= eps
+                            && (0..3).all(|k| {
+                                a[k] == b[k]
+                                    || (old[k] != new[k] && (a[k] - new[k]) + new[k] == b[k])
+                            }))
                 } else {
                     d > 0. && d <= limit + eps && (!exact || (d - limit).abs() <= eps)
                 };

@@ -4261,20 +4261,8 @@ impl CapLoop {
     }
     /// Reconcile generated faces against the directed opening after a fill.
     pub fn check_tiles(&self, tiles: &[Vec<usize>]) -> Result<(), String> {
-        let n = self.vertices.len();
-        if self.tile_count()? != tiles.len()
-            || (n == 4 && tiles[0] != self.vertices)
-            || tiles.iter().any(|q| {
-                !(q.len() == 4 || (n == 10 && q.len() == 3))
-                    || q.iter().any(|v| !self.vertices.contains(v))
-            })
-        {
-            return Err("unexpected opening tiles".into());
-        }
-        if patch_outline(tiles)?.vertices != self.vertices {
-            return Err("tiles do not follow the original boundary".into());
-        }
-        Ok(())
+        self.tile_count()?;
+        verify_panel_tiles(&self.vertices, tiles)
     }
 }
 /// Select all complete openings and keep their deterministic order.
@@ -4320,4 +4308,112 @@ pub fn opening_sources(
         return Err("unexpected additional tiles".into());
     }
     Ok(sources)
+}
+
+/// Connected sets of panels for a replacement which keeps all outer
+/// stations. Components are ordered by the lowest original polygon index.
+pub struct PanelRegion {
+    pub faces: Vec<usize>,
+    pub perimeter: Vec<usize>,
+    pub tiles: usize,
+}
+pub fn panel_regions(
+    mesh: &crate::mesh::PolyMesh,
+    selection: &[usize],
+) -> Result<Vec<PanelRegion>, String> {
+    let mut keys = selection.to_vec();
+    keys.sort_unstable();
+    if keys.is_empty()
+        || keys.last().is_some_and(|&i| i >= mesh.faces.len())
+        || keys.windows(2).any(|p| p[0] == p[1])
+    {
+        return Err("select distinct polygons".into());
+    }
+    let mut subset = crate::mesh::PolyMesh::new();
+    subset.faces = keys.iter().map(|&i| mesh.faces[i].clone()).collect();
+    let sheets = subset.faces[0].verts.len() == 5;
+    let mut reserved = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let graph = mesh.build_adjacency();
+    for component in crate::boolean::connected_face_groups(&subset) {
+        let faces: Vec<_> = component.iter().map(|&i| keys[i]).collect();
+        let rows: Vec<_> = faces
+            .iter()
+            .map(|&i| mesh.faces[i].verts.to_vec())
+            .collect();
+        let perimeter = patch_outline(&rows)?.vertices;
+        let size = perimeter.len();
+        if perimeter
+            .iter()
+            .any(|&v| v >= mesh.verts.len() || !reserved.insert(v))
+        {
+            return Err("invalid or shared panel station".into());
+        }
+        let tiles = panel_tile_count(size).ok_or("unsupported patch size")?;
+        if sheets {
+            if faces.len() != 1 || size != 5 {
+                return Err("expected independent five-sided sheets".into());
+            }
+        } else if mesh.faces.len() == 1 {
+            if !matches!(size, 4 | 6 | 8) || size != mesh.verts.len() {
+                return Err("expected a single polygon profile".into());
+            }
+        } else {
+            if !matches!((faces.len(), size), (1, 4) | (3, 8)) {
+                return Err("expected a quad or a three-quad patch".into());
+            }
+            for row in rows {
+                if row.len() != 4 {
+                    return Err("expected quad panels".into());
+                }
+                let mut span = 0;
+                for (u, v) in sides(&row) {
+                    if graph
+                        .edge_faces
+                        .get(&crate::mesh::edge_key(u, v))
+                        .is_none_or(|owners| owners.len() != 2)
+                    {
+                        return Err("panel has an unsupported edge".into());
+                    }
+                    let station = |x| {
+                        perimeter
+                            .iter()
+                            .position(|&id| id == x)
+                            .ok_or("interior station")
+                    };
+                    span += (station(v)? + size - station(u)?) % size;
+                }
+                if span != size {
+                    return Err("panel reverses or crosses the outer cycle".into());
+                }
+            }
+        }
+        out.push(PanelRegion {
+            faces,
+            perimeter,
+            tiles,
+        });
+    }
+    Ok(out)
+}
+
+/// Compare authored perimeter order with a tiling, including directed
+/// interior cancellation. The ring starts at its lowest source label.
+pub fn verify_panel_tiles(ring: &[usize], tiles: &[Vec<usize>]) -> Result<(), String> {
+    let n = ring.len();
+    let count = panel_tile_count(n).ok_or("invalid panel size")?;
+    if tiles.len() != count
+        || (count == 1 && tiles[0] != ring)
+        || (n == 5 && tiles.iter().filter(|row| row.len() == 3).count() != 1)
+        || tiles.iter().any(|row| {
+            !(row.len() == 4 || (matches!(n, 5 | 10) && row.len() == 3))
+                || row.iter().any(|p| !ring.contains(p))
+        })
+    {
+        return Err("unexpected panel tiles".into());
+    }
+    if patch_outline(tiles)?.vertices != ring {
+        return Err("changed directed panel outline".into());
+    }
+    Ok(())
 }

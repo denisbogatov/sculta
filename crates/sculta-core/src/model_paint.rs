@@ -12,9 +12,12 @@ pub struct Face {
     pub vertices: Vec<u32>,
     pub uv: Vec<Point>,
     pub writable: bool,
+    /// Optional per-directed-edge attributes, preserved exactly on transfer.
+    #[serde(default)]
+    pub flags: Vec<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Span {
     pub face: String,
@@ -22,6 +25,7 @@ pub struct Span {
     /// Convex weights in directed polygon order, retained across atlas moves.
     pub weights: Vec<Vec<f64>>,
     /// Optional per-knot pressure and feed. Preserve seam samples under clipping.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<Sample>>,
 }
 
@@ -37,6 +41,7 @@ pub struct Sample {
 pub struct Request {
     pub binding: String,
     pub expected: String,
+    pub resolution: Option<u32>,
     /// Full brush width in normalized atlas units.
     pub width: f64,
     pub faces: Vec<Face>,
@@ -131,7 +136,7 @@ fn bounds(face: &Face) -> [Point; 2] {
 }
 
 /// The caller must supply all atlas recipients, including locked recipients.
-/// Conservatively refuse touching bounds until chart-level ownership is proven.
+/// Require separate pixel footprints, even if the two faces share a pigment.
 pub fn project(input: Request) -> Result<Vec<Projection>, String> {
     if input.binding.is_empty() || input.binding != input.expected {
         return Err("Stale paint binding".into());
@@ -143,7 +148,12 @@ pub fn project(input: Request) -> Result<Vec<Projection>, String> {
         return Err("Invalid brush width".into());
     }
     let faces = index_faces(&input.faces)?;
-    project_spans(&faces, &input.spans, input.width)
+    project_spans(
+        &faces,
+        &input.spans,
+        input.width,
+        clearance(input.resolution)?,
+    )
 }
 
 type Atlas<'a> = HashMap<&'a String, (&'a Face, [Point; 2])>;
@@ -155,6 +165,7 @@ fn index_faces(recipients: &[Face]) -> Result<Atlas<'_>, String> {
             || f.id.len() > 128
             || !(3..=64).contains(&f.vertices.len())
             || f.vertices.len() != f.uv.len()
+            || !f.flags.is_empty() && f.flags.len() != f.vertices.len()
             || !f.uv.iter().flatten().copied().all(unit)
             || faces.insert(&f.id, (f, bounds(f))).is_some()
         {
@@ -164,8 +175,27 @@ fn index_faces(recipients: &[Face]) -> Result<Atlas<'_>, String> {
     Ok(faces)
 }
 
-fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Projection>, String> {
+fn triangles(face: &Face) -> impl Iterator<Item = [Point; 3]> + '_ {
+    face.uv[1..].windows(2).map(|p| [face.uv[0], p[0], p[1]])
+}
+
+fn clearance(size: Option<u32>) -> Result<f64, String> {
+    match size {
+        Some(0) => Err("Invalid atlas resolution".into()),
+        Some(n) => Ok(1. / f64::from(n)),
+        None => Err("Supply the effective atlas size".into()),
+    }
+}
+
+fn project_spans(
+    faces: &Atlas<'_>,
+    spans: &[Span],
+    width: f64,
+    clearance: f64,
+) -> Result<Vec<Projection>, String> {
     let mut result = Vec::new();
+    let mut comparisons = 0;
+    let mut checked = HashSet::new();
     let mut samples_used = 0;
     let mut previous_end = None;
     for (index, span) in spans.iter().enumerate() {
@@ -197,10 +227,33 @@ fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Pr
             return Err("Keep brush pressure and flow continuous across the seam".into());
         }
         previous_end = final_sample;
-        if faces.values().any(|(other, [a, b])| {
-            face.id != other.id && (0..2).all(|k| lo[k] <= b[k] && hi[k] >= a[k])
-        }) {
-            return Err("Split shared or touching atlas regions before painting".into());
+        let edges = outline(face)?;
+        if checked.insert(&face.id) {
+            for &(other, [a, b]) in faces.values() {
+                if face.id == other.id
+                    || (0..2).any(|k| a[k] - hi[k] > clearance || lo[k] - b[k] > clearance)
+                {
+                    continue;
+                }
+                // Validate the fan before making any claim about ownership.
+                outline(other)?;
+                for left in triangles(face) {
+                    for right in triangles(other) {
+                        comparisons += 1;
+                        if comparisons > 1_000_000 {
+                            return Err("Reduce crowded atlas regions before painting".into());
+                        }
+                        use crate::uv::layout::{triangle_contact, Contact};
+                        match triangle_contact(left, right)? {
+                            Contact::Gap(d) if d.is_finite() && d > clearance => (),
+                            Contact::Overlap => {
+                                return Err("Split overlapping UV faces before painting".into())
+                            }
+                            _ => return Err("Leave a full texel between paint recipients".into()),
+                        }
+                    }
+                }
+            }
         }
         let mut path = span
             .weights
@@ -251,7 +304,7 @@ fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Pr
         result.push(Projection {
             width,
             face: face.id.clone(),
-            edges: outline(face)?,
+            edges,
             samples,
             path,
         });
@@ -290,9 +343,72 @@ pub struct Brush {
 pub struct Finish {
     pub binding: String,
     pub expected: String,
+    pub resolution: Option<u32>,
     pub faces: Vec<Face>,
     pub palette: HashMap<String, [f64; 3]>,
     pub layers: Vec<Layer>,
+    pub transfer: Option<Transfer>,
+}
+
+/// A UV-only transfer never guesses a correspondence by proximity. Both
+/// snapshots must share the same ordered vertex identities and regions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transfer {
+    pub binding: String,
+    pub expected: String,
+    pub before: Vec<[f64; 3]>,
+    pub after: Vec<[f64; 3]>,
+    pub faces: Vec<Face>,
+    pub old_regions: Vec<(String, u32)>,
+    pub new_regions: Vec<(String, u32)>,
+}
+
+fn require_ancestry(old: &Transfer, current: &[Face]) -> Result<(), String> {
+    if old.binding.is_empty() || old.binding != old.expected {
+        return Err("Stale source finish".into());
+    }
+    if old.before != old.after
+        || old.before.iter().flatten().any(|x| !x.is_finite())
+        || old.old_regions.len() != current.len()
+        || old.old_regions != old.new_regions
+        || old.faces.len() != current.len()
+    {
+        return Err("Geometry or region ownership changed. Repair the mark explicitly".into());
+    }
+    index_faces(&old.faces)?;
+    for (a, b) in old.faces.iter().zip(current) {
+        if a.id != b.id
+            || a.vertices != b.vertices
+            || a.writable != b.writable
+            || a.flags != b.flags
+            || a.vertices.iter().any(|&v| v as usize >= old.before.len())
+        {
+            return Err("Directed corner ancestry changed. Repair the mark explicitly".into());
+        }
+    }
+    // Face IDs and ordered loops have already been matched above. Use
+    // the same local bijection for both snapshots, never a draw index.
+    let ids: Vec<_> = (0..current.len() as u64).collect();
+    let rings: Vec<Vec<_>> = current
+        .iter()
+        .map(|f| f.vertices.iter().copied().map(u64::from).collect())
+        .collect();
+    let signature = |rows: &[Face]| {
+        let mut uv = Vec::new();
+        let mut seams = Vec::new();
+        for f in rows {
+            for (i, p) in f.uv.iter().enumerate() {
+                uv.push(p.map(|x| x as f32));
+                seams.push(f.flags.get(i).is_some_and(|mask| mask & 2 != 0));
+            }
+        }
+        crate::uv::layout::cut_signature(&uv, &seams, &ids, &rings)
+    };
+    if signature(&old.faces)? != signature(current)? {
+        return Err("UV cuts changed. Repair the mark explicitly".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -335,6 +451,9 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
     {
         return Err("At most 4096 pressure samples per finish".into());
     }
+    if let Some(old) = &finish.transfer {
+        require_ancestry(old, &finish.faces)?;
+    }
     let faces = index_faces(&finish.faces)?;
     let mut ids = HashSet::new();
     let mut passes = Vec::new();
@@ -371,7 +490,12 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         // selects the immutable canvas beneath every earlier pass.
         let erase = layer.brush.as_ref().is_some_and(|b| b.erase);
         passes.push(Pass {
-            spans: project_spans(&faces, &layer.spans, layer.width)?,
+            spans: project_spans(
+                &faces,
+                &layer.spans,
+                layer.width,
+                clearance(finish.resolution)?,
+            )?,
             id: layer.id,
             ink: if erase { [1.; 3] } else { ink },
             brush: layer.brush,
@@ -382,4 +506,157 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         });
     }
     Ok(passes)
+}
+
+use crate::math::Vec3;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ray {
+    pub origin: [f64; 3],
+    pub direction: [f64; 3],
+    pub far: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trace {
+    pub binding: String,
+    pub expected: String,
+    pub points: Vec<[f64; 3]>,
+    pub faces: Vec<Face>,
+    pub rays: Vec<Ray>,
+}
+
+struct Pick {
+    polygon: usize,
+    point: Vec3,
+    weights: Vec<f64>,
+}
+
+// Unfold two planar panels around their common directed edge. A crossing
+// outside the segment needs more surface picks, never an extrapolated mark.
+fn crossing(mesh: &crate::PolyMesh, a: &Pick, b: &Pick) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let left = &mesh.faces[a.polygon].verts;
+    let right = &mesh.faces[b.polygon].verts;
+    let mut shared = None;
+    for i in 0..left.len() {
+        let j = (i + 1) % left.len();
+        if let Some(k) = right.iter().position(|&id| id == left[j]) {
+            let l = (k + 1) % right.len();
+            if right[l] == left[i] && shared.replace((i, j, k, l)).is_some() {
+                return Err("Ambiguous shared boundary".into());
+            }
+        }
+    }
+    let (i, j, k, l) = shared.ok_or("Sample every connected panel along the stroke")?;
+    let origin = mesh.verts[left[i]];
+    let edge = mesh.verts[left[j]] - origin;
+    let length = edge.len();
+    let axis = edge / length;
+    let local = |v: Vec3| ((v - origin).dot(axis), (v - origin).cross(axis).len());
+    let (x, h) = local(a.point);
+    let (y, d) = local(b.point);
+    if h <= 1e-12 || d <= 1e-12 {
+        return Err("Pick inside each panel beside the seam".into());
+    }
+    let t = (x * d + y * h) / ((h + d) * length);
+    if !(0. < t && t < 1.) {
+        return Err("Stroke misses the shared edge interior".into());
+    }
+    let mut u = vec![0.; left.len()];
+    let mut v = vec![0.; right.len()];
+    u[i] = 1. - t;
+    u[j] = t;
+    v[k] = t;
+    v[l] = 1. - t;
+    Ok((u, v))
+}
+
+/// Cast against all panels before checking authorization. Back-facing and
+/// protected first hits block the entire gesture, including panels behind them.
+/// Return only directed polygon data so replay never needs the camera.
+pub fn trace(input: Trace) -> Result<Vec<Span>, String> {
+    use crate::features::{RayRange, SurfaceRays};
+    use crate::spatial::closest_barycentric_on_tri;
+    if input.binding.is_empty() || input.binding != input.expected {
+        return Err("Stale paint binding".into());
+    }
+    if !(2..=128).contains(&input.rays.len()) || !(1..=65536).contains(&input.faces.len()) {
+        return Err("Expected 2..128 ray samples on a bounded surface".into());
+    }
+    index_faces(&input.faces)?;
+    let mut mesh = crate::PolyMesh::new();
+    mesh.verts = input.points.into_iter().map(Vec3::from_array).collect();
+    let mut corners = Vec::new();
+    let mut triangles = Vec::new();
+    for (fi, f) in input.faces.iter().enumerate() {
+        if f.vertices.iter().any(|&v| v as usize >= mesh.verts.len())
+            || f.vertices.iter().collect::<HashSet<_>>().len() != f.vertices.len()
+        {
+            return Err("Invalid panel vertices".into());
+        }
+        let verts: Vec<_> = f.vertices.iter().map(|&v| v as usize).collect();
+        mesh.faces.push(crate::Face::new(verts, fi as u64, 0));
+        let cuts = mesh.triangulate_face_corners(fi);
+        if cuts.len() + 2 != f.vertices.len() {
+            return Err("Incomplete panel triangulation".into());
+        }
+        for indices in cuts {
+            triangles.push(indices.map(|c| mesh.verts[mesh.faces[fi].verts[c]]));
+            corners.push((fi, indices));
+        }
+    }
+    let rays = SurfaceRays::new(triangles.iter().copied())?;
+    let mut picks = Vec::new();
+    for ray in input.rays {
+        let dir = Vec3::from_array(ray.direction);
+        let hit = rays
+            .first(
+                Vec3::from_array(ray.origin),
+                dir,
+                RayRange::Inclusive { far: ray.far },
+            )?
+            .ok_or("Ray missed the model")?;
+        let (polygon, indices) = corners[hit.triangle];
+        let tri = triangles[hit.triangle];
+        if !input.faces[polygon].writable || (tri[1] - tri[0]).cross(tri[2] - tri[0]).dot(dir) >= 0.
+        {
+            return Err("First surface is protected or back-facing".into());
+        }
+        let (_, bary) =
+            closest_barycentric_on_tri(hit.point, &tri).ok_or("Unstable surface pick")?;
+        let mut weights = vec![0.; input.faces[polygon].vertices.len()];
+        for (c, w) in indices.into_iter().zip(bary) {
+            weights[c] = w;
+        }
+        picks.push(Pick {
+            polygon,
+            point: hit.point,
+            weights,
+        });
+    }
+    let start = |pick: &Pick| {
+        let face = &input.faces[pick.polygon];
+        Span {
+            face: face.id.clone(),
+            vertices: face.vertices.clone(),
+            weights: Vec::new(),
+            samples: None,
+        }
+    };
+    let mut current = start(&picks[0]);
+    let mut spans = Vec::new();
+    for (i, pick) in picks.iter().enumerate() {
+        if i > 0 && picks[i - 1].polygon != pick.polygon {
+            let (exit, entry) = crossing(&mesh, &picks[i - 1], pick)?;
+            current.weights.push(exit);
+            spans.push(current);
+            current = start(pick);
+            current.weights.push(entry);
+        }
+        current.weights.push(pick.weights.clone());
+    }
+    spans.push(current);
+    Ok(spans)
 }

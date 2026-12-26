@@ -254,7 +254,7 @@ impl Atlas {
         let mut ids = vec![None; mesh.verts.len()];
         let mut vertices = HashMap::new();
 
-        let mut lookup = HashMap::new();
+        let lookup = directed_sides(polygons, vertices_by_face, uv.len())?;
 
         for (i, face) in mesh.faces.iter().enumerate() {
             let ring = &face.verts;
@@ -264,7 +264,6 @@ impl Atlas {
             {
                 return Err("Incomplete directed UV identity".into());
             }
-            let base = self.rings[i].start;
             for (j, &v) in ring.iter().enumerate() {
                 let id = vertices_by_face[i][j];
                 if ids[v].replace(id).is_some_and(|p| p != id)
@@ -272,8 +271,6 @@ impl Atlas {
                 {
                     return Err("Ambiguous directed UV identity".into());
                 }
-                let k = (j + 1) % ring.len();
-                lookup.insert((v, ring[k]), (i, base + j, base + k));
             }
         }
         let mut result = Vec::with_capacity(chosen.len());
@@ -285,16 +282,14 @@ impl Atlas {
             let mut bounds = EMPTY;
             let mut coords = Vec::new();
             let mut polygon = Vec::new();
-            for (j, &a) in ring.iter().enumerate() {
-                let k = (j + 1) % ring.len();
-                let mate = lookup.get(&(ring[k], a));
-                opposite_face_ids.push(mate.map(|&(f, _, _)| polygons[f]));
-                cuts.push(mate.is_none_or(|&(_, from, to)| {
-                    seams[start + j]
-                        || seams[from]
-                        || uv[start + j] != uv[to]
-                        || uv[start + k] != uv[from]
-                }));
+            for j in 0..ring.len() {
+                let key = (
+                    vertices_by_face[i][j],
+                    vertices_by_face[i][(j + 1) % ring.len()],
+                );
+                let mate = lookup.get(&(key.1, key.0));
+                opposite_face_ids.push(mate.map(|m| m.owner));
+                cuts.push(lookup[&key].cut(mate, uv, seams));
                 enclose(&mut bounds, uv[start + j]);
                 coords.push(uv[start + j].map(f64::from));
             }
@@ -559,5 +554,355 @@ impl Atlas {
             border_pixels: size * x.min(y).min(1. - u.max(v)),
             shared: mirrors.len(),
         })
+    }
+}
+
+/// Similarity transform about the combined bounds of complete islands.
+/// Translation and clearance are in pixels of the final square texture.
+pub struct ChartTransform<'a> {
+    pub targets: &'a [u64],
+    pub translate: [f64; 2],
+    pub degrees: f64,
+    pub scale: f64,
+    pub clearance: f64,
+}
+
+impl Atlas {
+    pub fn transformed(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        pixels: u32,
+        edit: ChartTransform<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use crate::math::Vec3;
+        let targets: HashSet<_> = edit.targets.iter().copied().collect();
+        if targets.is_empty()
+            || targets.len() != edit.targets.len()
+            || keys.len() != self.labels.len()
+            || keys.iter().copied().collect::<HashSet<_>>().len() != keys.len()
+            || !edit.scale.is_finite()
+            || edit.scale <= 0.
+            || !edit.degrees.is_finite()
+            || !edit.translate.iter().all(|v| v.is_finite())
+            || pixels == 0
+            || self.rings.last().map(|r| r.end) != Some(uv.len())
+        {
+            return Err("invalid chart transform or target".into());
+        }
+        let mut active = Vec::new();
+        let mut used = 0;
+        let mut bounds = EMPTY;
+        for (c, group) in self.groups.iter().enumerate() {
+            let count = group
+                .iter()
+                .filter(|&&f| targets.contains(&keys[f]))
+                .count();
+            if count == 0 {
+                continue;
+            }
+            if count != group.len() {
+                return Err(format!("partial chart at polygon {}", keys[group[0]]));
+            }
+            used += count;
+            active.push(c);
+            for axis in 0..2 {
+                bounds.0[axis] = bounds.0[axis].min(self.boxes[c].0[axis]);
+                bounds.1[axis] = bounds.1[axis].max(self.boxes[c].1[axis]);
+            }
+        }
+        if used != targets.len() {
+            return Err("unknown chart target".into());
+        }
+        let center = Vec3::new(
+            (bounds.0[0] + bounds.1[0]) * 0.5,
+            (bounds.0[1] + bounds.1[1]) * 0.5,
+            0.,
+        );
+        let offset = Vec3::new(edit.translate[0], edit.translate[1], 0.) / f64::from(pixels);
+        let mut out = uv.to_vec();
+        let angle = (edit.degrees % 360.).to_radians();
+        for &c in &active {
+            for &i in &self.groups[c] {
+                for p in &mut out[self.rings[i].clone()] {
+                    let [u, v] = p.map(f64::from);
+                    let local = Vec3::new(u, v, 0.) - center;
+                    let moved = center + local.rotate_z(angle) * edit.scale + offset;
+                    *p = [moved.x as f32, moved.y as f32];
+                }
+            }
+        }
+        let after = Self::analyze(mesh, &out, seams, pixels)?;
+        if after.labels != self.labels {
+            return Err("chart connectivity changed".into());
+        }
+        for c in active {
+            let expected = self.area[c] * edit.scale * edit.scale;
+            if !expected.is_finite()
+                || expected <= 0.
+                || (after.area[c] - expected).abs() > 1e-5 * expected
+            {
+                return Err(format!(
+                    "unrepresentable chart scale at polygon {}",
+                    keys[self.groups[c][0]]
+                ));
+            }
+        }
+        after.validate_edit(mesh, &out, keys, pixels, edit.clearance)?;
+        Ok((out, after))
+    }
+
+    fn validate_edit(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        keys: &[u64],
+        pixels: u32,
+        clearance: f64,
+    ) -> Result<(), String> {
+        let check = self.coverage(mesh, uv, keys, &[], pixels, clearance)?;
+        if let Some(pair) = check.first_conflict {
+            return Err(format!("UV overlap at polygons {pair:?}"));
+        }
+        if check.border_pixels < clearance {
+            return Err(format!("tile clearance {} px", check.border_pixels));
+        }
+        if check.gutter_pixels.is_some_and(|g| g < clearance) {
+            return Err(format!(
+                "insufficient chart clearance at {:?}",
+                check.insufficient.or(check.first_touch)
+            ));
+        }
+        if check.occupied.is_none() {
+            return Err("invalid transformed footprint".into());
+        }
+        Ok(())
+    }
+}
+
+struct Side {
+    owner: u64,
+    from: usize,
+    to: usize,
+}
+
+impl Side {
+    fn cut(&self, opposite: Option<&Self>, uv: &[[f32; 2]], seams: &[bool]) -> bool {
+        opposite.is_none_or(|other| {
+            seams[self.from]
+                || seams[other.from]
+                || uv[self.from] != uv[other.to]
+                || uv[self.to] != uv[other.from]
+        })
+    }
+}
+
+fn directed_sides(
+    polygons: &[u64],
+    rings: &[Vec<u64>],
+    count: usize,
+) -> Result<HashMap<(u64, u64), Side>, String> {
+    if polygons.is_empty()
+        || polygons.len() != rings.len()
+        || polygons.iter().collect::<HashSet<_>>().len() != rings.len()
+        || rings.iter().map(Vec::len).sum::<usize>() != count
+    {
+        return Err("invalid directed polygon keys".into());
+    }
+    let mut directed = HashMap::with_capacity(count);
+    let mut offset = 0;
+    for (&owner, ring) in polygons.iter().zip(rings) {
+        if ring.len() < 3 || ring.iter().collect::<HashSet<_>>().len() != ring.len() {
+            return Err(format!("invalid boundary of polygon {owner}"));
+        }
+        let start = offset;
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if directed
+                .insert(
+                    (a, b),
+                    Side {
+                        owner,
+                        from: offset,
+                        to: start + (offset - start + 1) % ring.len(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("ambiguous edge {a} to {b}"));
+            }
+            offset += 1;
+        }
+    }
+    Ok(directed)
+}
+
+/// Canonical directed boundaries and splits, independent of atlas placement.
+/// Compare only after verifying identical component ancestry and winding.
+/// This records effective cuts, not an authorization to transfer attributes.
+pub fn cut_signature(
+    uv: &[[f32; 2]],
+    seams: &[bool],
+    polygons: &[u64],
+    rings: &[Vec<u64>],
+) -> Result<Vec<[u64; 3]>, String> {
+    if seams.len() != uv.len() || uv.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("invalid corner stream".into());
+    }
+    let sides = directed_sides(polygons, rings, uv.len())?;
+    let mut signature = Vec::new();
+    for (&(a, b), side) in &sides {
+        if side.cut(sides.get(&(b, a)), uv, seams) {
+            signature.push([side.owner, a, b]);
+        }
+    }
+    signature.sort_unstable();
+    Ok(signature)
+}
+
+/// Mark or clear both half-edges of a polygon boundary. Each address is
+/// [polygon key, starting vertex key, ending vertex key] in winding order.
+/// Clearing a mark never welds discontinuous texture coordinates.
+pub fn edit_seams(
+    polygons: &[u64],
+    rings: &[Vec<u64>],
+    current: &[bool],
+    addresses: &[[u64; 3]],
+    marked: bool,
+) -> Result<Vec<bool>, String> {
+    if addresses.is_empty() {
+        return Err("select at least one seam".into());
+    }
+    let directed = directed_sides(polygons, rings, current.len())?;
+    let mut updated = current.to_vec();
+    let mut touched = HashSet::new();
+    for &[face, a, b] in addresses {
+        let Some(side) = directed.get(&(a, b)) else {
+            return Err(format!(
+                "missing directed side {a} to {b} on polygon {face}"
+            ));
+        };
+        if side.owner != face || !touched.insert((a.min(b), a.max(b))) {
+            return Err(format!("wrong or repeated side on polygon {face}"));
+        }
+        let Some(other) = directed.get(&(b, a)) else {
+            return Err(format!("open boundary {a} to {b} has no opposite side"));
+        };
+        updated[side.from] = marked;
+        updated[other.from] = marked;
+    }
+    if updated == current {
+        return Err("seams already have the requested state".into());
+    }
+    Ok(updated)
+}
+
+/// Join one boundary to its reversed mate. Only the complete moving chart
+/// can change. Marked edges must be explicitly released before sewing.
+pub struct Join<'a> {
+    pub fixed: [u64; 3],
+    pub moving: &'a [u64],
+    pub clearance: f64,
+}
+
+impl Atlas {
+    pub fn sewn(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        ids: &[Vec<u64>],
+        pixels: u32,
+        join: Join<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use crate::math::Vec3;
+        let [owner, a, b] = join.fixed;
+        let fi = keys
+            .iter()
+            .position(|&id| id == owner)
+            .ok_or("missing fixed polygon")?;
+        let facet = self
+            .inspect(mesh, uv, seams, keys, ids, &[fi], usize::MAX)?
+            .remove(0);
+        let side = |ring: &[u64], x: u64, y: u64| {
+            ring.iter()
+                .zip(ring.iter().cycle().skip(1))
+                .position(|(&s, &t)| s == x && t == y)
+                .ok_or("missing directed boundary")
+        };
+        let j = side(&facet.vertices, a, b)?;
+        let other = facet.neighbors[j].ok_or("open side has no mate")?;
+        let mi = keys
+            .iter()
+            .position(|&id| id == other)
+            .ok_or("missing moving polygon")?;
+        let k = side(&ids[mi], b, a)?;
+        let fixed = self.labels[fi];
+        let moving = self.labels[mi];
+        let allowed: HashSet<_> = join.moving.iter().copied().collect();
+        if fixed == moving
+            || allowed.len() != join.moving.len()
+            || allowed.len() != self.groups[moving].len()
+            || self.groups[moving]
+                .iter()
+                .any(|&i| !allowed.contains(&keys[i]))
+        {
+            return Err(format!("select only the complete chart of polygon {other}"));
+        }
+        let edge = |i: usize, v: usize| {
+            let r = &self.rings[i];
+            (r.start + v, r.start + (v + 1) % r.len())
+        };
+        let (to_a, to_b) = edge(fi, j);
+        let (from_b, from_a) = edge(mi, k);
+        if seams[to_a] || seams[from_b] {
+            return Err("clear the explicit seam first".into());
+        }
+        let at = |i: usize| Vec3::new(uv[i][0] as f64, uv[i][1] as f64, 0.);
+        let src = at(from_b) - at(from_a);
+        let dst = at(to_b) - at(to_a);
+        if src.len() == 0. || dst.len() == 0. || (src.len() - dst.len()).abs() > 1e-5 * dst.len() {
+            return Err(format!("incompatible UV lengths at edge {a} to {b}"));
+        }
+        let angle = src.cross(dst).z.atan2(src.dot(dst));
+        let mut out = uv.to_vec();
+        let mut temp = Vec::new();
+        for &i in &self.groups[moving] {
+            for n in self.rings[i].clone() {
+                let p = at(to_a) + (at(n) - at(from_a)).rotate_z(angle);
+                out[n] = if uv[n] == uv[from_a] {
+                    uv[to_a]
+                } else if uv[n] == uv[from_b] {
+                    uv[to_b]
+                } else {
+                    [p.x as f32, p.y as f32]
+                };
+            }
+            let old = polygon_measure(&uv[self.rings[i].clone()], &mut temp);
+            let area = polygon_measure(&out[self.rings[i].clone()], &mut temp);
+            if old == 0. || (area - old).abs() > 1e-5 * old.abs() {
+                return Err(format!("sewing distorts polygon {}", keys[i]));
+            }
+        }
+        let after = Self::analyze(mesh, &out, seams, pixels)?;
+        if after.groups.len() + 1 != self.groups.len()
+            || after.labels[fi] != after.labels[mi]
+            || self.groups.iter().any(|group| {
+                group
+                    .iter()
+                    .any(|&f| after.labels[f] != after.labels[group[0]])
+            })
+        {
+            return Err("sewing changed unrelated connectivity".into());
+        }
+        let mut expected = cut_signature(uv, seams, keys, ids)?;
+        expected.retain(|&edge| edge != join.fixed && edge != [other, b, a]);
+        if cut_signature(&out, seams, keys, ids)? != expected {
+            return Err("sewing altered another directed boundary".into());
+        }
+        after.validate_edit(mesh, &out, keys, pixels, join.clearance)?;
+        Ok((out, after))
     }
 }
