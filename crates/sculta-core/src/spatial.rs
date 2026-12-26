@@ -10444,6 +10444,110 @@ fn strip_axis([a, b]: [Vec3; 2]) -> Result<Vec3, String> {
     Ok(ray / len)
 }
 
+/// Measurements of a four-corner strip on a packed edge. Both endpoints
+/// and all corners use the same coordinate system. Distances are to the
+/// infinite axis, not clamped to the source segment.
+pub struct StripMeasures {
+    wall: [Vec3; 4],
+    distances: [f64; 4],
+    pub tolerance: f64,
+}
+
+impl StripMeasures {
+    pub fn inspect(ends: [Vec3; 2], wall: [Vec3; 4], ulps: u8) -> Result<Self, String> {
+        let [a, b] = ends;
+        let axis = strip_axis(ends)?;
+        let tolerance = f64::from(ulps) * f64::from(f32::EPSILON) * a.len().max(b.len());
+        if ulps == 0 || !tolerance.is_finite() || (b - a).len() <= tolerance {
+            return Err("Unresolvable strip edge".into());
+        }
+        let distances = strip_distances(a, axis, wall);
+        if distances.iter().any(|d| !d.is_finite()) {
+            return Err("Invalid strip corner".into());
+        }
+        Ok(Self {
+            wall,
+            distances,
+            tolerance,
+        })
+    }
+
+    /// Check a supplied width, or infer it from the first corner.
+    pub fn width(&self, expected: Option<f64>) -> Result<f64, String> {
+        let w = expected.unwrap_or(self.distances[0]);
+        if !w.is_finite()
+            || w <= self.tolerance.max(1e-7)
+            || self
+                .distances
+                .iter()
+                .any(|&d| (d - w).abs() > self.tolerance)
+        {
+            return Err("Strip width does not match offset".into());
+        }
+        Ok(w)
+    }
+
+    /// For a trusted variable-width cut only require each sample to
+    /// be resolvable. Otherwise also check the common offset.
+    pub fn resolved(&self, common: Option<&mut Option<f64>>) -> Result<(), String> {
+        if self
+            .distances
+            .iter()
+            .any(|&d| d <= self.tolerance.max(1e-7))
+        {
+            return Err("Unresolvable strip offset".into());
+        }
+        if let Some(width) = common {
+            *width = Some(self.width(*width)?);
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, parents: [&[[f64; 3]]; 2], twisted: bool) -> Result<(), String> {
+        use crate::boundary::PolygonFrame;
+        let direction = |points: &[[f64; 3]]| match points.try_into() {
+            Ok(quad) => quad_direction(quad, 1e-12),
+            Err(_) => Ok(PolygonFrame::measure(points, true, 1e-12)?.normal),
+        };
+        let normal = quad_direction(self.wall.map(Vec3::to_array), 1e-12)?;
+        self.winding(
+            normal,
+            [direction(parents[0])?, direction(parents[1])?],
+            twisted,
+        )
+    }
+
+    /// Ordered corners must turn outwards and agree with both parent
+    /// directions. A ruled slide may be twisted, but never folded.
+    pub fn winding(&self, normal: Vec3, parents: [Vec3; 2], twisted: bool) -> Result<(), String> {
+        let wall = self.wall;
+        if !normal.is_finite()
+            || parents
+                .iter()
+                .any(|p| !p.is_finite() || p.dot(normal) <= 0.)
+        {
+            return Err("Reversed strip wall".into());
+        }
+        for i in 0..4 {
+            let a = wall[i];
+            let b = wall[(i + 1) % 4];
+            let c = wall[(i + 2) % 4];
+            let turn = (b - a).cross(c - b).dot(normal);
+            if !turn.is_finite()
+                || turn <= 0.
+                || (!twisted && (a - wall[0]).dot(normal).abs() > self.tolerance.min(2e-6))
+            {
+                return Err("Invalid strip plane or winding".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn strip_distances(origin: Vec3, axis: Vec3, outer: [Vec3; 4]) -> [f64; 4] {
+    outer.map(|p| (p - origin).cross(axis).len())
+}
+
 fn check_strip_distances(
     origin: Vec3,
     axis: Vec3,
@@ -10455,8 +10559,7 @@ fn check_strip_distances(
     if !width.is_finite() || width <= 0. || !tolerance.is_finite() || tolerance < 0. {
         return Err("Invalid profile offset".into());
     }
-    for (i, p) in outer.into_iter().enumerate() {
-        let distance = (p - origin).cross(axis).len();
+    for (i, distance) in strip_distances(origin, axis, outer).into_iter().enumerate() {
         if !distance.is_finite() || ((distance - width).abs() > tolerance && !exceptions[i]) {
             return Err("Profile offset mismatch".into());
         }
