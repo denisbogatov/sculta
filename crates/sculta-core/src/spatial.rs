@@ -4200,6 +4200,138 @@ impl RelativeCage {
     }
 }
 
+/// Build a strip from corresponding arbitrary 3D sections. Closed rows
+/// omit the repeated endpoint. No sorting, resampling or cyclic shifting.
+///
+/// ```
+/// use sculta_core::spatial::{section_grid, section_solid};
+/// let sheet = section_grid(&[vec![[-0.06,0.,0.03],[0.,0.,0.03],[0.06,0.02,0.03]],
+///     vec![[-0.06,0.,-0.03],[0.,0.,-0.03],[0.06,0.02,-0.03]]],false).unwrap();
+/// let part = section_solid(&sheet,Some(0.002)).unwrap();
+/// assert_eq!((part.verts.len(),part.faces.len()),(12,10));
+/// assert!(part.verts.iter().any(|v|(v.x-0.00032455532).abs()<1e-10 && (v.y+0.002).abs()<1e-10));
+/// ```
+pub fn section_grid(rows: &[Vec<[f64; 3]>], closed: bool) -> Result<crate::mesh::PolyMesh, String> {
+    let n = rows.first().map_or(0, Vec::len);
+    if rows.len() < 2 || n < if closed { 3 } else { 2 } || rows.iter().any(|r| r.len() != n) {
+        return Err("expected matching rows".into());
+    }
+    let mut mesh = crate::mesh::PolyMesh::new();
+    for row in rows {
+        if closed && (Vec3::from_array(row[0]) - Vec3::from_array(row[n - 1])).len() < 1e-8 {
+            return Err("Omit the repeated closure point".into());
+        }
+        for &v in row {
+            let p = Vec3::from_array(v);
+            if !p.is_finite() {
+                return Err("invalid section point".into());
+            }
+            mesh.add_vert(p);
+        }
+    }
+    for i in 0..rows.len() - 1 {
+        for j in 0..if closed { n } else { n - 1 } {
+            let a = i * n + j;
+            let b = i * n + (j + 1) % n;
+            mesh.add_face([a, b, b + n, a + n], 0, None);
+        }
+    }
+    if closed {
+        mesh.add_face((0..n).rev().collect::<Vec<_>>(), 0, None);
+        mesh.add_face(
+            (mesh.verts.len() - n..mesh.verts.len()).collect::<Vec<_>>(),
+            0,
+            None,
+        );
+    }
+    Ok(mesh)
+}
+
+/// Construct an axis aligned pair of rectangular sections in metres.
+pub fn box_grid(size: Vec3, center: Vec3) -> Result<crate::mesh::PolyMesh, String> {
+    let source = crate::primitives::make_box(size.x, size.y, size.z, 0);
+    if source.verts.len() != 8 {
+        return Err("invalid box dimensions".into());
+    }
+    let rows = source
+        .verts
+        .chunks_exact(4)
+        .map(|row| row.iter().map(|&p| (p + center).to_array()).collect())
+        .collect::<Vec<_>>();
+    section_grid(&rows, true)
+}
+
+/// Close a section mesh for editing. A positive thickness requests a one-sided
+/// solid from a sheet. Preserve outer faces first, followed by cavity and rim.
+pub fn section_solid(
+    input: &crate::mesh::PolyMesh,
+    thickness: Option<f64>,
+) -> Result<crate::mesh::PolyMesh, String> {
+    if input.faces.is_empty()
+        || input.verts.iter().any(|p| !p.is_finite())
+        || input
+            .faces
+            .iter()
+            .any(|q| q.verts.len() < 3 || q.verts.iter().any(|&v| v >= input.verts.len()))
+    {
+        return Err("invalid section topology".into());
+    }
+    let result = if let Some(depth) = thickness {
+        if !depth.is_finite() || depth <= 0. || input.faces.iter().any(|f| f.verts.len() != 4) {
+            return Err("expected quad sheet and positive thickness".into());
+        }
+        let mut out = crate::deform::solidify_mesh(input, depth, -1., false, 0)?;
+        let n = input.faces.len();
+        if out.faces.len() < 2 * n || out.verts.len() != 2 * input.verts.len() {
+            return Err("collapsed sheet".into());
+        }
+        let mut faces = Vec::with_capacity(out.faces.len());
+        for side in 0..2 {
+            faces.extend(out.faces[..2 * n].iter().skip(side).step_by(2).cloned());
+        }
+        faces.extend_from_slice(&out.faces[2 * n..]);
+        out.faces = faces;
+        out
+    } else {
+        let mut out = crate::mesh::PolyMesh::new();
+        out.verts.clone_from(&input.verts);
+        for f in &input.faces {
+            let mut ids = f.verts.to_vec();
+            if ids.len() <= 4 {
+                out.add_face(ids, 0, None);
+                continue;
+            }
+            let n = ids.len();
+            let at = |i: usize| input.verts[ids[i % n]];
+            let turns = (0..n)
+                .map(|i| (at(i + 1) - at(i)).cross(at(i + 2) - at(i + 1)))
+                .collect::<Vec<_>>();
+            let axis = turns.iter().fold(Vec3::ZERO, |a, &v| a + v);
+            if turns.iter().any(|v| v.dot(axis) <= 0.) {
+                return Err("expected convex section without collinear corners".into());
+            }
+            let k = ids.iter().enumerate().min_by_key(|(_, id)| **id).unwrap().0;
+            ids.rotate_left(k);
+            let reverse = ids[1] > ids[n - 1];
+            if reverse {
+                ids[1..].reverse()
+            }
+            for i in (1..n - 1).step_by(2) {
+                let mut cap = vec![ids[0]];
+                cap.extend_from_slice(&ids[i..n.min(i + 3)]);
+                if reverse {
+                    cap.reverse()
+                }
+                out.add_face(cap, 0, None);
+            }
+        }
+        out.ensure_outward_winding();
+        out
+    };
+    crate::boundary::check_solid(&result, 1e-12)?;
+    Ok(result)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
