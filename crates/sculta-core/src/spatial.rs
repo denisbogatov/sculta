@@ -5771,6 +5771,191 @@ pub fn edge_bends(
     Ok([source, mesh.dihedral_angle(visible[0], visible[1])])
 }
 
+/// Suggest correspondences between similarly proportioned point sets.
+/// Test the two bounds fits in preference order. Only reflect about
+/// the axis of greatest separation. Equal sample counts keep the first
+/// fit. Suggestions do not prove identity or authorize an edit.
+///
+/// ```
+/// use sculta_core::{spatial::{peer_points,peer_polygon},math::Vec3};
+/// let a=[Vec3::ZERO, Vec3::X, Vec3::X+Vec3::Y, Vec3::Y];
+/// let b=a.map(|p|p+Vec3::X*4.);
+/// let f=peer_points(&a,&b,true).unwrap().unwrap();
+/// let r=peer_points(&b,&a,true).unwrap().unwrap();
+/// assert_eq!(f,[Some(1),Some(0),Some(3),Some(2)]);
+/// assert_eq!(peer_polygon(&[0,1,2,3], &[&[0,1,2,3]], &f,&r).unwrap().unwrap().0,0);
+/// assert!(peer_polygon(&[0,1,2,3], &[&[0,2,1,3]], &f,&r).unwrap().is_none());
+/// ```
+pub fn peer_points(
+    source: &[Vec3],
+    target: &[Vec3],
+    prefer_reflection: bool,
+) -> Result<Option<Vec<Option<usize>>>, String> {
+    let a = Envelope::measure(source.iter().copied())?;
+    let b = Envelope::measure(target.iter().copied())?;
+    let separation = (b.center - a.center).to_array().map(f64::abs);
+    let mut axis = 0;
+    for i in 1..3 {
+        if separation[i] > separation[axis] {
+            axis = i
+        }
+    }
+    let size = b.size.len().max(1e-6);
+    let small = (0.012 * size).powi(2);
+    let large = (0.04 * size).powi(2);
+    let span = a.size.to_array();
+    let scale: [f64; 3] = std::array::from_fn(|i| {
+        if span[i] > 1e-6 {
+            b.size.to_array()[i] / span[i]
+        } else {
+            1.
+        }
+    });
+    let mut best = None;
+    let mut score = 0;
+    for mirror in [prefer_reflection, !prefer_reflection] {
+        let mut factors = scale;
+        if mirror {
+            factors[axis] *= -1.
+        }
+        let mut points = Vec::with_capacity(source.len());
+        for p in source {
+            let d = (*p - a.center).to_array();
+            points.push(Vec3::from_array(std::array::from_fn(|i| d[i] * factors[i])) + b.center)
+        }
+        let sample = points
+            .iter()
+            .step_by((points.len() / 32).max(1))
+            .copied()
+            .collect::<Vec<_>>();
+        let count = nearest_points(&sample, target)?
+            .into_iter()
+            .filter(|&(_, d)| d < small)
+            .count();
+        if count * 100 >= 65 * sample.len() && count > score {
+            best = Some(points);
+            score = count;
+            if count == sample.len() {
+                break;
+            }
+        }
+    }
+    let Some(points) = best else { return Ok(None) };
+    Ok(Some(
+        nearest_points(&points, target)?
+            .into_iter()
+            .map(|(i, d)| (d < large).then_some(i))
+            .collect(),
+    ))
+}
+
+/// Find a unique matching cycle in either winding. Every target vertex
+/// must return to the same source corner under the independent reverse fit.
+pub fn peer_polygon(
+    row: &[usize],
+    faces: &[&[usize]],
+    forward: &[Option<usize>],
+    reverse: &[Option<usize>],
+) -> Result<Option<(usize, Vec<usize>)>, String> {
+    let mut ids = Vec::with_capacity(row.len());
+    for &i in row {
+        let Some(j) = *forward.get(i).ok_or("Missing source label")? else {
+            return Ok(None);
+        };
+        if *reverse.get(j).ok_or("Missing peer label")? != Some(i) {
+            return Ok(None);
+        }
+        ids.push(j);
+    }
+    let key = patch_key(&(0..ids.len()).collect::<Vec<_>>(), &ids)?;
+    let mut other = key.clone();
+    other[1..].reverse();
+    let mut found = None;
+    for (j, &target) in faces.iter().enumerate() {
+        if target.len() != ids.len() || !target.contains(&key[0]) {
+            continue;
+        }
+        let candidate = patch_key(&(0..target.len()).collect::<Vec<_>>(), target)?;
+        if candidate == key || candidate == other {
+            if found.replace(j).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(found.map(|j| (j, ids)))
+}
+
+/// Display folds for every quad and incident bend angles for interior
+/// edges. Uses source normals on polygons other than quads. Distances
+/// in mesh units and angles in radians.
+pub struct SurfaceBends {
+    pub folds: Vec<(usize, f64)>,
+    pub edges: Vec<([usize; 2], f64, f64)>,
+}
+impl SurfaceBends {
+    /// ```
+    /// use sculta_core::{spatial::SurfaceBends,primitives::make_box};
+    /// let mesh=make_box(1.,1.,1.,0);
+    /// let rows=mesh.faces.iter().map(|f|f.verts.as_slice()).collect::<Vec<_>>();
+    /// let report=SurfaceBends::read(&mesh.verts,&rows,[1,2,3]).unwrap();
+    /// assert_eq!(report.folds.len(),6);
+    /// assert_eq!(report.edges.len(),12);
+    /// assert!(report.edges.iter().all(|e|e.2==std::f64::consts::FRAC_PI_2));
+    /// ```
+    pub fn read(points: &[Vec3], rows: &[&[usize]], axes: [i8; 3]) -> Result<Self, String> {
+        use crate::boundary::{CornerTriangulator, directed_edges, quad_fold};
+        let (edges, _) = directed_edges(rows)?;
+        let transformed = signed_axes(points, axes)?;
+        let mut splitter = CornerTriangulator::default();
+        let mut out = Self {
+            folds: Vec::new(),
+            edges: Vec::new(),
+        };
+        let mut splits = vec![Vec::new(); rows.len()];
+        for (i, &row) in rows.iter().enumerate() {
+            if row.iter().any(|&v| v >= points.len()) {
+                return Err("Missing surface point".into());
+            }
+            if let Ok(q) = <[usize; 4]>::try_from(row) {
+                let split = splitter.triangles(&q.map(|j| transformed[j].to_array()))?;
+                let pair = split
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "Incomplete display quad")?;
+                let (_, angle) = quad_fold(&q.map(|j| points[j].to_array()), pair)?;
+                out.folds.push((i, angle));
+                splits[i] = split.into_vec();
+            }
+        }
+        let mut index = vec![usize::MAX; points.len()];
+        let mut local = Vec::new();
+        for edge in edges {
+            let &[(i, _), (j, _)] = edge.uses.as_slice() else {
+                continue;
+            };
+            local.clear();
+            let mut pair = [Vec::new(), Vec::new()];
+            for (dest, row) in pair.iter_mut().zip([rows[i], rows[j]]) {
+                for &v in row {
+                    dest.push(crate::quad_ring::first_use(
+                        v, points, &mut index, &mut local,
+                    )?)
+                }
+            }
+            let ends = edge.ends.map(|v| index[v]);
+            let angle =
+                edge_bends(&local, [&pair[0], &pair[1]], [&splits[i], &splits[j]], ends)?[1];
+            let [a, b] = edge.ends;
+            out.edges
+                .push((edge.ends, (points[a] - points[b]).len(), angle));
+            for &v in rows[i].iter().chain(rows[j]) {
+                index[v] = usize::MAX
+            }
+        }
+        Ok(out)
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
