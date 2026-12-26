@@ -5613,6 +5613,164 @@ pub fn patch_layouts(
     Ok(choices)
 }
 
+/// Compare the largest crease on polygon edges with the largest crease
+/// in their display tessellation. Angles in radians, distances in mesh units.
+pub struct PatchMeasures {
+    pub crease: f64,
+    pub draw: f64,
+    pub deviation: f64,
+    pub fold: f64,
+    pub turn: f64,
+    pub triangles: usize,
+    pub display: usize,
+}
+
+fn peak_bend(mesh: &PolyMesh) -> f64 {
+    let mut peak = 0f64;
+    for pair in mesh.build_adjacency().edge_faces.values() {
+        if let &[i, j] = pair.as_slice() {
+            peak = peak.max(mesh.dihedral_angle(i, j));
+        }
+    }
+    peak
+}
+
+impl PatchMeasures {
+    /// Measure one candidate in its source coordinates with a signed
+    /// axis map for choosing the display triangles. A warped quad can show a fold without any shared edge.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::PatchMeasures,math::Vec3};
+    /// let p=[Vec3::ZERO,Vec3::X,Vec3::new(1.,1.,0.1),Vec3::Y];
+    /// let m=PatchMeasures::read(&p,&[&[0,1,2,3]],[1,2,3],0.00025).unwrap();
+    /// assert_eq!(m.crease,0.);
+    /// assert!(m.fold>0. && (m.fold-m.draw).abs()<1e-12);
+    /// ```
+    pub fn read(
+        points: &[Vec3],
+        rows: &[&[usize]],
+        axes: [i8; 3],
+        min_edge: f64,
+    ) -> Result<Self, String> {
+        use crate::boundary::{CornerTriangulator, PolygonFrame, quad_fold};
+        if rows.is_empty() || !min_edge.is_finite() || min_edge <= 0. {
+            return Err("Expected polygons and a positive edge threshold".into());
+        }
+        let mut splitter = CornerTriangulator::default();
+        let mut mesh = PolyMesh::new();
+        mesh.verts = points.to_vec();
+        let mut out = Self {
+            turn: 1.,
+            crease: 0.,
+            draw: 0.,
+            fold: 0.,
+            deviation: 0.,
+            triangles: 0,
+            display: 0,
+        };
+        let mut draw = Vec::new();
+        for row in rows {
+            let vertices = row
+                .iter()
+                .map(|&id| points.get(id).copied().ok_or("Missing patch point"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let xyz = vertices.iter().map(|v| v.to_array()).collect::<Vec<_>>();
+            let frame = PolygonFrame::measure(&xyz, true, 1e-14)?;
+            mesh.add_face(row.to_vec(), 0, None);
+            out.deviation = out.deviation.max(frame.deviation(&xyz));
+            out.turn = out.turn.min(frame.minimum_turn(&xyz, min_edge));
+            out.triangles += usize::from(row.len() == 3);
+            let rotated = signed_axes(&vertices, axes)?
+                .iter()
+                .map(|v| v.to_array())
+                .collect::<Vec<_>>();
+            let split = splitter.triangles(&rotated)?;
+            if let (Ok(quad), Ok(pair)) = (xyz.as_slice().try_into(), split.as_slice().try_into()) {
+                out.fold = out.fold.max(quad_fold(quad, pair)?.1)
+            }
+            for tri in split {
+                let face = tri.map(|k| row[k]);
+                draw.push(face);
+            }
+        }
+        out.crease = peak_bend(&mesh);
+        out.display = draw.len();
+        mesh.faces.clear();
+        for tri in draw {
+            mesh.add_face(tri.to_vec(), 0, None);
+        }
+        out.draw = peak_bend(&mesh);
+        Ok(out)
+    }
+}
+
+/// Compare source and visible bends at a specified common polygon edge.
+/// Each triangle uses local corner addresses. Reversed draw winding is
+/// aligned independently on each side before comparison.
+///
+/// ```
+/// use sculta_core::{spatial::edge_bends,math::Vec3};
+/// let points=[Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::Z];
+/// let result=edge_bends(&points,[&[0,1,2],&[1,0,3]],[&[[2,1,0]],&[[0,1,2]]],[0,1]).unwrap();
+/// assert_eq!(result,[std::f64::consts::FRAC_PI_2;2]);
+/// ```
+pub fn edge_bends(
+    points: &[Vec3],
+    pair: [&[usize]; 2],
+    draw: [&[[usize; 3]]; 2],
+    edge: [usize; 2],
+) -> Result<[f64; 2], String> {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = points.to_vec();
+    for row in pair {
+        if row.len() < 3
+            || row
+                .iter()
+                .any(|&i| !points.get(i).is_some_and(|p| p.is_finite()))
+            || !crate::boundary::sides(row)
+                .any(|(a, b)| a != b && ([a, b] == edge || [b, a] == edge))
+        {
+            return Err("Missing shared patch edge".into());
+        }
+        mesh.add_face(row.to_vec(), 0, None);
+    }
+    let source = mesh.dihedral_angle(0, 1);
+    let mut visible = [0, 1];
+    for i in 0..2 {
+        if draw[i].is_empty() {
+            continue;
+        }
+        let mut found = false;
+        for tri in draw[i] {
+            if tri.iter().any(|&k| k >= pair[i].len()) {
+                return Err("Missing triangle corner".into());
+            }
+            let mut ids = tri.map(|k| pair[i][k]);
+            if !edge.iter().all(|v| ids.contains(v)) {
+                continue;
+            }
+            if found {
+                return Err("Ambiguous display edge".into());
+            }
+            found = true;
+            visible[i] = mesh.faces.len();
+            mesh.add_face(ids.to_vec(), 0, None);
+            let normal = mesh.face_normal(visible[i]);
+            if normal.len_sq() == 0. {
+                return Err("Collapsed display triangle".into());
+            }
+            if normal.dot(mesh.face_normal(i)) < 0. {
+                ids.swap(1, 2);
+                mesh.faces[visible[i]].verts.copy_from_slice(&ids);
+            }
+        }
+        if !found {
+            return Err("Missing display edge".into());
+        }
+    }
+    Ok([source, mesh.dihedral_angle(visible[0], visible[1])])
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
