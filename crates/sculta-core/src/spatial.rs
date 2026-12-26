@@ -4686,7 +4686,15 @@ pub fn indexed_directions(
     triangles: &[[u32; 3]],
     reverse: bool,
 ) -> Result<Vec<[f32; 3]>, String> {
-    let mut result = vec![[0f32; 3]; points.len()];
+    let areas = indexed_areas(points, triangles)?;
+    Ok(oriented_indices(points.len(), triangles, &areas, reverse)?.1)
+}
+
+/// Keep one vector per triangle. Input ordering matters at single precision.
+pub fn indexed_areas(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Result<Vec<[f32; 3]>, String> {
+    if points.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("nonfinite position".into());
+    }
     let mut contributions = Vec::with_capacity(triangles.len());
     for &[a, b, c] in triangles {
         let point = |i: u32| {
@@ -4706,15 +4714,44 @@ pub fn indexed_directions(
             if !v.is_finite() {
                 return Err("nonfinite triangle".into());
             }
-            *t = if reverse { v } else { -v };
+            *t = v;
         }
         contributions.push(area);
     }
+    Ok(contributions)
+}
+
+/// Accumulate one contribution per corner in column order. The optional
+/// index reversal leaves coordinates and corner labels untouched.
+pub fn oriented_indices(
+    count: usize,
+    indices: &[[u32; 3]],
+    contributions: &[[f32; 3]],
+    reverse: bool,
+) -> Result<(Vec<[u32; 3]>, Vec<[f32; 3]>), String> {
+    if contributions.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("nonfinite triangle".into());
+    }
+    if indices.len() != contributions.len() {
+        return Err("area count differs from index count".into());
+    }
+    let mut triangles = indices.to_vec();
+    if reverse {
+        for t in &mut triangles {
+            t.reverse();
+        }
+    }
+    let mut result = vec![[0f32; 3]; count];
     for i in 0..3 {
-        for (tri, row) in triangles.iter().zip(&contributions) {
-            let id = tri[if reverse { 2 - i } else { i }] as usize;
-            for (dst, &v) in result[id].iter_mut().zip(row) {
-                *dst += v;
+        for (tri, row) in triangles.iter().zip(contributions) {
+            let id = tri[i] as usize;
+            for (dst, &v) in result
+                .get_mut(id)
+                .ok_or("missing point")?
+                .iter_mut()
+                .zip(row)
+            {
+                *dst += if reverse { v } else { -v };
             }
         }
     }
@@ -4727,7 +4764,75 @@ pub fn indexed_directions(
             *v /= d;
         }
     }
-    Ok(result)
+    Ok((triangles, result))
+}
+
+/// Signed volume contributions (six times volume) of an indexed surface.
+/// Keep the terms separate for a winding decision spanning multiple meshes.
+///
+/// ```
+/// use sculta_core::spatial::{indexed_areas, volume_terms, oriented_indices, positive_volume};
+/// let points=[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
+/// let triangles=[[0,1,2]];
+/// let areas=indexed_areas(&points,&triangles).unwrap();
+/// let terms=volume_terms(&points,&triangles,&areas).unwrap();
+/// assert!(positive_volume(&terms).unwrap());
+/// let (out,n)=oriented_indices(3,&triangles,&areas,true).unwrap();
+/// assert_eq!(out,[[2,1,0]]);
+/// assert!(n[0].iter().all(|v|*v>0.));
+/// ```
+pub fn volume_terms(
+    points: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    areas: &[[f32; 3]],
+) -> Result<Vec<[f32; 3]>, String> {
+    if triangles.len() != areas.len() {
+        return Err("area count differs from triangle count".into());
+    }
+    triangles
+        .iter()
+        .zip(areas)
+        .map(|(tri, area)| {
+            let p = points.get(tri[0] as usize).ok_or("invalid volume anchor")?;
+            let terms: [f32; 3] = std::array::from_fn(|i| p[i] * area[i]);
+            if terms.iter().any(|v| !v.is_finite()) {
+                return Err("nonfinite volume".into());
+            }
+            Ok(terms)
+        })
+        .collect()
+}
+
+/// Match the single precision display reduction, including near-cancelling
+/// contributions. Each block uses eight independent lanes and a balanced sum.
+pub fn positive_volume(terms: &[[f32; 3]]) -> Result<bool, String> {
+    fn reduce(values: &[f32]) -> f32 {
+        if values.len() > 128 {
+            let mid = (values.len() / 2) & !7;
+            return reduce(&values[..mid]) + reduce(&values[mid..]);
+        }
+        let mut chunks = values.chunks_exact(8);
+        let mut lanes = [0f32; 8];
+        for chunk in chunks.by_ref() {
+            for (dst, v) in lanes.iter_mut().zip(chunk) {
+                *dst += *v;
+            }
+        }
+        let [a, b, c, d, e, f, g, h] = lanes;
+        let mut total = ((a + b) + (c + d)) + ((e + f) + (g + h));
+        for v in chunks.remainder() {
+            total += v;
+        }
+        total
+    }
+    let value = terms
+        .as_flattened()
+        .chunks(8192)
+        .fold(0f32, |s, row| s + reduce(row));
+    if !value.is_finite() {
+        return Err("nonfinite signed volume".into());
+    }
+    Ok(value > 0.)
 }
 
 /// Resolve a geometric wall direction only when the entire drawn quad
