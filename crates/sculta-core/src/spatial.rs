@@ -2981,20 +2981,20 @@ impl WitnessSampling {
 
 
 impl WitnessFit {
-    fn view_bounds(points: &[[f64; 3]], [right, up, forward]: [Vec3; 3]) -> Result<(Vec3, Vec3), String> {
+    fn view_bounds(points: &[[f64; 3]], [right, up, forward]: [Vec3; 3]) -> Result<(Vec3, Envelope), String> {
         let bounds = Envelope::measure(points.iter().map(|&row| {
             let p = Vec3::from_array(row);
             Vec3::new(right.dot(p), up.dot(p), forward.dot(p))
         }))?;
         let origin = bounds.center;
         let center = right * origin.x + up * origin.y + forward * origin.z;
-        Ok((center, bounds.size))
+        Ok((center, bounds))
     }
 
     /// The raw study span precedes raster padding and the fitted-lens width floor.
     pub fn study_frame(points: &[[f64; 3]], axes: [[f64; 3]; 3]) -> Result<[f64; 4], String> {
-        let (center, size) = Self::view_bounds(points, axes.map(Vec3::from_array))?;
-        let span = size.x.max(size.y).max(1e-8);
+        let (center, bounds) = Self::view_bounds(points, axes.map(Vec3::from_array))?;
+        let span = bounds.size.x.max(bounds.size.y).max(1e-8);
         if !center.is_finite() || !span.is_finite() {
             return Err("Invalid study frame".into());
         }
@@ -3148,6 +3148,37 @@ impl WitnessSampling {
             }
         }
         Ok(step)
+    }
+}
+
+
+impl WitnessFit {
+    /// Common review frame, optionally with a local patch on a taller sheet.
+    /// Use the original projected midpoint, avoiding a round-trip via world space.
+    pub fn review_frame(
+        points: &[[f64; 3]],
+        axes: [[f64; 3]; 3],
+        inset: Option<[f64; 6]>,
+    ) -> Result<[f64; 7], String> {
+        let basis = axes.map(Vec3::from_array);
+        let (center, bounds) = Self::view_bounds(points, basis)?;
+        let extent = bounds.size.x.max(bounds.size.y).max(1e-6);
+        let mut result = [center.x, center.y, center.z, extent, 0., 0., 0.];
+        if let Some([x, y, z, span, width, height]) = inset {
+            if !(span > 0. && width > 0. && height > 0.) {
+                return Err("Invalid review inset".into());
+            }
+            let at = Vec3::new(x, y, z);
+            let u = at.dot(basis[0]) - bounds.center.x;
+            let v = at.dot(basis[1]) - bounds.center.y;
+            result[4] = u * 0.92 * width / extent + width / 2.;
+            result[5] = -v * 0.92 * width / extent + height / 2.;
+            result[6] = span * width / extent / 2.;
+        }
+        if result.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid review frame".into());
+        }
+        Ok(result)
     }
 }
 

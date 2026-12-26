@@ -25,6 +25,132 @@ pub fn split_edge_fans(input: &PolyMesh, edges: &[(usize, usize)]) -> Result<Edg
     split_fans(input, edges, None)
 }
 
+/// Separate selected fans without interleaving copies belonging to disconnected
+/// components. Keep all original labels. Append copies by decreasing component
+/// size (ties by first face), then in corner order within each component.
+/// Return both original and copied seam labels in first occurrence order, plus the original component count.
+pub fn component_fans(
+    input: &PolyMesh,
+    edges: &[(usize, usize)],
+) -> Result<(EdgeSplit, Vec<usize>, usize), String> {
+    use crate::boundary::{vertex_face_groups, LocalRings};
+    let n = input.verts.len();
+    let groups = vertex_face_groups(n, input.faces.iter().map(|f| f.verts.as_slice()))?;
+    let components = groups.len();
+    if edges.is_empty() {
+        return Err("edge split: no selected edges".into());
+    }
+    let mut owners = vec![usize::MAX; n];
+    for (g, ids) in groups.iter().enumerate() {
+        for &face in ids {
+            for &v in &input.faces[face].verts {
+                owners[v] = g;
+            }
+        }
+    }
+    let mut requests = vec![Vec::new(); groups.len()];
+    for &(a, b) in edges {
+        if a >= n || b >= n || owners[a] == usize::MAX || owners[a] != owners[b] {
+            return Err("edge split: edge outside component".into());
+        }
+        requests[owners[a]].push((a, b));
+    }
+    let mut mesh = input.clone();
+    let mut source_vertices: Vec<_> = (0..n).collect();
+    for (ids, cuts) in groups.into_iter().zip(requests) {
+        if cuts.is_empty() {
+            continue;
+        }
+        let rows: Vec<_> = ids.iter().map(|&i| input.faces[i].verts.to_vec()).collect();
+        let LocalRings {
+            mut vertices,
+            rings,
+        } = LocalRings::from_selection(n, &rows)?;
+        let mut part = PolyMesh::new();
+        part.verts = vertices.iter().map(|&i| input.verts[i]).collect();
+        for (&idx, ring) in ids.iter().zip(rings) {
+            let mut f = input.faces[idx].clone();
+            f.verts = ring.into();
+            part.faces.push(f);
+        }
+        let local = |v| {
+            vertices
+                .binary_search(&v)
+                .map_err(|_| "edge split: missing endpoint")
+        };
+        let mapped = cuts
+            .iter()
+            .map(|&(a, b)| Ok((local(a)?, local(b)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let split = split_edge_fans(&part, &mapped)?;
+        for &i in &split.source_vertices[vertices.len()..] {
+            let original = vertices[i];
+            vertices.push(mesh.verts.len());
+            source_vertices.push(original);
+            mesh.verts.push(input.verts[original]);
+        }
+        for (&i, face) in ids.iter().zip(split.mesh.faces) {
+            mesh.faces[i].verts = face.verts.iter().map(|&v| vertices[v]).collect();
+        }
+    }
+    // Each original corner must still resolve to the same vertex. Count
+    // exposed sides by original endpoints, not just by total boundary length.
+    let mut used = vec![false; source_vertices.len()];
+    let mut original = vec![false; n];
+    for (&before, &after) in input
+        .faces
+        .iter()
+        .flat_map(|f| &f.verts)
+        .zip(mesh.faces.iter().flat_map(|f| &f.verts))
+    {
+        if source_vertices[after] != before || (!original[before] && before != after) {
+            return Err("edge split: lost original corner".into());
+        }
+        original[before] = true;
+        used[after] = true;
+    }
+    if used.contains(&false) {
+        return Err("edge split: unreferenced vertex".into());
+    }
+    let mut counts = HashMap::new();
+    for &(a, b) in edges {
+        counts.insert(edge_key(a, b), 2usize);
+    }
+    let result = crate::boundary::polygon_edges(mesh.faces.iter().map(|f| f.verts.as_slice()))?;
+    for ([a, b], users) in result.edges.into_iter().zip(result.owners) {
+        if users.len() != 1 {
+            continue;
+        }
+        let key = edge_key(source_vertices[a], source_vertices[b]);
+        let left = counts
+            .get_mut(&key)
+            .ok_or("edge split: unexpected boundary")?;
+        *left = left
+            .checked_sub(1)
+            .ok_or("edge split: duplicated boundary")?;
+    }
+    if counts.values().any(|&v| v != 0) {
+        return Err("edge split: missing boundary".into());
+    }
+    let split: HashSet<_> = source_vertices[n..].iter().copied().collect();
+    let mut seen = HashSet::new();
+    let seam = mesh
+        .faces
+        .iter()
+        .flat_map(|f| f.verts.iter().copied())
+        .filter(|&v| split.contains(&source_vertices[v]) && seen.insert(v))
+        .collect();
+    mesh.placement_count = 1;
+    Ok((
+        EdgeSplit {
+            mesh,
+            source_vertices,
+        },
+        seam,
+        components,
+    ))
+}
+
 /// Split all the sides of one polygon in a single closed shell. Keep existing
 /// vertex labels on the rest of the shell. New labels follow the polygon's
 /// directed corners, even if it is the first polygon in the mesh.

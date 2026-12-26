@@ -147,3 +147,15 @@ pub fn shifted(value: f64, source: f64, target: f64) -> f64 {
 pub fn radial_span(major: f64, tube: f64) -> f64 {
     2. * (major + tube)
 }
+
+/// Signed distance to a fractional mark on an axis in a different unit system.
+pub fn axis_mark(length: f64, fraction: f64, units_per_axis_unit: f64) -> Option<f64> {
+    let distance = length * fraction / units_per_axis_unit;
+    (units_per_axis_unit.is_finite() && units_per_axis_unit > 0. && distance.is_finite())
+        .then_some(distance)
+}
+
+/// Quantize a relative change of length after scaling the initial span.
+pub fn scaled_length(length: f64, relative_change: f64, precision: f64) -> Option<f64> {
+    drag_channel(0., length * (1. + relative_change), None, false, precision)
+}

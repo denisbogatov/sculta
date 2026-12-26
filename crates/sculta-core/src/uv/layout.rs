@@ -32,6 +32,12 @@ pub enum ChartFilter {
     Domain { role: String, slot: u32 },
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct MirrorStack<'a> {
+    pub pairs: &'a [[u64; 2]],
+    pub domains: Option<&'a [(String, u32)]>,
+}
+
 pub struct PixelPlacement<'a> {
     pub rotate: bool,
     pub gap: f64,
@@ -758,6 +764,45 @@ impl Atlas {
         })
     }
 
+    /// Validate existing correspondences before any movement. A reflected
+    /// pair can be fixed or selected together, never partially selected.
+    fn selected_mirrors(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        keys: &[u64],
+        charts: &[usize],
+        stack: MirrorStack<'_>,
+        pixels: u32,
+        gap: f64,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let mut selected = Vec::new();
+        if stack.pairs.is_empty() {
+            return Ok(selected);
+        }
+        let input =
+            self.domain_coverage(mesh, uv, keys, stack.pairs, stack.domains, pixels, gap)?;
+        if let Some(pair) = input.first_conflict {
+            return Err(format!("undeclared sharing at {pair:?}"));
+        }
+        for &[a, b] in stack.pairs {
+            let locate = |key| {
+                keys.iter()
+                    .position(|&id| id == key)
+                    .ok_or("unknown mirror polygon")
+            };
+            let (i, j) = (locate(a)?, locate(b)?);
+            let left = charts.contains(&self.labels[i]);
+            if left != charts.contains(&self.labels[j]) {
+                return Err(format!("incomplete mirror selection {a}/{b}"));
+            }
+            if left {
+                selected.push((i, j));
+            }
+        }
+        Ok(selected)
+    }
+
     /// Repack complete charts at the requested square resolution. Discontinuities
     /// must survive conversion to f32, even when the gutter is zero.
     pub fn pack_pixels(
@@ -822,32 +867,17 @@ impl Atlas {
         // A declared stack keeps its existing corner correspondence. Never
         // infer sharing from equal bounding boxes or material labels.
         let mut copies = Vec::new();
-        if !mirrors.is_empty() {
-            let input =
-                self.domain_coverage(mesh, coordinates, keys, mirrors, domains, pixels, gap)?;
-            if let Some(pair) = input.first_conflict {
-                return Err(format!("undeclared sharing at {pair:?}"));
-            }
-            for &[a, b] in mirrors {
-                let locate = |key| {
-                    keys.iter()
-                        .position(|&id| id == key)
-                        .ok_or("unknown mirror polygon")
-                };
-                let (i, j) = (locate(a)?, locate(b)?);
-                let (left, right) = (self.labels[i], self.labels[j]);
-                if charts.contains(&left) != charts.contains(&right) {
-                    return Err(format!("incomplete mirror selection {a}/{b}"));
-                }
-                if charts.contains(&left) {
-                    let p = self.rings[i].clone();
-                    let q = self.rings[j].clone();
-                    let offset = reflection(&coordinates[p.clone()], &coordinates[q.clone()])
-                        .ok_or("missing reflected corners")?;
-                    copies.push((p, q, offset));
-                    charts.retain(|&c| c != right);
-                }
-            }
+        let stack = MirrorStack {
+            pairs: mirrors,
+            domains,
+        };
+        for (i, j) in self.selected_mirrors(mesh, coordinates, keys, &charts, stack, pixels, gap)? {
+            let p = self.rings[i].clone();
+            let q = self.rings[j].clone();
+            let offset = reflection(&coordinates[p.clone()], &coordinates[q.clone()])
+                .ok_or("missing reflected corners")?;
+            copies.push((p, q, offset));
+            charts.retain(|&c| c != self.labels[j]);
         }
         let resolution = f64::from(pixels);
         let [x, y, side] = region.unwrap_or([0, 0, pixels]);
@@ -1035,6 +1065,8 @@ pub struct ShellHit {
     pub local_corners: Vec<[usize; 2]>,
     pub coordinates: Vec<[f64; 2]>,
     pub shell_face_ids: Vec<u64>,
+    /// Full shell on the current mesh, in shell_face_ids order.
+    pub local_shell_faces: Vec<usize>,
     pub shell_bounds: Rect,
 }
 
@@ -1047,6 +1079,8 @@ pub struct BoundaryHit {
     pub local_corners: Vec<[usize; 2]>,
     pub coordinates: Vec<[f64; 2]>,
     pub shell_face_ids: Vec<u64>,
+    /// Includes members outside the scoped pick page.
+    pub local_shell_faces: Vec<usize>,
     pub distance_pixels: f64,
     pub outgoing_edge: [u64; 3],
     pub outgoing_cut: bool,
@@ -1133,6 +1167,7 @@ impl Atlas {
             local_corners: (0..ring.len()).map(|j| [i, j]).collect(),
             coordinates: ring.iter().map(|p| p.map(f64::from)).collect(),
             shell_face_ids: self.groups[chart].iter().map(|&j| keys[j]).collect(),
+            local_shell_faces: self.groups[chart].clone(),
             shell_bounds: self.boxes[chart],
         }))
     }
@@ -1232,6 +1267,7 @@ impl Atlas {
                 vec![[i, j]]
             },
             shell_face_ids: group.iter().map(|&id| keys[id]).collect(),
+            local_shell_faces: group.clone(),
             distance_pixels,
             outgoing_edge: [f.polygon, f.vertices[j], f.vertices[next]],
             outgoing_cut: f.cuts[j],
@@ -1467,7 +1503,11 @@ pub struct Coverage {
     pub occupied: Option<f64>,
     pub first_conflict: Option<[u64; 2]>,
     pub gutter_pixels: Option<f64>,
+    /// Two faces on distinct islands, including zero-distance contacts.
+    pub gutter_pair: Option<[u64; 2]>,
     pub border_pixels: f64,
+    pub border_face_id: u64,
+    pub invalid_face_id: Option<u64>,
     pub shared: usize,
     pub first_touch: Option<[u64; 2]>,
     pub insufficient: Option<[u64; 2]>,
@@ -1601,7 +1641,9 @@ impl Atlas {
 
         let mut pieces = Vec::new();
         let mut area = 0.;
-        let mut valid = self.in_unit_square();
+        let mut invalid_face_id = None;
+        let mut border = f64::INFINITY;
+        let mut border_face_id = None;
         for (i, range) in self.rings.iter().enumerate() {
             if mesh.faces[i].verts.len() != range.len()
                 || mesh.faces[i].verts.iter().any(|&v| v >= mesh.verts.len())
@@ -1609,6 +1651,14 @@ impl Atlas {
                 return Err("coverage mesh changed".into());
             }
             let ring = &uv[range.clone()];
+            for &[u, v] in ring {
+                let (x, y) = (f64::from(u), f64::from(v));
+                let inset = x.min(y).min(1. - x.max(y));
+                if inset < border {
+                    border = inset;
+                    border_face_id = Some(keys[i]);
+                }
+            }
             let tris = mesh.triangulate_face_corners(i);
             let mut winding = 0.;
             let mut bad = tris.len() != ring.len() - 2;
@@ -1636,7 +1686,9 @@ impl Atlas {
             if bad && peers[i].is_some() {
                 return Err(format!("invalid mirror footprint {}", keys[i]));
             }
-            valid &= !bad;
+            if bad {
+                invalid_face_id.get_or_insert(keys[i]);
+            }
         }
 
         pieces.sort_by(|a, b| a.bbox.0[0].total_cmp(&b.bbox.0[0]));
@@ -1676,11 +1728,12 @@ impl Atlas {
                         conflict.get_or_insert(pair);
                         if different {
                             nearest = 0.;
+                            nearest_pair = Some(pair);
                             break 'sweep;
                         }
                     }
                     Contact::Touch if different => {
-                        first_touch.get_or_insert(pair);
+                        nearest_pair = Some(*first_touch.get_or_insert(pair));
                         nearest = 0.;
                     }
                     Contact::Gap(d) if different => {
@@ -1693,7 +1746,6 @@ impl Atlas {
                 }
             }
         }
-        let ([x, y], [u, v]) = self.extent;
         let size = f64::from(pixels);
         let insufficient =
             nearest_pair.filter(|_| nearest > 0. && nearest.sqrt() * size < required);
@@ -1701,12 +1753,16 @@ impl Atlas {
             first_touch = None;
         }
         Ok(Coverage {
-            occupied: (valid && conflict.is_none()).then_some(area),
+            occupied: (self.in_unit_square() && invalid_face_id.is_none() && conflict.is_none())
+                .then_some(area),
             first_conflict: conflict,
             first_touch,
             insufficient,
             gutter_pixels: nearest.is_finite().then(|| size * nearest.sqrt()),
-            border_pixels: size * x.min(y).min(1. - u.max(v)),
+            gutter_pair: nearest_pair,
+            border_pixels: size * border,
+            border_face_id: border_face_id.ok_or("missing UV border")?,
+            invalid_face_id,
             shared: mirrors.len(),
         })
     }
@@ -1984,8 +2040,21 @@ impl Atlas {
         pixels: u32,
         edit: ChartTransform<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        self.transform_stack(mesh, uv, seams, keys, pixels, edit, MirrorStack::default())
+    }
+
+    pub fn transform_stack(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        pixels: u32,
+        edit: ChartTransform<'_>,
+        stack: MirrorStack<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
         let ids = edit.point_ids;
-        let (out, after) = self.move_charts(mesh, uv, seams, keys, pixels, edit)?;
+        let (out, after) = self.move_charts(mesh, uv, seams, keys, pixels, edit, stack)?;
         verify_physical_change(uv, &out, keys, ids, None)?;
         Ok((out, after))
     }
@@ -1998,6 +2067,7 @@ impl Atlas {
         keys: &[u64],
         pixels: u32,
         edit: ChartTransform<'_>,
+        stack: MirrorStack<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use crate::math::Vec3;
         if !edit.scale.is_finite()
@@ -2010,6 +2080,12 @@ impl Atlas {
             return Err("invalid chart transform or target".into());
         }
         let (mut active, bounds) = self.chart_selection(keys, edit.targets)?;
+        if !stack.pairs.is_empty() {
+            if edit.arrangement.is_some() {
+                return Err("mirrored charts require one common transform".into());
+            }
+            self.selected_mirrors(mesh, uv, keys, &active, stack, pixels, edit.clearance)?;
+        }
         let center = Vec3::new(
             (bounds.0[0] + bounds.1[0]) * 0.5,
             (bounds.0[1] + bounds.1[1]) * 0.5,
@@ -2127,7 +2203,15 @@ impl Atlas {
                 ));
             }
         }
-        after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[], None)?;
+        after.validate_edit(
+            mesh,
+            &out,
+            keys,
+            pixels,
+            edit.clearance,
+            stack.pairs,
+            stack.domains,
+        )?;
         Ok((out, after))
     }
 
@@ -2146,13 +2230,21 @@ impl Atlas {
             return Err(format!("UV overlap at polygons {pair:?}"));
         }
         if check.border_pixels < clearance {
-            return Err(format!("tile clearance {} px", check.border_pixels));
-        }
-        if check.gutter_pixels.is_some_and(|g| g < clearance) {
             return Err(format!(
-                "insufficient chart clearance at {:?}",
-                check.insufficient.or(check.first_touch)
+                "tile clearance {} px at polygon {}, required {clearance} px",
+                check.border_pixels, check.border_face_id
             ));
+        }
+        if let Some(gap) = check.gutter_pixels {
+            if gap < clearance {
+                let pair = check.gutter_pair.ok_or("missing chart clearance witness")?;
+                return Err(format!(
+                    "insufficient chart clearance at {pair:?}: {gap} px, required {clearance} px"
+                ));
+            }
+        }
+        if let Some(id) = check.invalid_face_id {
+            return Err(format!("invalid transformed footprint at polygon {id}"));
         }
         if check.occupied.is_none() {
             return Err("invalid transformed footprint".into());
@@ -2466,6 +2558,7 @@ impl Atlas {
                     scale: 1.,
                     clearance: join.clearance,
                 },
+                MirrorStack::default(),
             )?;
             verify_physical_change(uv, &out, keys, ids, Some((join.fixed, true)))?;
             return Ok((out, after));

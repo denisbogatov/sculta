@@ -24,6 +24,13 @@ pub struct Span {
     pub vertices: Vec<u32>,
     /// Convex weights in directed polygon order, retained across atlas moves.
     pub weights: Vec<Vec<f64>>,
+    /// Optional full UV width for this part of a cross-chart gesture.
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub width: Option<f64>,
     /// Optional per-knot pressure and feed. Preserve seam samples under clipping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<Sample>>,
@@ -78,6 +85,12 @@ fn knot(face: &Face, weights: &[f64]) -> Result<Point, String> {
     Ok(p)
 }
 
+// Only neighboring corners in the original polygon define a boundary.
+// A diagonal introduced by triangulation does not qualify.
+fn on_edge(weights: &[f64], i: usize, j: usize) -> bool {
+    (weights[i] + weights[j] - 1.).abs() < 1e-10
+}
+
 fn connected(a: &Span, b: &Span) -> bool {
     let n = a.vertices.len();
     let m = b.vertices.len();
@@ -92,7 +105,7 @@ fn connected(a: &Span, b: &Span) -> bool {
         };
         let l = (k + 1) % m;
         b.vertices[l] == a.vertices[i]
-            && (end[i] + end[j] - 1.).abs() < 1e-10
+            && on_edge(end, i, j)
             && (end[i] - start[l]).abs() < 1e-10
             && (end[j] - start[k]).abs() < 1e-10
     })
@@ -216,6 +229,11 @@ fn project_spans(
         if !span.weights.is_empty() && !(2..=128).contains(&span.weights.len()) {
             return Err("Expected 2..128 knots".into());
         }
+        let width = match span.width {
+            Some(w) if !span.weights.is_empty() && (0.0001..=1.).contains(&w) => w,
+            Some(_) => return Err("Use a span width of 0.0001..1 only on brush paths".into()),
+            None => width,
+        };
         let mut samples = span.samples.clone();
         let mut first = None;
         let mut final_sample = None;
@@ -462,6 +480,7 @@ fn reflected_spans(
             face: id.clone(),
             vertices: target.vertices.clone(),
             weights,
+            width: span.width,
             samples: span.samples.clone(),
         });
     }
@@ -1085,7 +1104,7 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             let ring = &mesh.faces[polygon].verts;
             for i in 0..ring.len() {
                 let j = (i + 1) % ring.len();
-                if (weights[i] + weights[j] - 1.).abs() < 1e-10 {
+                if on_edge(&weights, i, j) {
                     let edge = crate::mesh::edge_key(ring[i], ring[j]);
                     let sides = adjacency.get_or_init(|| mesh.build_adjacency());
                     if sides
@@ -1112,6 +1131,7 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             face: face.id.clone(),
             vertices: face.vertices.clone(),
             weights: Vec::new(),
+            width: None,
             samples: sampled.then(Vec::new),
         }
     };
@@ -1196,6 +1216,9 @@ pub struct Swatch {
     pub rgba8: [u8; 4],
     pub linear: [f32; 4],
     pub address: Span,
+    /// Geometric boundary only. The swatch always reports the actual GPU texel.
+    #[serde(rename = "onFaceBoundary")]
+    pub on_face_boundary: bool,
 }
 
 pub fn sample(input: Readback) -> Result<Swatch, String> {
@@ -1214,6 +1237,8 @@ pub fn sample(input: Readback) -> Result<Swatch, String> {
         atlas: vec![[center(x), center(size - 1 - y)]],
     })?;
     let address = hits.pop().ok_or("Missing texel address")?;
+    let weights = &address.weights[0];
+    let on_face_boundary = (0..weights.len()).any(|i| on_edge(weights, i, (i + 1) % weights.len()));
     let rgba8 = read_texel(
         size as usize,
         (y * size + x) as usize,
@@ -1225,6 +1250,7 @@ pub fn sample(input: Readback) -> Result<Swatch, String> {
         rgba8,
         linear,
         address,
+        on_face_boundary,
     })
 }
 

@@ -58,6 +58,23 @@ impl V {
     }
 }
 
+/// Convert a floating-point length at its original precision. Division
+/// preserves the rounding of recorded values even when a reciprocal would not.
+pub fn millimetres_to_metres<T>(distance: T) -> T
+where
+    T: From<u16> + std::ops::Div<Output = T>,
+{
+    distance / T::from(1000)
+}
+
+/// Express a floating-point length in millimetres, without decimal rounding.
+pub fn metres_to_millimetres<T>(distance: T) -> T
+where
+    T: From<u16> + Mul<Output = T>,
+{
+    distance * T::from(1000)
+}
+
 pub fn move_channels(frame: Basis, vector: Triple) -> Triple {
     frame.map(|row| V(vector).inner(V(row)))
 }
@@ -366,7 +383,7 @@ pub fn quad_extrusion(patch: [Triple; 4], distance_mm: f64) -> Option<[[Triple; 
     if !(1e-3..=1e4).contains(&distance_mm) {
         return None;
     }
-    let shift = V(quad_normal(patch)?) * (distance_mm / 1e3) as f32;
+    let shift = V(quad_normal(patch)?) * millimetres_to_metres(distance_mm) as f32;
     Some(patch.map(|p| [p, (V(p) + shift).0]))
 }
 

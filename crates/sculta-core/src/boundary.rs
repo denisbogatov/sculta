@@ -2849,6 +2849,32 @@ impl DirectedEdge {
 
 use crate::math::Vec3 as BoundaryPoint;
 
+/// Compare packed scalar channels in storage precision. For channels with
+/// a zero sentinel, an entirely blank reconstruction cannot attest nonzero data.
+pub fn packed_samples_agree(
+    actual: &[f32],
+    expected: &[f32],
+    absolute: f32,
+    relative: f32,
+    reject_blank: bool,
+) -> bool {
+    if actual.len() != expected.len()
+        || ![absolute, relative].iter().all(|v| v.is_finite() && *v >= 0.)
+    {
+        return false;
+    }
+    let mut present = false;
+    let mut required = false;
+    for (&a, &b) in actual.iter().zip(expected) {
+        if !a.is_finite() || !b.is_finite() || (a - b).abs() > absolute + relative * b.abs() {
+            return false;
+        }
+        present |= a != 0.;
+        required |= b != 0.;
+    }
+    !reject_blank || present || !required
+}
+
 /// Compare each quad's corner samples against its first directed triangle.
 /// Relative tolerance applies to the reference component, including its sign.
 pub fn flat_panel_samples(
