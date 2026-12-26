@@ -9620,6 +9620,249 @@ pub fn improved_diagonal(
     Ok(scores)
 }
 
+/// A face-local interpolation stencil. Indices address the original polygon,
+/// even when a shared position has different values on its two sides.
+pub struct CornerStencil {
+    pub offsets: [usize; 3],
+    pub coefficients: [f64; 3],
+}
+impl CornerStencil {
+    pub fn evaluate<const D: usize>(&self, field: &[[f32; D]]) -> [f32; D] {
+        mix_corner_values(self.coefficients, &self.offsets.map(|slot| field[slot]))
+            .map(|x| x as f32)
+    }
+}
+
+pub enum FaceCoverage {
+    Missing,
+    Conflict,
+    Exhausted,
+    Unique {
+        polygon: usize,
+        samples: Vec<CornerStencil>,
+        on_surface: bool,
+    },
+}
+
+/// Locate a child loop on a single source polygon. Use the triangulation of
+/// the original surface, but evaluate containment in the encoded positions.
+/// Reserved polygons still participate in ambiguity detection.
+///
+/// ```
+/// use sculta_core::{mesh::PolyMesh,math::Vec3,spatial::{FaceCoverage,ChartIndex}};
+/// let mut m=PolyMesh::new();
+/// m.verts=vec![Vec3::ZERO,Vec3::X,Vec3::Y];
+/// m.add_face(vec![0,1,2],0,None);
+/// let mut index=ChartIndex::new(&m,&m.verts,&[false],100,100).unwrap();
+/// let FaceCoverage::Unique{polygon,samples,..}=index.find(&m.verts,Vec3::Z) else {panic!()};
+/// assert_eq!(polygon,0);
+/// assert_eq!(samples[1].evaluate(&[[1.],[2.],[3.]]),[2.]);
+/// m.add_face(vec![0,1,2],0,None);
+/// let mut index=ChartIndex::new(&m,&m.verts,&[false,true],100,100).unwrap();
+/// assert!(matches!(index.find(&m.verts,Vec3::Z),FaceCoverage::Conflict));
+/// ```
+pub struct ChartIndex<'a> {
+    mesh: &'a PolyMesh,
+    encoded: &'a [Vec3],
+    reserved: &'a [bool],
+    aabbs: Vec<Aabb>,
+    bvh: Bvh4,
+    hits: Vec<u32>,
+    searches: usize,
+    credits: usize,
+}
+impl<'a> ChartIndex<'a> {
+    pub fn new(
+        mesh: &'a PolyMesh,
+        encoded: &'a [Vec3],
+        reserved: &'a [bool],
+        searches: usize,
+        credits: usize,
+    ) -> Result<Self, String> {
+        if encoded.len() != mesh.verts.len()
+            || reserved.len() != mesh.faces.len()
+            || reserved.is_empty()
+        {
+            return Err("incomplete chart index".into());
+        }
+        let mut aabbs = Vec::with_capacity(reserved.len());
+        for ring in &mesh.faces {
+            if ring.verts.len() < 3 || ring.verts.iter().any(|&v| v >= encoded.len()) {
+                return Err("invalid source loop".into());
+            }
+            aabbs.push(point_bounds(ring.verts.iter().map(|&v| encoded[v]))?);
+        }
+        let bvh = Bvh4::build(aabbs.len(), |i| aabbs[i], |i| aabbs[i].center());
+        Ok(Self {
+            mesh,
+            encoded,
+            reserved,
+            aabbs,
+            bvh,
+            hits: Vec::new(),
+            searches,
+            credits,
+        })
+    }
+
+    pub fn find(&mut self, query: &[Vec3], axis: Vec3) -> FaceCoverage {
+        use FaceCoverage::*;
+        if query.len() < 3 || !axis.is_finite() || axis.len_sq() == 0. {
+            return Missing;
+        }
+        let Ok(extent) = point_bounds(query.iter().copied()) else {
+            return Missing;
+        };
+        let radius =
+            extent.max.len().max(extent.min.len()).max(1e-6) * (2. * f64::from(f32::EPSILON));
+        let center = extent.center();
+        let Some(left) = self.searches.checked_sub(self.bvh.nodes.len()) else {
+            return Exhausted;
+        };
+        self.searches = left;
+        self.bvh.query_aabb(
+            &Aabb {
+                min: center,
+                max: center,
+            },
+            radius,
+            &mut self.hits,
+        );
+        let mut answer = Missing;
+        for &face in &self.hits {
+            let id = face as usize;
+            if self.credits == 0 {
+                return Exhausted;
+            }
+            self.credits -= 1;
+            let source = self.aabbs[id];
+            if (0..3).any(|k| {
+                source.min.to_array()[k] > extent.min.to_array()[k] + radius
+                    || source.max.to_array()[k] < extent.max.to_array()[k] - radius
+            }) {
+                continue;
+            }
+            let width = self.mesh.faces[id].verts.len();
+            let cost = width
+                .saturating_pow(if width <= 4 { 2 } else { 3 })
+                .saturating_add(width.saturating_mul(query.len()));
+            let Some(left) = self.credits.checked_sub(cost) else {
+                return Exhausted;
+            };
+            self.credits = left;
+            if let Some(samples) = self.cover(id, query, axis, radius) {
+                if self.reserved[id] || !matches!(answer, Missing) {
+                    return Conflict;
+                }
+                let on_surface = self.mesh.faces[id]
+                    .surface
+                    .and_then(|r| self.mesh.surfaces.get(r.id as usize))
+                    .is_some_and(|s| {
+                        query
+                            .iter()
+                            .all(|&p| s.signed_distance(p).abs() <= radius + 1e-6)
+                    });
+                answer = Unique {
+                    polygon: id,
+                    samples,
+                    on_surface,
+                };
+            }
+        }
+        answer
+    }
+
+    fn cover(
+        &self,
+        id: usize,
+        query: &[Vec3],
+        axis: Vec3,
+        radius: f64,
+    ) -> Option<Vec<CornerStencil>> {
+        use crate::boundary::PackingError;
+        let reference = self.mesh.face_normal(id);
+        if reference.dot(axis) <= 0. {
+            return None;
+        }
+        let indices = &self.mesh.faces[id].verts;
+        let mut nearest: Vec<Option<(f64, CornerStencil)>> =
+            (0..query.len()).map(|_| None).collect();
+        let mut contained = false;
+        for offsets in self.mesh.triangulate_face_corners(id) {
+            let t = offsets.map(|k| self.encoded[indices[k]]);
+            if (t[1] - t[0]).cross(t[2] - t[0]).dot(axis) <= 0. {
+                continue;
+            }
+            let mut entire = true;
+            for (record, &p) in nearest.iter_mut().zip(query) {
+                match closest_barycentric_on_tri(p, &t) {
+                    Some((error, coefficients))
+                        if error <= radius * radius
+                            && PackingError::on_plane(p, &t)
+                            && coefficients.iter().all(|v| v.is_finite()) =>
+                    {
+                        if record.as_ref().is_none_or(|(best, _)| error < *best) {
+                            *record = Some((
+                                error,
+                                CornerStencil {
+                                    offsets,
+                                    coefficients,
+                                },
+                            ));
+                        }
+                    }
+                    _ => entire = false,
+                }
+            }
+            contained |= entire;
+        }
+        let rows = nearest
+            .into_iter()
+            .map(|v| v.map(|(_, s)| s))
+            .collect::<Option<Vec<_>>>()?;
+        if !contained {
+            let original: Vec<_> = indices.iter().map(|&v| self.mesh.verts[v]).collect();
+            if !PackingError::convex_domain(&original, reference, radius) {
+                return None;
+            }
+        }
+        Some(rows)
+    }
+}
+
+/// Clamped interpolation in a triangle, optionally extending across the
+/// opposite edge into the complementary triangle of a parallelogram.
+/// Unlike unbounded affine fitting, a small overrun snaps to the boundary.
+///
+/// ```
+/// use sculta_core::{spatial::clamped_patch,math::Vec3};
+/// let basis=[Vec3::ZERO,Vec3::X,Vec3::Y];
+/// let sample=(Vec3::X+Vec3::Y)*0.75;
+/// assert_eq!(clamped_patch(sample,basis,false,2e-6),None);
+/// assert_eq!(clamped_patch(sample,basis,true,2e-6),Some([-0.5,0.75,0.75]));
+/// ```
+pub fn clamped_patch(point: Vec3, basis: [Vec3; 3], extend: bool, limit: f64) -> Option<[f64; 3]> {
+    if !limit.is_finite()
+        || limit < 0.
+        || !point.is_finite()
+        || !basis.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let sample = |domain| {
+        let (d, w) = closest_barycentric_on_tri(point, &domain)?;
+        (d <= limit * limit && w.iter().all(|x| x.is_finite())).then_some(w)
+    };
+    sample(basis).or_else(|| {
+        if !extend {
+            return None;
+        }
+        let [base, u, v] = basis;
+        let [far, left, right] = sample([u + (v - base), u, v])?;
+        Some([-far, left + far, right + far])
+    })
+}
+
 /// Orthogonal rulers from the unbounded line of an edge to four strip corners.
 /// The simple strip has no projected-sector exceptions.
 ///
