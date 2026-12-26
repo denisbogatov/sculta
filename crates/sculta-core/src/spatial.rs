@@ -7068,6 +7068,54 @@ pub fn feature_rim(
     Ok(count)
 }
 
+/// Measure directed face blocks in discovery order and rank ties by their seed order.
+pub fn feature_region_areas(
+    frames: &[[f64; 4]], members: &[u32], ends: &[u32], areas: &mut [f64],
+    order: &mut [u32], assigned: &mut [u32],
+) -> Result<f64, String> {
+    let n = frames.len();
+    if !(1..=4_000_000).contains(&n) || members.len() != n || assigned.len() != n
+        || ends.len() > n || ends.last() != Some(&(n as u32))
+        || areas.len() != ends.len() || order.len() != ends.len()
+    {
+        return Err("Invalid region area tables".into());
+    }
+    assigned.fill(u32::MAX);
+    let mut start = 0;
+    let mut total = 0.;
+    let mut values = Vec::new();
+    for (id, &end) in ends.iter().enumerate() {
+        let end = end as usize;
+        if end <= start || end > n {
+            return Err("Invalid region area interval".into());
+        }
+        values.clear();
+        for &face in &members[start..end] {
+            let i = face as usize;
+            if i >= n || assigned[i] != u32::MAX {
+                return Err("Invalid region face assignment".into());
+            }
+            assigned[i] = id as u32;
+            let measure = frames[i][3];
+            if !measure.is_finite() || measure < 0. {
+                return Err("Invalid face area".into());
+            }
+            values.push(measure);
+        }
+        areas[id] = edge_mass(&values) * 0.5;
+        total += areas[id];
+        order[id] = id as u32;
+        start = end;
+    }
+    if !total.is_finite() {
+        return Err("Unrepresentable surface area".into());
+    }
+    order.sort_unstable_by(|&a, &b| {
+        areas[b as usize].total_cmp(&areas[a as usize]).then(a.cmp(&b))
+    });
+    Ok(total)
+}
+
 /// Traverse soft neighbors breadth-first against each seed's original normal.
 pub fn feature_regions(
     edges: &[[u32; 4]], classes: &[u8], parts: &[u32], frames: &[[f64; 4]],
@@ -14795,6 +14843,36 @@ impl ComparisonGrid {
             && self.step.iter().all(|&s| s.is_finite() && s > 0.0)
             && self.origin.iter().all(|v| v.is_finite())
             && self.tolerance.is_finite() && self.tolerance >= 0.0
+    }
+
+    /// Each [cell, vertex count] contributes a polygon once. The last row
+    /// holds totals. Columns are reference, candidate and signed difference.
+    pub fn triangle_costs(
+        cells: usize,
+        reference: &[[i64; 2]],
+        candidate: &[[i64; 2]],
+    ) -> Result<Vec<[i64; 3]>, String> {
+        if !(1..=64 * 64 * 64).contains(&cells) {
+            return Err("Invalid comparison cell count".into());
+        }
+        let mut rows = vec![[0_i64; 3]; cells + 1];
+        for (column, faces) in [reference, candidate].into_iter().enumerate() {
+            for &[index, vertices] in faces {
+                if !(0..cells as i64).contains(&index) || vertices < 3 {
+                    return Err("Invalid polygon cost".into());
+                }
+                let cost = vertices - 2;
+                rows[cells][column] = rows[cells][column]
+                    .checked_add(cost)
+                    .ok_or("Triangle count overflow")?;
+                // Each cell is bounded by the checked running total.
+                rows[index as usize][column] += cost;
+            }
+        }
+        for row in &mut rows {
+            row[2] = row[0] - row[1];
+        }
+        Ok(rows)
     }
 
     /// Enumerate cells in the same row-major order as classify. Detail
