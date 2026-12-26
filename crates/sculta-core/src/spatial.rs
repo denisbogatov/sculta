@@ -4078,6 +4078,128 @@ pub fn check_mount(
     Ok(())
 }
 
+/// Scale about the current bounds center or translate a metric selection.
+/// Coordinates use metres and the same closed box test as region_mask.
+/// Returns source point IDs in their original order together with all positions.
+///
+/// ```
+/// use sculta_core::{spatial::metric_edit,math::Vec3};
+/// let v=[Vec3::ZERO,Vec3::X,Vec3::Y];
+/// let (ids,moved)=metric_edit(&v,Vec3::new(1.,1.,1.),Vec3::Z,
+///     Some([Vec3::ZERO,Vec3::X]),1e-7,1e4).unwrap();
+/// assert_eq!(ids,[0,1]);
+/// assert_eq!(moved,[Vec3::Z,Vec3::X+Vec3::Z,Vec3::Y]);
+/// ```
+pub fn metric_edit(
+    points: &[Vec3],
+    scale: Vec3,
+    shift: Vec3,
+    region: Option<[Vec3; 2]>,
+    margin: f64,
+    limit: f64,
+) -> Result<(Vec<usize>, Vec<Vec3>), String> {
+    if points.is_empty() || !shift.is_finite() || !(limit.is_finite() && limit > 0.) {
+        return Err("invalid metric edit".into());
+    }
+    let mut ids = Vec::new();
+    let mut moved = if let Some([min, max]) = region {
+        if scale != Vec3::new(1., 1., 1.) {
+            return Err("selection expects a translation".into());
+        }
+        let mask = region_mask(points, &[Aabb { min, max }], margin)?;
+        ids.extend(
+            mask.iter()
+                .enumerate()
+                .filter_map(|(i, &hit)| hit.then_some(i)),
+        );
+        if ids.is_empty() {
+            return Err("no vertices in the requested region".into());
+        }
+        points.to_vec()
+    } else {
+        ids.extend(0..points.len());
+        let mut mesh = crate::mesh::PolyMesh::new();
+        mesh.verts = points.to_vec();
+        mesh.bounds_positions(Vec3::ZERO, scale, Vec3::ZERO)?
+    };
+    for &id in &ids {
+        moved[id] += shift
+    }
+    if moved
+        .iter()
+        .any(|p| !p.is_finite() || p.to_array().iter().any(|x| x.abs() > limit))
+    {
+        return Err("edit exceeds coordinate range".into());
+    }
+    Ok((ids, moved))
+}
+
+/// A replacement expressed about its own bounds center, with size and
+/// center displacement relative to the original axis extents.
+pub struct RelativeCage {
+    pub scale: [f64; 3],
+    pub offset: [f64; 3],
+    pub sections: Vec<[f64; 3]>,
+}
+
+impl RelativeCage {
+    /// Recover a replacement frame without requiring a topology match.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::RelativeCage,math::Vec3};
+    /// let a=[Vec3::ZERO,Vec3::new(1.,1.,1.)];
+    /// let b=[Vec3::Y,Vec3::new(2.,2.,1.),Vec3::new(1.,1.,0.5)];
+    /// let frame=RelativeCage::fit(&a,&b).unwrap();
+    /// assert_eq!(frame.replay(&a).unwrap(),b);
+    /// ```
+    pub fn fit(before: &[Vec3], after: &[Vec3]) -> Result<Self, String> {
+        let a = Envelope::measure(before.iter().copied())?;
+        let b = Envelope::measure(after.iter().copied())?;
+        if a.shortest.min(b.shortest) < 1e-6 {
+            return Err("Replacement requires two solid parts".into());
+        }
+        let relative =
+            |v: Vec3, size: Vec3| std::array::from_fn(|i| v.to_array()[i] / size.to_array()[i]);
+        Ok(Self {
+            scale: relative(b.size, a.size),
+            offset: relative(b.center - a.center, a.size),
+            sections: after
+                .iter()
+                .map(|&v| relative(v - b.center, b.size).map(|x| (x * 1e9).round_ties_even() / 1e9))
+                .collect(),
+        })
+    }
+    pub fn replay(&self, target: &[Vec3]) -> Result<Vec<Vec3>, String> {
+        let a = Envelope::measure(target.iter().copied())?;
+        if a.shortest < 1e-6 {
+            return Err("Select a solid part to replace".into());
+        }
+        let relative =
+            |v: [f64; 3]| Vec3::from_array(std::array::from_fn(|i| v[i] * a.size.to_array()[i]));
+        Self::place(
+            &self.sections,
+            relative(self.scale),
+            a.center + relative(self.offset),
+        )
+    }
+    pub fn place(sections: &[[f64; 3]], size: Vec3, center: Vec3) -> Result<Vec<Vec3>, String> {
+        if sections.is_empty() || !size.is_finite() || size.to_array().iter().any(|&v| v <= 0.) {
+            return Err("invalid section dimensions".into());
+        }
+        sections
+            .iter()
+            .map(|s| {
+                let p =
+                    center + Vec3::from_array(std::array::from_fn(|i| size.to_array()[i] * s[i]));
+                if !p.is_finite() {
+                    return Err("invalid section point".into());
+                }
+                Ok(p)
+            })
+            .collect()
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
