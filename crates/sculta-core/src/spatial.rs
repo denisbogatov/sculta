@@ -10444,6 +10444,195 @@ fn strip_axis([a, b]: [Vec3; 2]) -> Result<Vec3, String> {
     Ok(ray / len)
 }
 
+/// Directed source corners retained when exactly one two-sided edge
+/// disappears and no polygons are deleted. The endpoint order is known
+/// for a directed collapse. A station dissolve instead supplies the two
+/// incident corners it removed.
+pub struct ContractedCorners {
+    pub donors: Vec<usize>,
+    pub removed: [usize; 2],
+    pub source: usize,
+    pub original_ids: Vec<usize>,
+    pub compact_ids: Vec<usize>,
+    pub ordered_faces: Vec<Vec<usize>>,
+    pub unchanged: Vec<usize>,
+    pub span: Option<[usize; 2]>,
+}
+
+impl ContractedCorners {
+    pub fn inspect(
+        before: &PolyMesh,
+        after: &PolyMesh,
+        vertices: &[usize],
+        [source, target]: [usize; 2],
+        removed: [(usize, usize); 2],
+        midpoint: bool,
+    ) -> Result<Self, String> {
+        let n = before.verts.len();
+        if source >= n
+            || target >= n
+            || source == target
+            || vertices.len() != n
+            || after.verts.len() + 1 != n
+            || vertices[source] != vertices[target]
+            || before.faces.len() != after.faces.len()
+            || removed[0].0 >= removed[1].0
+            || removed[1].0 >= before.faces.len()
+        {
+            return Err("Invalid contracted edge layout".into());
+        }
+        for (i, &v) in before.verts.iter().enumerate() {
+            if i == source {
+                continue;
+            }
+            let expected = if i == target && midpoint {
+                before.verts[source] * 0.5 + v * 0.5
+            } else {
+                v
+            };
+            let index = i - usize::from(i > source);
+            if vertices[i] != index || !expected.is_finite() || after.verts[index] != expected {
+                return Err("Contraction changed vertex order or placement".into());
+            }
+        }
+        let mut order = vec![usize::MAX; n - 1];
+        let mut ordered_faces = Vec::with_capacity(after.faces.len());
+        let mut coordinates = Vec::with_capacity(n - 1);
+        let mut unchanged = Vec::new();
+        let mut adjacent = std::collections::BTreeSet::new();
+        let mut donors = Vec::new();
+        let mut skipped = [0; 2];
+        let mut offset = 0;
+        for (i, (a, b)) in before.faces.iter().zip(&after.faces).enumerate() {
+            if a.verts.len() < 3 {
+                return Err("Missing input boundary".into());
+            }
+            if let Some(k) = a.verts.iter().position(|&id| id == source) {
+                let size = a.verts.len();
+                adjacent.insert(a.verts[(k + size - 1) % size]);
+                adjacent.insert(a.verts[(k + 1) % size]);
+            } else {
+                unchanged.push(i);
+            }
+            ordered_faces.push(
+                b.verts
+                    .iter()
+                    .map(|&id| {
+                        crate::quad_ring::first_use(id, &after.verts, &mut order, &mut coordinates)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            let start = donors.len();
+            let cut = removed.iter().position(|&(face, _)| face == i);
+            if let Some(slot) = cut {
+                if a.verts.get(removed[slot].1) != Some(&source) || !a.verts.contains(&target) {
+                    return Err("Contraction lost its directed source corner".into());
+                }
+            }
+            for (k, &v) in a.verts.iter().enumerate() {
+                if let Some(slot) = cut.filter(|&slot| removed[slot].1 == k) {
+                    skipped[slot] = offset + k;
+                    continue;
+                }
+                if v >= n || b.verts.get(donors.len() - start) != Some(&vertices[v]) {
+                    return Err("Contraction changed the directed boundary".into());
+                }
+                donors.push(offset + k);
+            }
+            if b.verts.len() < 3 || donors.len() - start != b.verts.len() {
+                return Err("Contraction changed the polygon size".into());
+            }
+            offset += a.verts.len();
+        }
+        if order.contains(&usize::MAX)
+            || adjacent.iter().any(|&v| v >= n || v == source)
+            || !adjacent.contains(&target)
+        {
+            return Err("Invalid contracted vertex neighborhood".into());
+        }
+        let mut compact_ids = vec![0; n - 1];
+        for (i, &j) in order.iter().enumerate() {
+            compact_ids[j] = i;
+        }
+        let original_ids = compact_ids
+            .iter()
+            .map(|&i| i + usize::from(i >= source))
+            .collect();
+        let span = if adjacent.len() == 2 {
+            let mut ids = adjacent.into_iter().map(|i| order[vertices[i]]);
+            let (x, y) = (ids.next().unwrap(), ids.next().unwrap());
+            Some([x.min(y), x.max(y)])
+        } else {
+            None
+        };
+        Ok(Self {
+            donors,
+            removed: skipped,
+            source,
+            original_ids,
+            compact_ids,
+            ordered_faces,
+            unchanged,
+            span,
+        })
+    }
+}
+
+/// Validate every retained corner against its individual donors. For a
+/// removed station compare both immediate neighbors on that face only.
+pub fn check_retained_directions(
+    sizes: &[usize],
+    before: &[[f64; 3]],
+    after: &[[f64; 3]],
+    donors: &[Vec<usize>],
+    removed: &[usize],
+    tolerance: f64,
+) -> Result<(), String> {
+    if !(0.0..1.).contains(&tolerance)
+        || sizes.is_empty()
+        || after.len() != donors.len()
+        || donors.is_empty()
+        || before.iter().any(|&v| {
+            let len = Vec3::from_array(v).len();
+            !len.is_finite() || (len - 1.).abs() > tolerance
+        })
+    {
+        return Err("Invalid source directions".into());
+    }
+    let agrees =
+        |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tolerance);
+    for (row, new) in donors.iter().zip(after) {
+        if row.is_empty()
+            || !row
+                .iter()
+                .all(|&id| before.get(id).is_some_and(|v| agrees(v, new)))
+        {
+            return Err("Retained corner direction changed".into());
+        }
+    }
+    let mut at = 0;
+    let mut cuts = removed.iter().copied().peekable();
+    for &size in sizes {
+        if size < 3 || size > before.len() - at {
+            return Err("Invalid direction layout".into());
+        }
+        let ring = &before[at..at + size];
+        while let Some(i) = cuts.next_if(|&i| i < at + size) {
+            let k = i.checked_sub(at).ok_or("Removed corners out of order")?;
+            if !agrees(&ring[k], &ring[(k + size - 1) % size])
+                || !agrees(&ring[k], &ring[(k + 1) % size])
+            {
+                return Err("Removed corner carries a distinct direction".into());
+            }
+        }
+        at += size;
+    }
+    if at != before.len() || cuts.next().is_some() {
+        return Err("Incomplete direction layout".into());
+    }
+    Ok(())
+}
+
 /// Measurements of a four-corner strip on a packed edge. Both endpoints
 /// and all corners use the same coordinate system. Distances are to the
 /// infinite axis, not clamped to the source segment.

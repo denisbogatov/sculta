@@ -2786,6 +2786,17 @@ impl PolyMesh {
         edge: [usize; 2],
         distance: f64,
     ) -> Result<(Self, Vec<usize>), String> {
+        self.dissolve_short_edge_with_corners(edge, distance)
+            .map(|(mesh, map, _)| (mesh, map))
+    }
+
+    /// Like dissolve_short_edge, with ordered origins for all surviving
+    /// corners and compact point indices in polygon encounter order.
+    pub fn dissolve_short_edge_with_corners(
+        &self,
+        edge: [usize; 2],
+        distance: f64,
+    ) -> Result<(Self, Vec<usize>, crate::spatial::ContractedCorners), String> {
         use crate::quad_ring::interpolate;
 
         let [a, b] = edge;
@@ -2817,7 +2828,8 @@ impl PolyMesh {
         }
         let mut out = self.clone();
         let mut span = None;
-        for face in &mut out.faces {
+        let mut removed = Vec::new();
+        for (row, face) in out.faces.iter_mut().enumerate() {
             let Some(i) = face.verts.iter().position(|&v| v == mid) else {
                 continue;
             };
@@ -2871,6 +2883,7 @@ impl PolyMesh {
             }
             remove(&mut face.uvs, size, i, j, k, t)?;
             remove(&mut face.colors, size, i, j, k, t)?;
+            removed.push((row, i));
             face.verts.remove(i);
         }
         let mut map = out
@@ -2885,7 +2898,11 @@ impl PolyMesh {
         {
             return Err("dissolve: invalid surface topology".into());
         }
-        Ok((out, map))
+        let cuts = removed.try_into().map_err(|_| "Expected two incident corners")?;
+        let origins = crate::spatial::ContractedCorners::inspect(
+            self, &out, &map, [mid, near], cuts, false,
+        )?;
+        Ok((out, map, origins))
     }
 
     /// Weld only selected vertices and return (mesh, old-to-new vertex indices).
