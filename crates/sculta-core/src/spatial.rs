@@ -1922,6 +1922,137 @@ impl SupportSpread {
     }
 }
 
+/// Face labels sampled on a regular grid, with negative labels for background.
+pub struct FaceSamples<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub samples_per_pixel: usize,
+    pub labels: &'a [i32],
+}
+
+impl FaceSamples<'_> {
+    /// Return each owner and vertex once if that vertex has an incident face
+    /// winning within one pixel of its projection. Keep shared vertices for
+    /// every visible owner. Positions are millimetres rounded to nanometres.
+    pub fn incident_vertices(
+        &self,
+        metres: &[[f64; 3]],
+        projected: &[[f64; 3]],
+        sizes: &[u32],
+        indices: &[u32],
+        owners: &[u32],
+    ) -> Result<Vec<([u32; 2], [f64; 3])>, String> {
+        if self.width.checked_mul(self.height) != Some(self.labels.len())
+            || self.labels.is_empty() || self.samples_per_pixel == 0
+            || metres.len() != projected.len() || sizes.len() != owners.len()
+            || sizes.len() > i32::MAX as usize
+        {
+            return Err("Invalid face sample grid or vertex binding".into());
+        }
+        let radius = self.samples_per_pixel as f64;
+        let mut pairs = Vec::new();
+        let mut rest = indices;
+        for (face, (&count, &owner)) in sizes.iter().zip(owners).enumerate() {
+            if count < 3 || count as usize > rest.len() {
+                return Err("Incomplete polygon indices".into());
+            }
+            let (ring, tail) = rest.split_at(count as usize);
+            rest = tail;
+            for &id in ring {
+                let &[x, y, _] = projected.get(id as usize).ok_or("Unknown vertex")?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("Nonfinite projection".into());
+                }
+                let span = |position: f64, limit: usize| {
+                    let center = (position * radius).floor();
+                    ((center - radius) as usize).min(limit)..((center + radius) as usize).min(limit)
+                };
+                let columns = span(x, self.width);
+                if span(y, self.height).any(|row| {
+                    let start = row * self.width;
+                    self.labels[start + columns.start..start + columns.end].contains(&(face as i32))
+                }) {
+                    pairs.push([owner, id]);
+                }
+            }
+        }
+        if !rest.is_empty() {
+            return Err("Unclaimed polygon indices".into());
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs.into_iter().map(|pair| {
+            let at = Vec3::from_array(metres[pair[1] as usize]) * 1000.;
+            let mm = grid_cell(at, 1e6)?.to_array().map(|v| v / 1e6);
+            Ok((pair, mm))
+        }).collect()
+    }
+}
+
+/// A finite decimal coordinate as sign, most-significant digit first, and
+/// a base-ten exponent. Keeping the original digits avoids cancellation
+/// errors when combining independently recorded placements.
+pub struct DecimalCoordinate(pub bool, pub Vec<u8>, pub i32);
+
+impl DecimalCoordinate {
+    /// Add in decimal, round ties to even at the requested precision and
+    /// convert to binary64 only once. The limit is an inclusive power of ten.
+    pub fn translated(&self, delta: &Self, precision: usize, limit_power: i32) -> Result<f64, String> {
+        if !(1..=34).contains(&precision) || !(-308..=308).contains(&limit_power) {
+            return Err("Invalid coordinate precision or range".into());
+        }
+        for Self(_, digits, power) in [self, delta] {
+            if digits.is_empty() || digits.len() > 512 || digits.iter().any(|&v| v > 9)
+                || !(-1024..=1024).contains(power)
+            {
+                return Err("Invalid decimal coordinate".into());
+            }
+        }
+        // Both exponents must be bounded before sizing the first digit column.
+        let exponent = self.2.min(delta.2);
+        let mut sum = Vec::<i16>::new();
+        for Self(negative, digits, power) in [self, delta] {
+            let start = (*power - exponent) as usize;
+            sum.resize(sum.len().max(start + digits.len()), 0);
+            for (out, &digit) in sum[start..].iter_mut().zip(digits.iter().rev()) {
+                *out += if *negative { -(digit as i16) } else { digit as i16 };
+            }
+        }
+        // Opposite signs leave each column in -9..=9. The highest nonzero
+        // column therefore determines the sign before carrying or borrowing.
+        let Some(&high) = sum.iter().rev().find(|&&d| d != 0) else {
+            return Ok(if self.0 && delta.0 { -0. } else { 0. });
+        };
+        let mut carry = 0;
+        for column in &mut sum {
+            let digit = *column * high.signum() + carry;
+            *column = digit.rem_euclid(10);
+            carry = digit.div_euclid(10);
+        }
+        if carry > 0 {
+            sum.push(carry);
+        }
+        while sum.last() == Some(&0) {
+            sum.pop();
+        }
+        let skipped = sum.len().saturating_sub(precision);
+        let mut coefficient = sum[skipped..].iter().rev().fold(0u128, |n, &d| n * 10 + d as u128);
+        if skipped > 0 {
+            let next = sum[skipped - 1];
+            if next > 5 || (next == 5 && (coefficient % 2 == 1 || sum[..skipped - 1].iter().any(|&d| d != 0))) {
+                coefficient += 1;
+            }
+        }
+        let power = exponent + skipped as i32;
+        let gap = limit_power - power;
+        if gap < 0 || (gap <= 34 && coefficient > 10u128.pow(gap as u32)) {
+            return Err("Translation exceeds the coordinate range".into());
+        }
+        let sign = if high < 0 { "-" } else { "" };
+        format!("{sign}{coefficient}e{power}").parse().map_err(|_| "Invalid translated coordinate".into())
+    }
+}
+
 /// Convert contiguous metric measurements without changing their order.
 /// Squared metres are for comparisons against squared spatial query distances.
 #[derive(Clone, Copy)]
@@ -2062,6 +2193,22 @@ pub struct SurfaceOrder {
 }
 
 impl SurfaceOrder {
+    /// Preserve signed zero and the first minimum in directed rings when
+    /// comparing coordinates rounded to six decimal places in metres.
+    pub fn rounded_rings(
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+    ) -> Result<(Vec<[f64; 3]>, Vec<Vec<usize>>), String> {
+        let rounded = points.iter().map(|&point| {
+            let cell = grid_cell(point, 1e6)?;
+            Ok(cell.to_array().map(|x| x / 1e6))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let positions: Vec<_> = rounded.iter().copied().map(Vec3::from_array).collect();
+        let mut rows = Self::measure(&positions, faces, false)?;
+        let rings = rows.order.into_iter().map(|i| std::mem::take(&mut rows.rings[i])).collect();
+        Ok((rounded, rings))
+    }
+
     pub fn measure(points: &[Vec3], faces: &[Vec<usize>], solids: bool) -> Result<Self, String> {
         let grid = SurfaceCells::measure(points, faces)?;
         let mut rings = faces.to_vec();
@@ -2288,11 +2435,7 @@ impl WitnessFit {
                 return Err("invalid camera distance".into());
             }
             if distance < minimum || near.is_some() {
-                let depth = near.unwrap_or_else(|| 0.01_f64.min(distance * 0.05));
-                if depth >= distance {
-                    return Err(Self::NEAR_ERROR.into());
-                }
-                fit.near = Some(depth);
+                fit.near = Some(Self::clip_depth(distance, near)?);
             }
             fit.inverse_distance = distance.recip();
             fit.scale = size / (2. * t * distance);
@@ -2301,6 +2444,164 @@ impl WitnessFit {
             return Err("invalid camera fit".into());
         }
         Ok(fit)
+    }
+}
+
+impl WitnessFit {
+    /// Depth measured from the eye. A clipped view must still reach the target.
+    pub fn clip_depth(distance: f64, near: Option<f64>) -> Result<f64, String> {
+        let depth = near.unwrap_or_else(|| 0.01_f64.min(distance * 0.05));
+        if !distance.is_finite() || !depth.is_finite() || depth <= 0. || depth >= distance {
+            return Err(Self::NEAR_ERROR.into());
+        }
+        Ok(depth)
+    }
+
+    /// Aim at an explicit target or look opposite a supplied view axis.
+    pub fn from_eye(
+        eye: Vec3,
+        aim: Vec3,
+        axis: bool,
+        size: f64,
+        fov: f64,
+        near: Option<f64>,
+    ) -> Result<(Self, [[f64; 3]; 3]), String> {
+        let center = if axis { eye - aim } else { aim };
+        let direction = center - eye;
+        let distance = direction.len();
+        if !distance.is_finite() || distance < 1e-5 {
+            return Err("Move the target away from the eye".into());
+        }
+        let forward = direction / distance;
+        let up = if forward.y.abs() < 0.999999 { Vec3::Y } else { Vec3::Z };
+        let right = forward.cross(up).normalized();
+        let axes = [right, right.cross(forward), forward].map(Vec3::to_array);
+        let scale = size / (2. * distance * (fov.to_radians() / 2.).tan());
+        if !(0. < fov && fov < 180.) || !scale.is_finite() || scale <= 0. {
+            return Err("invalid camera parameters".into());
+        }
+        Ok((Self {
+            center, inverse_distance: distance.recip(), scale,
+            near: Some(Self::clip_depth(distance, near)?),
+        }, axes))
+    }
+}
+
+/// Visibility of input points in a square view, before any rasterization.
+pub struct WitnessVisibility {
+    pub horizontal: Vec3,
+    pub near: Option<f64>,
+    pub cropped: bool,
+    pub clipped: usize,
+}
+
+impl WitnessFit {
+    pub const SECTION_ERROR: &'static str = "Section plane behind the eye";
+
+    pub fn visibility(
+        &self,
+        points: &[[f64; 3]],
+        axes: [[f64; 3]; 3],
+        origin: [f64; 2],
+        tile: f64,
+        section_mm: Option<f64>,
+        flip: bool,
+    ) -> Result<WitnessVisibility, String> {
+        let inverse = self.inverse_distance;
+        if !self.center.is_finite() || !inverse.is_finite() || inverse < 0.
+            || !self.scale.is_finite() || self.scale <= 0. || !tile.is_finite() || tile <= 0.
+            || axes.iter().flatten().chain(&origin).any(|x| !x.is_finite())
+        {
+            return Err("invalid camera parameters".into());
+        }
+        let [right, up, forward] = axes.map(Vec3::from_array);
+        let horizontal = if flip { right * -1. } else { right };
+        let near = match section_mm {
+            Some(offset) => Some(inverse.recip() + offset / 1000.),
+            None => self.near,
+        };
+        if near.is_some_and(|v| !v.is_finite() || v <= 0. || inverse == 0.) {
+            return Err(Self::SECTION_ERROR.into());
+        }
+        let min_w = near.map_or(0.12, |depth| depth * inverse * (1. - 1e-8));
+        let mut cropped = false;
+        let mut clipped = 0;
+        for &point in points {
+            let p = Vec3::from_array(point) - self.center;
+            let z = p.dot(forward);
+            if !p.is_finite() || !z.is_finite() {
+                return Err("invalid view point".into());
+            }
+            if near.is_some_and(|depth| z + inverse.recip() < depth) {
+                clipped += 1;
+                continue;
+            }
+            let w = 1. + inverse * z;
+            let x = p.dot(horizontal) / w * self.scale + origin[0];
+            let y = p.dot(up) / w * -self.scale + origin[1];
+            if w < min_w || w <= 0. || !w.is_finite() || !x.is_finite() || !y.is_finite() {
+                return Err("Geometry too close to the camera".into());
+            }
+            cropped |= x < 0. || x > tile || y < 0. || y > tile;
+        }
+        Ok(WitnessVisibility { horizontal, near, cropped: cropped || clipped > 0, clipped })
+    }
+}
+
+/// Back-project sparse winning samples of a two-times supersampled view.
+/// Rows are raster x, y and interpolated depth. Output is XYZ millimetres
+/// followed by the corresponding integer pixel in the displayed crop.
+pub struct WitnessSampling {
+    pub axes: [[f64; 3]; 3],
+    pub center: Vec3,
+    pub size: f64,
+    pub span: f64,
+    pub crop: [f64; 2],
+    /// Inverse distance, scale, principal point, raster origin and window width.
+    pub camera: Option<[f64; 7]>,
+}
+
+impl WitnessSampling {
+    pub fn unproject(&self, samples: &[[f64; 3]], out: &mut [[f64; 5]]) -> Result<(), String> {
+        if samples.len() != out.len() || !self.center.is_finite()
+            || self.axes.iter().flatten().chain(&self.crop).any(|x| !x.is_finite())
+            || !self.size.is_finite() || self.size <= 0. || !self.span.is_finite() || self.span <= 0.
+            || self.camera.is_some_and(|p| p.iter().any(|v| !v.is_finite())
+                || p[0] < 0. || p[1] <= 0. || p[6] <= 0.)
+        {
+            return Err("invalid sample view".into());
+        }
+        let [right, up, forward] = self.axes.map(Vec3::from_array);
+        let n = 2. * self.size;
+        let scale = 0.92 * self.size / self.span;
+        for (&[x, y, depth], result) in samples.iter().zip(out) {
+            if x < 0. || x >= n || y < 0. || y >= n || x.fract() != 0. || y.fract() != 0.
+                || !depth.is_finite()
+            {
+                return Err("invalid raster sample".into());
+            }
+            let (u, v, z) = if let Some([inverse, zoom, cx, cy, ox, oy, side]) = self.camera {
+                let d = depth / (zoom * n / side);
+                let w = 1. - inverse * d;
+                if w <= 0. {
+                    return Err("sample beyond projection".into());
+                }
+                let z = d / w;
+                let step = (1. + inverse * z) / zoom;
+                (((x + 0.5) * side / n + ox - cx) * step,
+                 -((y + 0.5) * side / n + oy - cy) * step, z)
+            } else {
+                ((x + 0.5 - self.size) / (2. * scale), -(y + 0.5 - self.size) / (2. * scale),
+                 depth * (self.span / (0.92 * n)))
+            };
+            let world = (self.center + (right * u + up * v + forward * z)) * 1000.;
+            if !world.is_finite() {
+                return Err("invalid sample position".into());
+            }
+            *result = [world.x, world.y, world.z,
+                       (x / 2.).floor() - self.crop[0], (y / 2.).floor() - self.crop[1]];
+        }
+        Ok(())
     }
 }
 

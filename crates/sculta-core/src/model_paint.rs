@@ -935,6 +935,13 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         }
         let verts: Vec<_> = f.vertices.iter().map(|&v| v as usize).collect();
         mesh.faces.push(crate::Face::new(verts, fi as u64, 0));
+    }
+    // SurfaceRays breaks exact distance ties by triangle order. A locked
+    // surface must win a shared edge even when its polygon ID comes later.
+    // Keep mesh and corner addresses in their original order.
+    let panels = input.faces.iter().enumerate();
+    let protected = panels.clone().filter(|(_, f)| !f.writable);
+    for (fi, f) in protected.chain(panels.filter(|(_, f)| f.writable)) {
         if atlas_face.is_some_and(|id| id != f.id) {
             continue;
         }
@@ -956,6 +963,7 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     }
     let rays = SurfaceRays::new(triangles.iter().copied())?;
     let mut picks = Vec::new();
+    let adjacency = std::cell::OnceCell::new();
     for ray in input.rays {
         let dir = Vec3::from_array(ray.direction);
         let hit = rays
@@ -981,6 +989,28 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         let mut weights = vec![0.; input.faces[polygon].vertices.len()];
         for (c, w) in indices.into_iter().zip(bary) {
             weights[c] = w;
+        }
+        // An internal triangulation diagonal still has one polygon owner.
+        // On a shared polygon edge, require a face-qualified atlas pick or
+        // samples inside both panels so crossing() can resolve the seam.
+        if atlas_face.is_none() {
+            let ring = &mesh.faces[polygon].verts;
+            for i in 0..ring.len() {
+                let j = (i + 1) % ring.len();
+                if (weights[i] + weights[j] - 1.).abs() < 1e-10 {
+                    let edge = crate::mesh::edge_key(ring[i], ring[j]);
+                    let sides = adjacency.get_or_init(|| mesh.build_adjacency());
+                    if sides
+                        .edge_faces
+                        .get(&edge)
+                        .is_some_and(|faces| faces.len() > 1)
+                    {
+                        return Err(
+                            "Shared edge hit. Pick inside the panel or name the atlas face".into(),
+                        );
+                    }
+                }
+            }
         }
         picks.push(Pick {
             polygon,

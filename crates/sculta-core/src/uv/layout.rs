@@ -54,6 +54,102 @@ pub enum SampleAddress {
     Center([u32; 2]),
 }
 
+/// Geometry for the caller's existing convexity and intersection checks.
+/// A panel may be concave as a whole; validate its individual faces.
+pub enum CapGeometry {
+    Outline(PolyMesh),
+    Panel(PolyMesh, Vec<crate::math::Vec3>),
+}
+
+impl Atlas {
+    /// Build a small planar patch with one UV sample per mesh point. The
+    /// cap loop runs opposite to the patch and must contain every vertex.
+    pub fn cap_geometry(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        chart: usize,
+        panels: bool,
+    ) -> Result<CapGeometry, String> {
+        use crate::math::Vec3;
+        use smallvec::SmallVec;
+        let group = self.groups.get(chart).ok_or("unknown UV cap")?;
+        if group.len() > 3
+            || seams.len() != uv.len()
+            || self.rings.last().map(|r| r.end) != Some(uv.len())
+        {
+            return Err("expected a UV cap of up to three faces".into());
+        }
+        let mut patch = PolyMesh::new();
+        let mut indices = HashMap::new();
+        let mut normals = Vec::new();
+        let mut marked = Vec::new();
+        for &face in group {
+            let ring = &mesh.faces.get(face).ok_or("unknown cap face")?.verts;
+            let range = self.rings[face].clone();
+            if ring.len() != range.len() {
+                return Err("invalid cap ring".into());
+            }
+            let mut ids = SmallVec::<[usize; 4]>::new();
+            for (&point, k) in ring.iter().zip(range.clone()) {
+                let p = Vec3::new(f64::from(uv[k][0]), f64::from(uv[k][1]), 0.);
+                let local = *indices.entry(point).or_insert_with(|| patch.add_vert(p));
+                if patch.verts[local] != p {
+                    return Err(format!("UV slit at cap point {point}"));
+                }
+                ids.push(local);
+            }
+            for (j, k) in range.enumerate() {
+                if seams[k] {
+                    marked.push(crate::mesh::edge_key(ids[j], ids[(j + 1) % ids.len()]))
+                }
+            }
+            let local = patch.add_face(ids, 0, None);
+            let normal = patch.face_normal(local);
+            if normal.z <= 0. {
+                return Err(format!("inverted UV cap polygon {face}"));
+            }
+            normals.push(normal);
+        }
+        let adj = patch.build_adjacency();
+        if marked.iter().any(|e| adj.edge_faces[e].len() > 1) {
+            return Err("internal seam in UV cap".into());
+        }
+        let mut loops = adj.cap_loops()?;
+        if loops.len() != 1
+            || loops[0].vertices.len() != indices.len()
+            || indices.len() + group.len() != adj.edge_faces.len() + 1
+        {
+            return Err(format!(
+                "expected a disk without interior vertices at chart {chart}"
+            ));
+        }
+        let mut perimeter = loops.remove(0).vertices;
+        perimeter[1..].reverse();
+        let mut outline = PolyMesh::new();
+        for i in perimeter {
+            outline.add_vert(patch.verts[i]);
+        }
+        outline.add_face(
+            (0..indices.len()).collect::<SmallVec<[usize; 4]>>(),
+            0,
+            None,
+        );
+        let area = self.area[chart];
+        if outline.face_normal(0).z <= 0. || (outline.face_area(0) - area).abs() > area * 1e-5 {
+            return Err(format!(
+                "UV patch does not tile the boundary of chart {chart}"
+            ));
+        }
+        if panels && group.len() > 1 {
+            Ok(CapGeometry::Panel(patch, normals))
+        } else {
+            Ok(CapGeometry::Outline(outline))
+        }
+    }
+}
+
 /// Density in pixels per model unit. Whole-atlas rescaling preserves
 /// placement relative to the origin instead of re-centering each chart.
 pub enum DensityGoal<'a> {
@@ -88,6 +184,7 @@ fn polygon_measure(ring: &[[f32; 2]], temp: &mut Vec<(f64, f64)>) -> f64 {
 /// Chart indices are local to this measurement. Face and corner indices
 /// always follow the input mesh, including on either side of a cut.
 pub struct Atlas {
+    resolution: u32,
     pub groups: Vec<Vec<usize>>,
     pub labels: Vec<usize>,
     pub boxes: Vec<Rect>,
@@ -152,6 +249,7 @@ impl Atlas {
             return Err("invalid atlas density".into());
         }
         Ok(Self {
+            resolution,
             groups,
             labels,
             boxes,
@@ -167,6 +265,35 @@ impl Atlas {
         self.extent.0.iter().all(|&x| x >= 0.) && self.extent.1.iter().all(|&x| x <= 1.)
     }
 
+    fn selection_mask(&self, faces: &[usize], complete: bool) -> Result<Vec<bool>, String> {
+        let mut enabled = vec![false; self.groups.len()];
+        let mut counts = vec![0; enabled.len()];
+        let mut seen = vec![false; self.labels.len()];
+        for &face in faces {
+            if face >= seen.len() || std::mem::replace(&mut seen[face], true) {
+                return Err(format!("invalid or repeated polygon {face}"));
+            }
+            counts[self.labels[face]] += 1;
+        }
+        for (index, count) in counts.into_iter().enumerate() {
+            enabled[index] = count != 0;
+            if complete && enabled[index] && count != self.groups[index].len() {
+                return Err(format!("incomplete UV island {index}"));
+            }
+        }
+        Ok(enabled)
+    }
+
+    /// Whole charts in canonical order, independent of face selection order.
+    pub fn selected_charts(&self, faces: &[usize]) -> Result<Vec<usize>, String> {
+        let mask = self.selection_mask(faces, true)?;
+        Ok(mask
+            .into_iter()
+            .enumerate()
+            .filter_map(|(c, selected)| selected.then_some(c))
+            .collect())
+    }
+
     pub fn normalize_density(
         mesh: &PolyMesh,
         data: &[[f32; 2]],
@@ -176,7 +303,12 @@ impl Atlas {
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use DensityGoal::*;
         let input = Self::analyze(mesh, data, seams, pixels)?;
-        let mut enabled = vec![true; input.groups.len()];
+        let enabled = match goal {
+            Charts {
+                faces, complete, ..
+            } => input.selection_mask(faces, complete)?,
+            _ => vec![true; input.groups.len()],
+        };
         let original_area = input.area.iter().sum::<f64>();
         let desired = match goal {
             UniformScale(value) => value,
@@ -189,27 +321,7 @@ impl Atlas {
                     .sum();
                 f64::from(pixels) * (original_area / area).sqrt()
             }
-            Charts {
-                faces,
-                complete,
-                rate,
-            } => {
-                let mut counts = vec![0; enabled.len()];
-                let mut seen = vec![false; input.labels.len()];
-                for &face in faces {
-                    if face >= seen.len() || std::mem::replace(&mut seen[face], true) {
-                        return Err(format!("invalid or repeated polygon {face}"));
-                    }
-                    counts[input.labels[face]] += 1;
-                }
-                for (index, count) in counts.into_iter().enumerate() {
-                    enabled[index] = count != 0;
-                    if complete && enabled[index] && count != input.groups[index].len() {
-                        return Err(format!("incomplete UV island {index}"));
-                    }
-                }
-                rate
-            }
+            Charts { rate, .. } => rate,
         };
         if !(desired.is_finite() && desired > 0.) {
             return Err("density must be positive and finite".into());
@@ -305,6 +417,7 @@ impl Atlas {
     ) -> Result<(), String> {
         let (min, max) = self.boxes[c];
         let mut interior = HashSet::new();
+        let mut samples = HashMap::new();
         for &face in &self.groups[c] {
             let ring = data
                 .get(self.rings[face].clone())
@@ -322,6 +435,15 @@ impl Atlas {
                     return Err(format!("expected positive convex UV polygon {face}"));
                 }
                 if rectangular {
+                    if samples
+                        .insert(vertices[i], ring[i])
+                        .is_some_and(|p| p != ring[i])
+                    {
+                        return Err(format!(
+                            "scaled packing cannot bridge a UV slit at polygon {face}, point {}",
+                            vertices[i]
+                        ));
+                    }
                     let boundary = (0..2).any(|axis| {
                         let tolerance = (max[axis] - min[axis]) * 1e-6;
                         [min[axis], max[axis]].iter().any(|side| {
@@ -839,10 +961,14 @@ pub struct Facet {
     pub vertices: Vec<u64>,
     pub neighbors: Vec<Option<u64>>,
     pub cuts: Vec<bool>,
+    pub physical_cuts: Vec<bool>,
     pub signed_area: f64,
     pub degenerate: bool,
     pub folded: bool,
     pub stretch: Option<f64>,
+    /// Worst ratio of principal stretches over the polygon's render triangles.
+    pub max_anisotropy: Option<f64>,
+    pub local_texels_per_unit: Option<f64>,
     pub bounds: Rect,
 }
 
@@ -898,6 +1024,7 @@ impl Atlas {
             let start = self.rings[i].start;
             let mut opposite_face_ids = Vec::new();
             let mut cuts = Vec::new();
+            let mut physical_cuts = Vec::new();
             let mut bounds = EMPTY;
             let mut coords = Vec::new();
             let mut polygon = Vec::new();
@@ -909,6 +1036,7 @@ impl Atlas {
                 let mate = lookup.get(&(key.1, key.0));
                 opposite_face_ids.push(mate.map(|m| m.owner));
                 cuts.push(lookup[&key].cut(mate, uv, seams));
+                physical_cuts.push(lookup[&key].separated(mate, uv));
                 enclose(&mut bounds, uv[start + j]);
                 coords.push(uv[start + j].map(f64::from));
             }
@@ -916,26 +1044,46 @@ impl Atlas {
             let mut positive = false;
             let mut negative = false;
             let mut degenerate = tris.len() != ring.len() - 2;
+            let mut worst = 1.0_f64;
             for &[a, b, c] in &tris {
                 let [p, q, r] = [a, b, c].map(|j| coords[j]);
                 let cross = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
                 positive |= cross > 0.;
                 negative |= cross < 0.;
                 let [x, y, z] = [a, b, c].map(|j| mesh.verts[ring[j]]);
-                degenerate |= cross.abs() <= 2e-12 || (y - x).cross(z - x).len() <= 2e-12;
+                let (e, f) = (y - x, z - x);
+                let area2 = e.cross(f).len();
+                if cross.abs() <= 2e-12 || area2 <= 2e-12 {
+                    degenerate = true;
+                    continue;
+                }
+                // Gradients rotated in the tangent plane and scaled by twice
+                // the triangle area. Divide the largest Gram eigenvalue by
+                // the product of singular values to avoid subtractive loss.
+                let [u, v] = [0, 1].map(|k| f * (q[k] - p[k]) - e * (r[k] - p[k]));
+                let (uu, vv) = (u.len_sq(), v.len_sq());
+                let major = 0.5 * (uu + vv + (uu - vv).hypot(2. * u.dot(v)));
+                worst = worst.max(major / (cross.abs() * area2));
             }
             let folded = positive && negative;
             let mean_stretch = (!degenerate && !folded)
                 .then(|| super::chart_uv_distortion(mesh, ring, &tris, &coords).0);
+            let signed_area = polygon_measure(&uv[self.rings[i].clone()], &mut polygon);
+            let local_texels_per_unit = mean_stretch
+                .map(|_| (signed_area.abs() / mesh.face_area(i)).sqrt() * f64::from(self.resolution))
+                .filter(|rate| rate.is_finite() && *rate > 0.);
             result.push(Facet {
                 polygon: polygons[i],
                 vertices: vertices_by_face[i].clone(),
                 neighbors: opposite_face_ids,
                 cuts,
-                signed_area: polygon_measure(&uv[self.rings[i].clone()], &mut polygon),
+                physical_cuts,
+                signed_area,
                 degenerate,
                 folded,
                 stretch: mean_stretch,
+                max_anisotropy: mean_stretch.and(worst.is_finite().then_some(worst)),
+                local_texels_per_unit,
                 bounds,
             });
         }
@@ -1398,17 +1546,10 @@ impl Atlas {
         selection: &[usize],
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use crate::math::Vec3;
-        let mut active = vec![false; self.groups.len()];
-        let mut visited = HashSet::new();
         if selection.is_empty() || self.rings.last().map(|r| r.end) != Some(uv.len()) {
             return Err("select a rectangular UV grid".into());
         }
-        for &face in selection {
-            if !visited.insert(face) {
-                return Err("duplicate grid selection".into());
-            }
-            active[*self.labels.get(face).ok_or("unknown grid polygon")?] = true;
-        }
+        let active = self.selection_mask(selection, false)?;
         let mut out = uv.to_vec();
         for (c, group) in self.groups.iter().enumerate().filter(|(i, _)| active[*i]) {
             if let Some(face) = group.iter().find(|&&i| self.rings[i].len() != 4) {
@@ -1453,6 +1594,21 @@ impl Atlas {
     }
 
     pub fn transformed(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        pixels: u32,
+        edit: ChartTransform<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        let ids = edit.point_ids;
+        let (out, after) = self.move_charts(mesh, uv, seams, keys, pixels, edit)?;
+        verify_physical_change(uv, &out, keys, ids, None)?;
+        Ok((out, after))
+    }
+
+    fn move_charts(
         &self,
         mesh: &PolyMesh,
         uv: &[[f32; 2]],
@@ -1629,14 +1785,57 @@ struct Side {
 }
 
 impl Side {
-    fn cut(&self, opposite: Option<&Self>, uv: &[[f32; 2]], seams: &[bool]) -> bool {
-        opposite.is_none_or(|other| {
-            seams[self.from]
-                || seams[other.from]
-                || uv[self.from] != uv[other.to]
-                || uv[self.to] != uv[other.from]
-        })
+    fn separated(&self, opposite: Option<&Self>, uv: &[[f32; 2]]) -> bool {
+        opposite.is_none_or(|other| uv[self.from] != uv[other.to] || uv[self.to] != uv[other.from])
     }
+
+    fn cut(&self, opposite: Option<&Self>, uv: &[[f32; 2]], seams: &[bool]) -> bool {
+        seams[self.from]
+            || opposite.is_some_and(|other| seams[other.from])
+            || self.separated(opposite, uv)
+    }
+}
+
+/// A marked but coincident border is already a chart boundary. Only an
+/// explicit border operation may change its physical continuity.
+fn verify_physical_change(
+    before: &[[f32; 2]],
+    after: &[[f32; 2]],
+    keys: &[u64],
+    ids: &[Vec<u64>],
+    change: Option<([u64; 3], bool)>,
+) -> Result<(), String> {
+    if before.len() != after.len() {
+        return Err("corner stream length changed".into());
+    }
+    let sides = directed_sides(keys, ids, before.len())?;
+    let mut changed = 0;
+    let mut unexpected = None;
+    for (&(a, b), side) in &sides {
+        let mate = sides.get(&(b, a));
+        let old = side.separated(mate, before);
+        let new = side.separated(mate, after);
+        if old == new {
+            continue;
+        }
+        let address = [side.owner, a, b];
+        if change.is_some_and(|(key, separate)| {
+            separate == new && (address == key || mate.is_some_and(|m| [m.owner, b, a] == key))
+        }) {
+            changed += 1;
+        } else {
+            unexpected = Some(address.min(unexpected.unwrap_or(address)));
+        }
+    }
+    if let Some(address) = unexpected {
+        return Err(format!(
+            "unexpected physical UV split or weld at {address:?}"
+        ));
+    }
+    if change.is_some() && changed != 2 {
+        return Err("expected exactly one physical border change".into());
+    }
+    Ok(())
 }
 
 fn directed_sides(
@@ -1699,6 +1898,50 @@ pub fn cut_signature(
     }
     signature.sort_unstable();
     Ok(signature)
+}
+
+/// Add crease cuts to both incident corners. Angles compare strictly at
+/// storage precision. A boundary edge has no dihedral and retains its flag.
+pub fn mark_dihedral(
+    mesh: &PolyMesh,
+    existing: &[bool],
+    radians: f64,
+) -> Result<Vec<bool>, String> {
+    use crate::mesh::edge_key;
+    if !(0.0..=std::f64::consts::PI).contains(&radians) {
+        return Err("seam threshold must be between zero and pi radians".into());
+    }
+    let count: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
+    if count != existing.len()
+        || mesh
+            .faces
+            .iter()
+            .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= mesh.verts.len()))
+    {
+        return Err("invalid dihedral corner domain".into());
+    }
+    let mut selected = HashSet::new();
+    for (edge, uses) in mesh.build_adjacency().edge_faces {
+        if let &[left, right] = uses.as_slice() {
+            let angle = mesh.dihedral_angle(left, right) as f32;
+            if !angle.is_finite() {
+                return Err(format!("invalid dihedral at edge {edge:?}"));
+            }
+            if angle > radians as f32 {
+                selected.insert(edge);
+            }
+        }
+    }
+    let edges = mesh.faces.iter().flat_map(|f| {
+        f.verts
+            .iter()
+            .zip(f.verts.iter().cycle().skip(1))
+            .map(|(&a, &b)| edge_key(a, b))
+    });
+    Ok(edges
+        .zip(existing)
+        .map(|(edge, &old)| old || selected.contains(&edge))
+        .collect())
 }
 
 /// Mark or clear both half-edges of a polygon boundary. Each address is
@@ -1810,7 +2053,7 @@ impl Atlas {
             if join.clearance <= 0. {
                 return Err("separating charts requires positive clearance".into());
             }
-            return self.transformed(
+            let (out, after) = self.move_charts(
                 mesh,
                 uv,
                 seams,
@@ -1825,7 +2068,9 @@ impl Atlas {
                     scale: 1.,
                     clearance: join.clearance,
                 },
-            );
+            )?;
+            verify_physical_change(uv, &out, keys, ids, Some((join.fixed, true)))?;
+            return Ok((out, after));
         }
         if seams[to_a] || seams[from_b] {
             return Err("clear the explicit seam first".into());
@@ -1872,6 +2117,7 @@ impl Atlas {
         if cut_signature(&out, seams, keys, ids)? != expected {
             return Err("sewing altered another directed boundary".into());
         }
+        verify_physical_change(uv, &out, keys, ids, Some((join.fixed, false)))?;
         after.validate_edit(mesh, &out, keys, pixels, join.clearance, &[])?;
         Ok((out, after))
     }
@@ -2056,6 +2302,7 @@ impl Atlas {
                 return Err(format!("invalid unfolding of polygon {}", f.polygon));
             }
         }
+        verify_physical_change(uv, &result, keys, ids, None)?;
         after.validate_edit(mesh, &result, keys, pixels, edit.clearance, &[])?;
         Ok((result, after))
     }

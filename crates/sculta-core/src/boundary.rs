@@ -77,7 +77,7 @@ pub(crate) fn ordered_pairs<'a>(
     Ok(edges)
 }
 
-pub(crate) fn sides(row: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub(crate) fn sides<T: Copy>(row: &[T]) -> impl Iterator<Item = (T, T)> + '_ {
     row.iter().copied().zip(row.iter().copied().cycle().skip(1))
 }
 
@@ -5402,5 +5402,651 @@ impl RingProjection {
             .into_iter()
             .map(|row| row.into_iter().map(|id| points[id]).collect())
             .collect())
+    }
+}
+
+/// Limits shared by two-axis cuts in planar charts. Budgets count intervals,
+/// so both endpoints of a span fit in a one-interval budget.
+#[derive(Clone, Copy)]
+pub struct ChartBudget {
+    pub intervals: usize,
+    pub cells: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChartGridError {
+    Invalid,
+    Limit,
+    TooClose,
+    Corners,
+    Collapsed,
+    Straight,
+    Contact,
+    ZeroArea,
+}
+
+fn closest_level<T>(query: T, band: T, levels: impl IntoIterator<Item = T>) -> T
+where
+    T: Copy + PartialOrd + std::ops::Sub<Output = T>,
+{
+    levels
+        .into_iter()
+        .fold((query, band), |(best, radius), item| {
+            let d = if query > item {
+                query - item
+            } else {
+                item - query
+            };
+            if d < radius {
+                (item, d)
+            } else {
+                (best, radius)
+            }
+        })
+        .0
+}
+
+impl ChartBudget {
+    fn dimensions(&self, w: usize, h: usize) -> Result<(), ChartGridError> {
+        if w == 0 || h == 0 || w > self.intervals || h > self.intervals || w > self.cells / h {
+            return Err(ChartGridError::Limit);
+        }
+        Ok(())
+    }
+    fn bounds(&self, points: &[[f32; 2]], step: f64) -> Result<[[f32; 2]; 2], ChartGridError> {
+        if points.len() < 3
+            || !step.is_finite()
+            || step <= 0.
+            || self.intervals > 1_000_000
+            || points.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(ChartGridError::Invalid);
+        }
+        let spans = [0, 1].map(|i| {
+            points
+                .iter()
+                .fold([f32::INFINITY, f32::NEG_INFINITY], |[a, b], p| {
+                    [a.min(p[i]), b.max(p[i])]
+                })
+        });
+        if spans.iter().any(|[a, b]| a >= b) {
+            return Err(ChartGridError::TooClose);
+        }
+        Ok(spans)
+    }
+
+    /// Keep guide positions exact, or snap near regularly spaced cuts to
+    /// axis-parallel sides and subdivide any resulting oversized intervals.
+    pub fn lines(
+        &self,
+        ring: &[[f32; 2]],
+        step: f64,
+        guides: Option<&[Vec<f32>; 2]>,
+        precision: f32,
+    ) -> Result<[Vec<f32>; 2], ChartGridError> {
+        let extents = self.bounds(ring, step)?;
+        if !precision.is_finite()
+            || precision < 0.
+            || !(step as f32).is_finite()
+            || step as f32 == 0.
+        {
+            return Err(ChartGridError::Invalid);
+        }
+        let count = |span: f32| ((f64::from(span) / step - 1e-6).ceil() as usize).max(1);
+        let at =
+            |lo: f32, hi: f32, i: usize, total: usize| lo + (hi - lo) * i as f32 / total as f32;
+        let axis = |k: usize| -> Result<Vec<f32>, ChartGridError> {
+            let [lo, hi] = extents[k];
+            if let Some(g) = guides {
+                if g[k].iter().any(|t| !t.is_finite()) {
+                    return Err(ChartGridError::Invalid);
+                }
+                let mut row = vec![lo, hi];
+                row.extend(
+                    g[k].iter()
+                        .copied()
+                        .filter(|v| lo + precision < *v && *v < hi - precision),
+                );
+                row.sort_by(f32::total_cmp);
+                row.dedup();
+                if row.windows(2).any(|p| p[1] - p[0] <= precision) {
+                    return Err(ChartGridError::TooClose);
+                }
+                return Ok(row);
+            }
+            let n = count(hi - lo);
+            self.dimensions(n, 1)?;
+            let side = 1 - k;
+            let mut candidates = Vec::new();
+            for (p, q) in sides(ring) {
+                let delta = difference(p, q);
+                if lo < p[k] && p[k] < hi && delta[k].abs() < 1e-5 && delta[side].abs() > 1e-5 {
+                    candidates.push(p[k]);
+                }
+            }
+            candidates.sort_by(f32::total_cmp);
+            candidates.dedup();
+            let radius = step as f32 / 4.;
+            let mut row = vec![lo];
+            for i in 1..=n {
+                let base = *row.last().unwrap();
+                let end = if i == n {
+                    hi
+                } else {
+                    let t = closest_level(at(lo, hi, i, n), radius, candidates.iter().copied());
+                    if t - base < radius || hi - t < radius {
+                        continue;
+                    }
+                    t
+                };
+                let m = count(end - base);
+                if m > self.intervals - (row.len() - 1) {
+                    return Err(ChartGridError::Limit);
+                }
+                row.extend((1..m).map(|j| at(base, end, j, m)));
+                row.push(end);
+            }
+            Ok(row)
+        };
+        let grid = [axis(0)?, axis(1)?];
+        self.dimensions(grid[0].len() - 1, grid[1].len() - 1)?;
+        Ok(grid)
+    }
+}
+/// Subdivide a monotone ring, maximizing the smallest angle across the
+/// supplied sweep directions. Return source indices without rotating cells.
+/// None means the input should remain a single polygon.
+pub fn monotone_strip(points: &[[f32; 2]], directions: &[[f32; 2]]) -> Option<Vec<Vec<usize>>> {
+    let n = points.len();
+    if n <= 4
+        || points
+            .iter()
+            .chain(directions)
+            .flatten()
+            .any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let delta = |a: usize, b: usize| difference(points[a], points[b]);
+    let dot = |[x, y]: [f32; 2], [u, v]: [f32; 2]| x * u + y * v;
+    let length = |u| f32::sqrt(dot(u, u));
+    let cross = |[x, y]: [f32; 2], [u, v]: [f32; 2]| x * v - y * u;
+    let turns = |a, b, c| cross(delta(b, a), delta(c, a));
+    let assess = |tri: [usize; 3]| -> Option<f32> {
+        let [a, b, c] = tri;
+        if turns(a, b, c) <= 1e-9 {
+            return None;
+        }
+        let mut worst = f32::MAX;
+        for i in 0..3 {
+            let u = delta(tri[(i + 1) % 3], tri[i]);
+            let v = delta(tri[(i + 2) % 3], tri[i]);
+            worst = worst.min((dot(u, v) / (length(u) * length(v))).clamp(-1., 1.).acos());
+        }
+        for j in 0..n {
+            if tri.iter().any(|&i| points[i] == points[j]) {
+                continue;
+            }
+            let mut inside = true;
+            for k in 0..3 {
+                let p = tri[k];
+                let q = tri[(k + 1) % 3];
+                inside &= turns(p, q, j) > 1e-7;
+                let x = length(delta(j, p));
+                let y = length(delta(j, q));
+                if x > 1e-5 && y > 1e-5 && (x + y - length(delta(q, p))).abs() < 1e-5 {
+                    return None;
+                }
+            }
+            if inside {
+                return None;
+            }
+        }
+        Some(worst)
+    };
+    let sweep = |axis: [f32; 2]| -> Option<(f32, Vec<[usize; 3]>)> {
+        let level = |i: usize| dot(points[i], axis);
+        let mut start = 0;
+        let mut stop = 0;
+        for i in 1..n {
+            if level(i) < level(start) {
+                start = i
+            }
+            if level(i) > level(stop) {
+                stop = i
+            }
+        }
+        if start == stop {
+            return None;
+        }
+        let mut front = [start; 2];
+        let mut output = Vec::with_capacity(n - 2);
+        let mut sum = 0.;
+        let mut score = f32::MAX;
+        while front != [stop; 2] {
+            let [p, q] = front;
+            let next = [(p + 1) % n, (q + n - 1) % n];
+            let mut take = None;
+            let mut skip = None;
+            for side in 0..2 {
+                if front[side] == stop {
+                    continue;
+                }
+                let tip = next[side];
+                if level(tip) < level(front[side]) {
+                    return None;
+                }
+                if let Some(quality) = assess([p, tip, q]) {
+                    if !take.is_some_and(|(_, prior)| prior >= quality) {
+                        take = Some((side, quality))
+                    }
+                } else if skip.is_none()
+                    && (points[p] == points[q] || points[tip] == points[front[1 - side]])
+                {
+                    skip = Some(side);
+                }
+            }
+            let side = if let Some((side, quality)) = take {
+                let k = next[side];
+                sum += 0.5 * f64::from(turns(p, k, q));
+                score = score.min(quality);
+                output.push([p, k, q]);
+                side
+            } else {
+                skip?
+            };
+            front[side] = next[side];
+        }
+        (!output.is_empty() && (sum - chart_area(points)).abs() <= 1e-4 * sum.max(1.))
+            .then_some((score, output))
+    };
+    let mut best = None;
+    for &d in directions {
+        if let Some((score, rows)) = sweep(d) {
+            if best.as_ref().is_none_or(|(prior, _)| score > *prior) {
+                best = Some((score, rows))
+            }
+        }
+    }
+    let (_, rows) = best?;
+    let combine = |a: [usize; 3], b: [usize; 3]| -> Option<Vec<usize>> {
+        for i in 0..3 {
+            let x = a[i];
+            let y = a[(i + 1) % 3];
+            if let Some(j) =
+                (0..3).find(|j| points[b[*j]] == points[y] && points[b[(*j + 1) % 3]] == points[x])
+            {
+                let face = vec![x, b[(j + 2) % 3], y, a[(i + 2) % 3]];
+                for t in 0..4 {
+                    let u = delta(face[(t + 1) % 4], face[t]);
+                    let v = delta(face[(t + 2) % 4], face[(t + 1) % 4]);
+                    if cross(u, v) <= 1e-4 * length(u) * length(v) {
+                        return None;
+                    }
+                }
+                return Some(face);
+            }
+        }
+        None
+    };
+    let mut result = Vec::new();
+    let mut iter = rows.into_iter().peekable();
+    while let Some(row) = iter.next() {
+        if let Some(merged) = iter.peek().and_then(|b| combine(row, *b)) {
+            result.push(merged);
+            iter.next();
+        } else {
+            result.push(row.to_vec())
+        }
+    }
+    Some(result)
+}
+
+/// Directed side subdivision for a group of clipped polygons. Equal-distance
+/// points follow first use across the polygon stream, including at a T junction.
+struct SideIndex {
+    positions: Vec<[f32; 2]>,
+    by_x: Vec<usize>,
+}
+fn chart_norm([x, y]: [f32; 2]) -> f32 {
+    (x * x + y * y).sqrt()
+}
+fn chart_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    chart_norm(difference(a, b))
+}
+fn chart_det([x, y]: [f32; 2], [u, v]: [f32; 2]) -> f32 {
+    x * v - y * u
+}
+fn chart_inner([x, y]: [f32; 2], [u, v]: [f32; 2]) -> f32 {
+    x * u + y * v
+}
+impl SideIndex {
+    fn build(positions: Vec<[f32; 2]>) -> Self {
+        let mut by_x = (0..positions.len()).collect::<Vec<_>>();
+        by_x.sort_unstable_by(|&a, &b| positions[a][0].total_cmp(&positions[b][0]));
+        Self { positions, by_x }
+    }
+    fn collect(polygons: &[Vec<[f32; 2]>], separation: f32) -> Self {
+        use std::collections::HashMap;
+        let mut accepted = Vec::new();
+        let mut index: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let width = (2. * f64::from(separation)).max(1e-4);
+        for &p in polygons.iter().flatten() {
+            let [u, v] = p.map(|x| (f64::from(x) / width).floor() as i64);
+            let redundant = (-1..=1).any(|x| {
+                (-1..=1).any(|y| {
+                    index
+                        .get(&(u.saturating_add(x), v.saturating_add(y)))
+                        .is_some_and(|ids| {
+                            ids.iter().any(|&i| {
+                                if separation == 0. {
+                                    p == accepted[i]
+                                } else {
+                                    chart_distance(p, accepted[i]) <= separation
+                                }
+                            })
+                        })
+                })
+            });
+            if !redundant {
+                index.entry((u, v)).or_default().push(accepted.len());
+                accepted.push(p);
+            }
+        }
+        Self::build(accepted)
+    }
+    fn subdivide(
+        &self,
+        ring: &[[f32; 2]],
+        margin: f32,
+        remaining: &mut usize,
+    ) -> Result<Vec<[f32; 2]>, ChartGridError> {
+        let mut output = Vec::new();
+        let mut spans = Vec::new();
+        for (start, end) in sides(ring) {
+            let span = chart_distance(start, end);
+            let pad = span * 1.00001 + 0.0001;
+            let right = start[0].max(end[0]);
+            let left = start[0].min(end[0]);
+            let begin = self
+                .by_x
+                .partition_point(|&key| right - self.positions[key][0] > pad);
+            let stop = self
+                .by_x
+                .partition_point(|&key| self.positions[key][0] - left <= pad);
+            spans.clear();
+            for &key in &self.by_x[begin..stop] {
+                let p = self.positions[key];
+                let along = chart_distance(start, p);
+                let rest = chart_distance(end, p);
+                if along > margin && rest > margin && (along + rest - span).abs() < 1e-5 {
+                    spans.push((along, key));
+                }
+            }
+            spans.sort_unstable_by(|(x, i), (y, j)| x.total_cmp(y).then(i.cmp(j)));
+            *remaining = remaining
+                .checked_sub(spans.len() + 1)
+                .ok_or(ChartGridError::Corners)?;
+            output.push(start);
+            output.extend(spans.iter().map(|&(_, key)| self.positions[key]));
+        }
+        Ok(output)
+    }
+}
+
+fn compact_chart(ring: &[[f32; 2]], margin: f32) -> Vec<[f32; 2]> {
+    let mut row = Vec::new();
+    for &p in ring {
+        if row.last().is_none_or(|&q| chart_distance(q, p) > margin) {
+            row.push(p)
+        }
+    }
+    if row.len() > 1 && chart_distance(row[0], row[row.len() - 1]) <= margin {
+        row.pop();
+    }
+    row
+}
+/// Clip in the input precision. Preserve authored side stations even when
+/// collinear, while removing synthetic points from the same clipping plane.
+fn chart_window(ring: &[[f32; 2]], bounds: [[f32; 2]; 2], snap: f32) -> Vec<[f32; 2]> {
+    let mut output = ring.to_vec();
+    let mut scratch = Vec::new();
+    let boundary = |p: [f32; 2], eps: f32| {
+        (0..2).any(|axis| bounds[axis].iter().any(|&v| (p[axis] - v).abs() < eps))
+    };
+    for (axis, range) in bounds.iter().enumerate() {
+        for (i, &value) in range.iter().enumerate() {
+            let contains = |p: [f32; 2]| {
+                if i == 0 {
+                    p[axis] - value >= -1e-6
+                } else {
+                    p[axis] - value <= 1e-6
+                }
+            };
+            let Some(mut before) = output.last().copied() else {
+                return output;
+            };
+            scratch.clear();
+            for &p in &output {
+                if contains(before) != contains(p) {
+                    let offset = difference(p, before);
+                    let u = (value - before[axis]) / offset[axis];
+                    scratch.push(std::array::from_fn(|j| before[j] + offset[j] * u));
+                }
+                if contains(p) {
+                    scratch.push(p)
+                }
+                before = p;
+            }
+            std::mem::swap(&mut scratch, &mut output);
+        }
+    }
+    let mut row = compact_chart(&output, snap);
+    let tangent = |row: &[[f32; 2]], k: usize| {
+        let n = row.len();
+        (
+            difference(row[k], row[(k + n - 1) % n]),
+            difference(row[(k + 1) % n], row[k]),
+        )
+    };
+    while row.len() > 3 {
+        let spike = (0..row.len()).find(|&k| {
+            let (a, b) = tangent(&row, k);
+            chart_norm(a) <= snap
+                || (chart_inner(a, b) < 0.
+                    && chart_det(a, b).abs() < 1e-5 * chart_norm(a) * chart_norm(b))
+        });
+        if let Some(k) = spike {
+            row.remove(k);
+        } else {
+            break;
+        }
+    }
+    for k in (0..row.len()).rev() {
+        if row.len() <= 3 {
+            break;
+        }
+        let (a, b) = tangent(&row, k);
+        if boundary(row[k], 1e-6) && !ring.contains(&row[k]) && chart_det(a, b).abs() < 1e-9 {
+            row.remove(k);
+        }
+    }
+    if row.len() >= 3 && row.iter().all(|&p| boundary(p, 1e-5)) {
+        let [x, y] =
+            [0, 1].map(|i| row.iter().map(|p| f64::from(p[i])).sum::<f64>() / row.len() as f64);
+        let count = sides(ring)
+            .filter(|&(p, q)| {
+                let [u, v] = p.map(f64::from);
+                let [s, t] = q.map(f64::from);
+                (v > y) != (t > y) && x < u + (y - v) * (s - u) / (t - v)
+            })
+            .count();
+        if count % 2 == 0 {
+            row.clear()
+        }
+    }
+    row
+}
+type ChartRows = Vec<Vec<[f32; 2]>>;
+
+/// Clip a simple planar ring to a bounded grid. Coordinates are single
+/// precision. Area checks use double precision.
+pub struct ChartLayout {
+    pub budget: ChartBudget,
+    pub max_corners: usize,
+    pub snap: f32,
+}
+impl ChartLayout {
+    fn polygons(ring: Vec<[f32; 2]>) -> ChartRows {
+        let axes = [[1., 0.001], [1., -0.001], [0.001, 1.], [-0.001, 1.]];
+        if let Some(rows) = monotone_strip(&ring, &axes) {
+            rows.iter()
+                .map(|ids| ids.iter().map(|&i| ring[i]).collect())
+                .collect()
+        } else {
+            vec![ring]
+        }
+    }
+    fn windows(
+        &self,
+        points: &[[f32; 2]],
+        step: f64,
+        markers: Option<&[Vec<f32>; 2]>,
+    ) -> Result<ChartRows, ChartGridError> {
+        let mut ring = compact_chart(points, 1e-5);
+        if ring.len() < 3 {
+            return Err(ChartGridError::Collapsed);
+        }
+        let expected = chart_area(&ring);
+        if expected < 0. {
+            ring.reverse()
+        }
+        let [xs, ys] = self.budget.lines(&ring, step, markers, self.snap)?;
+        let mut left = self.max_corners;
+        let mut area = 0.;
+        let mut cells = Vec::new();
+        for col in xs.windows(2) {
+            for row in ys.windows(2) {
+                let piece = chart_window(&ring, [[col[0], col[1]], [row[0], row[1]]], self.snap);
+                if piece.len() < 3 {
+                    continue;
+                }
+                let amount = chart_area(&piece);
+                if amount.abs() <= 1e-6 {
+                    continue;
+                }
+                if !amount.is_finite() {
+                    return Err(ChartGridError::Invalid);
+                }
+                if piece.iter().enumerate().any(|(i, &a)| {
+                    piece[..i]
+                        .iter()
+                        .any(|&b| chart_distance(a, b) <= self.snap)
+                }) {
+                    return Ok(Self::polygons(ring));
+                }
+                left = left
+                    .checked_sub(piece.len())
+                    .ok_or(ChartGridError::Corners)?;
+                area += amount;
+                cells.push(piece);
+            }
+        }
+        if cells.len() < 2 || (area - expected.abs()).abs() >= 1e-4 * area.abs().max(1.) {
+            return Ok(Self::polygons(ring));
+        }
+        let edge = SideIndex::collect(&cells, self.snap);
+        let mut free = self.max_corners;
+        let mut result = Vec::new();
+        for part in cells {
+            let refined = edge.subdivide(&part, self.snap, &mut free)?;
+            result.extend(Self::polygons(refined));
+        }
+        Ok(result)
+    }
+}
+fn corner_orientation(p: [f32; 2], q: [f32; 2]) -> f64 {
+    let [a, b] = p.map(f64::from);
+    let [c, d] = q.map(f64::from);
+    a * d - b * c
+}
+fn chart_conflict(x: [f32; 2], y: [f32; 2], u: [f32; 2], v: [f32; 2]) -> bool {
+    let classify = |a, b, c, d| {
+        let direction = difference(b, a);
+        let side = |p| corner_orientation(direction, difference(p, a));
+        let on = |p: [f32; 2]| {
+            side(p).abs() <= 1e-12
+                && (0..2).all(|i| (a[i].min(b[i])..=a[i].max(b[i])).contains(&p[i]))
+        };
+        let across = side(c).min(side(d)) < 0. && side(c).max(side(d)) > 0.;
+        (across, on(c) || on(d))
+    };
+    let (a, t) = classify(x, y, u, v);
+    let (b, s) = classify(u, v, x, y);
+    s || t || (a && b)
+}
+
+impl ChartLayout {
+    /// Keep collinear stations as constraints, independently of winding.
+    pub fn partition(
+        &self,
+        points: &[[f32; 2]],
+        step: f64,
+        guides: Option<&[Vec<f32>; 2]>,
+    ) -> Result<ChartRows, ChartGridError> {
+        use ChartGridError as Error;
+        if points.len() < 3
+            || !self.snap.is_finite()
+            || self.snap < 1e-5
+            || points.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(Error::Invalid);
+        }
+        let mut polygon = points.to_vec();
+
+        loop {
+            let count = polygon.len();
+            let mut k = 0;
+            while polygon.len() > 3 && k < polygon.len() {
+                let n = polygon.len();
+                let start = polygon[(k + n - 1) % n];
+                let end = polygon[(k + 1) % n];
+                let p = polygon[k];
+                let along = difference(p, start);
+                let full = difference(end, start);
+                let span = chart_norm(full);
+                if span > 1e-5
+                    && chart_det(along, full).abs() / span < 1e-6
+                    && chart_inner(along, difference(end, p)) > 0.
+                {
+                    polygon.remove(k);
+                } else {
+                    k += 1
+                }
+            }
+            if count == polygon.len() {
+                break;
+            }
+        }
+        let n = polygon.len();
+        let mut winding = 0.;
+        for (i, (a, b)) in sides(&polygon).enumerate() {
+            let ray = difference(b, a);
+            let onward = difference(polygon[(i + 2) % n], b);
+            if chart_inner(ray, ray) <= 1e-12 || corner_orientation(ray, onward).abs() <= 1e-12 {
+                return Err(Error::Straight);
+            }
+            for j in i + 2..n {
+                let next = (j + 1) % n;
+                if next != i && chart_conflict(a, b, polygon[j], polygon[next]) {
+                    return Err(Error::Contact);
+                }
+            }
+            winding += corner_orientation(a, b);
+        }
+        if winding.abs() <= 1e-12 {
+            return Err(Error::ZeroArea);
+        }
+        self.windows(points, step, guides)
     }
 }
