@@ -4023,7 +4023,8 @@ pub fn resolve_directions(
 ) -> Result<(Vec<[f32; 3]>, Vec<bool>), String> {
     use DirectionEdit::*;
     let count = output.len();
-    if valid.len() != count
+    if sizes.iter().try_fold(0usize, |n, &k| n.checked_add(k)) != Some(count)
+        || valid.len() != count
         || normals.len() != count
         || display.len() != count
         || donors.len() != count
@@ -4050,10 +4051,11 @@ pub fn resolve_directions(
             return Err("expected complete quad normals".into());
         }
         let mut flipped = Vec::new();
+        let quad = RingReversal::new(4).unwrap();
         for i in (0..count).step_by(4) {
             let reverse = donors[i + 1] == Some(i + 3);
             for j in i..i + 4 {
-                let prior = if reverse && j > i { i + 4 - (j - i) } else { j };
+                let prior = if reverse { i + quad.corners[j - i] } else { j };
                 if donors[j] != Some(prior) || output[j] != source[prior] {
                     return Err("invalid reversed quad".into());
                 }
@@ -4115,6 +4117,113 @@ pub fn resolve_directions(
         }
     }
     Ok((normals, valid))
+}
+
+/// Source indices for a reversal that keeps the first corner in place.
+/// An outgoing edge takes its flag from the preceding source corner.
+#[derive(Debug)]
+pub struct RingReversal {
+    pub corners: Vec<usize>,
+    pub outgoing: Vec<usize>,
+}
+
+impl RingReversal {
+    /// Reverse winding in place while preserving the original corner zero.
+    pub fn reverse_corners<T>(values: &mut [T]) {
+        if let Some((_, tail)) = values.split_first_mut() {
+            tail.reverse();
+        }
+    }
+    /// Reverse the outgoing edge stream of a ring anchored at corner zero.
+    pub fn reverse_edges<T>(values: &mut [T]) {
+        values.reverse();
+    }
+
+    /// ```
+    /// use sculta_core::spatial::RingReversal;
+    /// let r=RingReversal::new(4).unwrap();
+    /// assert_eq!(r.corners,[0,3,2,1]);
+    /// assert_eq!(r.outgoing,[3,2,1,0]);
+    /// ```
+    pub fn new(size: usize) -> Option<Self> {
+        if size < 3 {
+            return None;
+        }
+        let mut corners: Vec<_> = (0..size).collect();
+        let mut outgoing = corners.clone();
+        Self::reverse_corners(&mut corners);
+        Self::reverse_edges(&mut outgoing);
+        Some(Self { corners, outgoing })
+    }
+
+    /// Transfer geometric flat samples only. A smooth vector needs its own
+    /// rule for sharing across the seam and is rejected here.
+    pub fn flat_normals(
+        &self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        tolerance: f64,
+    ) -> Result<Vec<[f64; 3]>, String> {
+        if !tolerance.is_finite()
+            || !(0.0..1.0).contains(&tolerance)
+            || points.len() != self.corners.len()
+            || points.len() != normals.len()
+            || self.corners.iter().any(|&i| i >= points.len())
+        {
+            return Err("invalid flat samples".into());
+        }
+        let area = Vec3::from_array(crate::boundary::polygon_vector(
+            points.iter().copied(),
+            true,
+        ));
+        let length = area.len();
+        if !length.is_finite() || length == 0. {
+            return Err("degenerate face".into());
+        }
+        let normal = (area / length).to_array();
+        if normals.iter().any(|n| {
+            n.iter()
+                .zip(normal)
+                .any(|(&a, b)| !a.is_finite() || (a - b).abs() > tolerance)
+        }) {
+            return Err("cannot reverse non-geometric normals".into());
+        }
+        Ok(self
+            .corners
+            .iter()
+            .map(|&i| normals[i].map(|v| -v))
+            .collect())
+    }
+}
+/// Check the signs of oriented area vectors on consecutive quad rows.
+/// Only a declared whole range may change sides.
+pub fn check_quad_turns(
+    before: &[[f64; 3]],
+    after: &[[f64; 3]],
+    reversed: std::ops::Range<usize>,
+) -> Result<(), String> {
+    if before.is_empty()
+        || before.len() != after.len()
+        || before.len() % 4 != 0
+        || reversed.start > reversed.end
+        || reversed.end > before.len() / 4
+    {
+        return Err("invalid quad range".into());
+    }
+    let area = |row: &[[f64; 3]]| {
+        Vec3::from_array(crate::boundary::polygon_vector(row.iter().copied(), true))
+    };
+    for (i, (a, b)) in before
+        .chunks_exact(4)
+        .zip(after.chunks_exact(4))
+        .enumerate()
+    {
+        let dot = area(a).dot(area(b));
+        if !dot.is_finite() || dot == 0. || (dot < 0.) != reversed.contains(&i) {
+            return Err("unexpected change of quad orientation".into());
+        }
+    }
+    Ok(())
 }
 
 #[inline]

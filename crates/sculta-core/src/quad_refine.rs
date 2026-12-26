@@ -40,7 +40,7 @@ fn center_of(points: [crate::math::Vec3; 4], weights: [f64; 4]) -> crate::math::
         .fold(crate::math::Vec3::ZERO, |s, (p, w)| s + p * w)
 }
 
-/// Sample equally weighted corner rows from an ordered edge or quad split.
+/// Copy a single directed donor exactly or sample an edge or quad split.
 /// Repeated labels carry weight. Labels address face corners, not vertices:
 /// both sides of a seam may refer to different samples at the same point.
 ///
@@ -49,6 +49,7 @@ fn center_of(points: [crate::math::Vec3; 4], weights: [f64; 4]) -> crate::math::
 /// let chart = [[0.,0.], [1.,0.], [1.,1.], [0.,1.]];
 /// let rows = vec![vec![0,1], vec![0,1,2,3], vec![3,2]];
 /// assert_eq!(sample_rows(&chart, &rows).unwrap(), [[0.5,0.], [0.5,0.5], [0.5,1.]]);
+/// assert_eq!(sample_rows(&chart, &[vec![3]]).unwrap(), [chart[3]]);
 /// assert!(sample_rows(&chart, &[vec![0,4]]).is_err());
 /// ```
 pub fn sample_rows<const N: usize>(
@@ -64,12 +65,13 @@ pub fn sample_rows<const N: usize>(
                 return Err("missing corner sample".into());
             }
             match row.as_slice() {
+                &[a] => Ok(values[a]),
                 &[a, b] => Ok(interpolate(values, a, b, 0.5)),
                 &[a, b, c, d] => Ok(chart_center(
                     &[values[a], values[b], values[c], values[d]],
                     [0.25; 4],
                 )),
-                _ => Err("expected two or four corner labels".into()),
+                _ => Err("expected one, two or four corner labels".into()),
             }
         })
         .collect()
