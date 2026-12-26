@@ -7461,6 +7461,243 @@ pub fn leg_coordinates(
         .collect()
 }
 
+/// How the supplied bevel amount is measured on the original mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BevelMeasure {
+    /// Perpendicular distance on each supporting face.
+    Offset,
+    /// Distance between the two rails of a chamfer.
+    Width,
+    /// Distance from the original edge to the chamfer plane.
+    Depth,
+    /// Slide along each adjacent leg by a percentage of its length (0 < amount < 100).
+    Percent,
+    /// Slide along each adjacent leg by the same distance in mesh units.
+    Absolute,
+}
+
+// Blender Authors, GPL-2.0-or-later, bmesh_bevel.cc fbe6228777e7:
+// bevel_vert_construct. The reference axis is the sum of unit edge
+// directions rather than a normal weighted by face areas.
+impl BevelMeasure {
+    pub fn vertex_axis(self, rays: impl Iterator<Item = Vec3>) -> Vec3 {
+        rays.fold(Vec3::ZERO, |total, r| total + r.normalized())
+    }
+    fn vertex_factor(self, axis: Vec3, ray: Vec3) -> f64 {
+        match self {
+            Self::Offset | Self::Absolute => 1.,
+            Self::Percent => 100. / ray.len(),
+            Self::Width => 2. * axis.cross(ray.normalized()).len(),
+            Self::Depth => axis.dot(ray.normalized()).abs(),
+        }
+    }
+    fn tiny(self, factor: f64) -> bool {
+        matches!(self, Self::Width | Self::Depth) && factor < 1e-6
+    }
+    /// Portion of a directed edge consumed by one unit of the measure.
+    pub fn vertex_rate(self, axis: Vec3, ray: Vec3) -> f64 {
+        let factor = self.vertex_factor(axis, ray);
+        if self.tiny(factor) {
+            0.01 / ray.len()
+        } else {
+            1. / (factor * ray.len())
+        }
+    }
+    /// Preserve direct division when placing an individual unprofiled cut.
+    pub fn vertex_fraction(self, axis: Vec3, ray: Vec3, amount: f64) -> f64 {
+        let factor = self.vertex_factor(axis, ray);
+        if self == Self::Percent {
+            return amount / 100.;
+        }
+        (if self.tiny(factor) {
+            amount * 0.01
+        } else {
+            amount / factor
+        }) / ray.len()
+    }
+    fn accepts_cut(self, axis: Vec3, ray: Vec3, step: Vec3, amount: f64, tol: f64) -> bool {
+        let unit = ray.normalized();
+        let along = unit.dot(step);
+        let factor = self.vertex_factor(axis, ray);
+        let (actual, expected) = if self == Self::Percent {
+            (along, ray.len() * amount / 100.)
+        } else if self.tiny(factor) {
+            (along, amount * 0.01)
+        } else {
+            (along * factor, amount)
+        };
+        along > 0.
+            && along < ray.len()
+            && (actual - expected).abs() <= tol
+            && step.cross(unit).len() <= tol
+    }
+}
+
+/// Evidence for a set of single-polygon vertex truncations. The trimmed
+/// loops precede the caps, in source face and selected vertex order.
+/// Each cap corner identifies its incident source face, its source corner
+/// and the matching endpoint of the reversed edge in the trimmed loop.
+pub struct VertexTrims {
+    pub caps: Vec<Vec<[usize; 3]>>,
+    pub incident: Vec<[usize; 3]>,
+}
+impl VertexTrims {
+    pub fn inspect(
+        source: &PolyMesh,
+        output: &PolyMesh,
+        chosen: &[usize],
+        parents: &[Option<usize>],
+        measure: BevelMeasure,
+        amount: f64,
+        tolerance: f64,
+    ) -> Result<Self, String> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        let count = source.faces.len();
+        if chosen.is_empty()
+            || count.checked_add(chosen.len()) != Some(output.faces.len())
+            || parents.len() != output.verts.len()
+            || !amount.is_finite()
+            || amount <= 0.
+            || measure == BevelMeasure::Percent && amount >= 100.
+            || !tolerance.is_finite()
+            || tolerance < 0.
+        {
+            return Err("invalid vertex trim domain".into());
+        }
+        let mut removed = HashSet::new();
+        for &v in chosen {
+            if v >= source.verts.len() || !removed.insert(v) {
+                return Err("invalid vertex selection".into());
+            }
+        }
+        let mut seen = removed.clone();
+        for &v in parents.iter().flatten() {
+            if v >= source.verts.len() || !seen.insert(v) {
+                return Err("ambiguous point ancestry".into());
+            }
+        }
+        if seen.len() != source.verts.len() {
+            return Err("missing original point".into());
+        }
+        let mut remaining =
+            crate::mesh::DirectedFaceIndex::new(source.faces.iter().map(|f| f.verts.as_slice()));
+        let mut frames = BTreeMap::<usize, Vec<Vec3>>::new();
+        let mut incident = Vec::new();
+        let mut rim = HashMap::new();
+        let mut legs = HashMap::new();
+        let mut samples = HashMap::new();
+        for (face, row) in source.faces.iter().enumerate() {
+            let ids = &row.verts;
+            let n = ids.len();
+            let cut = &output.faces[face].verts;
+            if n < 3
+                || ids.iter().any(|&v| v >= source.verts.len())
+                || cut.iter().any(|&v| v >= parents.len())
+            {
+                return Err("invalid face index".into());
+            }
+            if !ids.iter().any(|v| removed.contains(v)) {
+                let ring = cut
+                    .iter()
+                    .map(|&v| parents[v])
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("unexpected trim")?;
+                if remaining.take(&ring).map(|p| p.0) != Some(face) {
+                    return Err("unrelated face changed".into());
+                }
+                continue;
+            }
+            let mut slot = 0;
+            for (k, &v) in ids.iter().enumerate() {
+                if !removed.contains(&v) {
+                    if cut.get(slot).and_then(|&p| parents[p]) != Some(v) {
+                        return Err("moved unrelated corner".into());
+                    }
+                    slot += 1;
+                    continue;
+                }
+                let Some(&[left, right]) = cut.get(slot..slot + 2) else {
+                    return Err("missing cut pair".into());
+                };
+                let next = ids[(k + 1) % n];
+                frames
+                    .entry(v)
+                    .or_default()
+                    .push(source.verts[next] - source.verts[v]);
+                incident.push([v, face, k]);
+                if left == right
+                    || rim
+                        .insert((right, left), (v, [face, k, slot + 1]))
+                        .is_some()
+                {
+                    return Err("duplicate trim side".into());
+                }
+                for (id, to) in [(left, ids[(k + n - 1) % n]), (right, next)] {
+                    let edge = (v, to);
+                    if parents[id].is_some()
+                        || legs.insert(id, edge).is_some_and(|e| e != edge)
+                        || samples.insert(edge, id).is_some_and(|p| p != id)
+                    {
+                        return Err("ambiguous cut sample".into());
+                    }
+                }
+                slot += 2;
+            }
+            if slot != cut.len() {
+                return Err("unexpected trim corners".into());
+            }
+        }
+        if legs.len() != parents.iter().filter(|v| v.is_none()).count() {
+            return Err("unclaimed cut sample".into());
+        }
+        let mut axes = HashMap::new();
+        for (v, rays) in frames {
+            let axis = measure.vertex_axis(rays.into_iter());
+            if matches!(measure, BevelMeasure::Width | BevelMeasure::Depth) && axis.len() < 1e-6 {
+                return Err("undefined fan direction".into());
+            }
+            axes.insert(v, axis.normalized());
+        }
+        for (p, (v, w)) in legs {
+            let origin = source.verts[v];
+            if !measure.accepts_cut(
+                axes[&v],
+                source.verts[w] - origin,
+                output.verts[p] - origin,
+                amount,
+                tolerance,
+            ) {
+                return Err("cut outside measured leg".into());
+            }
+        }
+        let mut caps = Vec::new();
+        for (&v, cap) in chosen.iter().zip(&output.faces[count..]) {
+            let ids = &cap.verts;
+            if ids.len() < 3 {
+                return Err("incomplete cap".into());
+            }
+            let mut links = Vec::new();
+            if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+                return Err("repeated rim point".into());
+            }
+            for (i, &p) in ids.iter().enumerate() {
+                let Some((owner, data)) = rim.remove(&(p, ids[(i + 1) % ids.len()])) else {
+                    return Err("missing opposite side".into());
+                };
+                if owner != v {
+                    return Err("wrong cap owner".into());
+                }
+                links.push(data);
+            }
+            caps.push(links);
+        }
+        if !rim.is_empty() {
+            return Err("unpaired trim sides".into());
+        }
+        Ok(Self { caps, incident })
+    }
+}
+
 /// Return the origin and two endpoint weights in rail order.
 pub fn rail_weights(origin: Vec3, points: &[Vec3], concave: bool) -> Result<Vec<[f64; 3]>, String> {
     if points.len() < 2 {

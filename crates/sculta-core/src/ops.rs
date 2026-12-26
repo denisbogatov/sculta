@@ -985,20 +985,7 @@ pub fn bevel_edge_pairs(
     bevel_edge_pairs_measured(mesh, pairs, width, BevelMeasure::Offset, segments, op_id)
 }
 
-/// How the supplied bevel amount is measured on the original mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BevelMeasure {
-    /// Perpendicular distance on each supporting face.
-    Offset,
-    /// Distance between the two rails of a chamfer.
-    Width,
-    /// Distance from the original edge to the chamfer plane.
-    Depth,
-    /// Slide along each adjacent leg by a percentage of its length (0 < amount < 100).
-    Percent,
-    /// Slide along each adjacent leg by the same distance in mesh units.
-    Absolute,
-}
+pub use crate::spatial::BevelMeasure;
 
 // Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
 // slide_dist, offset_meet_lines_percent_or_absolute and offset_on_edge_between.
@@ -2265,25 +2252,9 @@ pub fn bevel_vertices_profile(
             return Err("bevel: expected at least three incident edges".into());
         }
         let ray = |w: usize| mesh.verts[w] - mesh.verts[v];
-        let axis = ring
-            .keys()
-            .fold(Vec3::ZERO, |a, &w| a + ray(w).normalized())
-            .normalized();
+        let axis = measure.vertex_axis(ring.keys().copied().map(ray)).normalized();
         for &w in ring.keys() {
-            let leg = ray(w);
-            let dir = leg.normalized();
-            let factor = match measure {
-                BevelMeasure::Offset | BevelMeasure::Absolute => 1.0,
-                BevelMeasure::Percent => 100.0 / leg.len(),
-                BevelMeasure::Width => 2.0 * axis.cross(dir).len(),
-                BevelMeasure::Depth => axis.dot(dir).abs(),
-            };
-            let rate =
-                if factor < 1e-6 && matches!(measure, BevelMeasure::Width | BevelMeasure::Depth) {
-                    0.01 / leg.len()
-                } else {
-                    1.0 / (factor * leg.len())
-                };
+            let rate = measure.vertex_rate(axis, ray(w));
             if !rate.is_finite() || rate <= 0.0 {
                 return Err("bevel: undefined vertex cut".into());
             }
