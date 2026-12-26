@@ -3203,8 +3203,7 @@ impl WitnessMap {
             let [u, v] = project(a)?;
             let [s, t] = project(b)?;
             let (dx, dy) = (s - u, t - v);
-            let bin = (dx.atan2(-dy) * (8. / std::f64::consts::PI))
-                .round_ties_even().rem_euclid(8.) as usize;
+            let bin = Self::unsigned_bin(-dy, dx);
             let mut hits = 0.;
             for i in 0..9 {
                 let fraction = if i == 8 { 0.92 } else { 0.08 + i as f64 * ((0.92 - 0.08) / 8.) };
@@ -4619,6 +4618,165 @@ impl WitnessMap {
     }
 }
 
+impl WitnessMap {
+    /// Four inverse-depth proposals per direction, in traversal order.
+    pub fn camera_seeds(anchors: bool, radius: f64) -> Result<Vec<[f64; 7]>, String> {
+        if !radius.is_finite() || radius <= 0. || (!anchors && radius < 1e-6) {
+            return Err("Degenerate object".into());
+        }
+        let (stride, pitches, depths): (_, &[i32], _) = if anchors {
+            (15, &[-75, -60, -45, -30, -15, 0, 15, 30, 45, 60, 75], [0., 0.18, 0.36, 0.54])
+        } else {
+            (10, &[-40, -20, -10, 5, 30], [0., 0.18, 0.32, 0.48])
+        };
+        let inverse = depths.map(|d| d / radius);
+        if !inverse.iter().all(|v| v.is_finite()) {
+            return Err("Invalid inverse depth".into());
+        }
+        let mut rows = Vec::with_capacity(360 / stride * pitches.len() * 4);
+        for yaw in (-180..180).step_by(stride) {
+            for &pitch in pitches {
+                for k in inverse {
+                    rows.push([yaw as f64, pitch as f64, 0., k, 0., 0., 0.]);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Landmark neighbors share one pose. A silhouette step updates one axis
+    /// at a time and the next axis starts at the winning pose.
+    pub fn camera_neighbors(
+        pose: [f64; 7], radius: f64, span: f64, step: f64, axis: Option<usize>,
+    ) -> Result<Vec<[f64; 7]>, String> {
+        if !pose.iter().all(|v| v.is_finite()) || !radius.is_finite() || radius <= 0.
+            || !step.is_finite() || step <= 0.
+        {
+            return Err("Invalid camera step".into());
+        }
+        let mut rows = Vec::with_capacity(if axis.is_some() { 2 } else { 6 });
+        if let Some(i) = axis {
+            if i >= 7 || !span.is_finite() || span <= 0. || radius < 1e-6 {
+                return Err("Invalid silhouette step".into());
+            }
+            let delta = [8., 8., 3., 0.105 / radius, 0.035 * pose[4], span * 0.012, span * 0.012];
+            for sign in [-1., 1.] {
+                let mut p = pose;
+                p[i] += delta[i] * step * sign;
+                if (0.0..0.67).contains(&(p[3] * radius)) && p[2].abs() < 14. {
+                    rows.push(p);
+                }
+            }
+        } else {
+            for i in [3, 1, 0] {
+                for sign in [-1., 1.] {
+                    let mut p = pose;
+                    p[i] += if i == 3 { sign * step * 0.012 / radius } else { sign * step };
+                    if (0.0..0.68).contains(&(p[3] * radius)) {
+                        rows.push(p);
+                    }
+                }
+            }
+        }
+        if !rows.iter().flatten().all(|v| v.is_finite()) {
+            return Err("Invalid camera proposal".into());
+        }
+        Ok(rows)
+    }
+}
+
+impl SilhouetteProfile {
+    /// Recover original image coordinates from occupied thumbnail pixel centers.
+    pub fn source_samples(
+        mask: &[u8], [width, height]: [usize; 2], source: [usize; 2],
+    ) -> Result<Vec<[f64; 2]>, String> {
+        if width == 0 || height == 0 || width.checked_mul(height) != Some(mask.len())
+            || source[0] < width || source[1] < height
+        {
+            return Err("Invalid silhouette dimensions".into());
+        }
+        let mut points = Vec::new();
+        for (y, row) in mask.chunks_exact(width).enumerate() {
+            for (x, &value) in row.iter().enumerate() {
+                if value == 0 {
+                    continue;
+                }
+                if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+                    return Err("Unreliable silhouette".into());
+                }
+                points.push([
+                    (x as f64 + 0.5) * source[0] as f64 / width as f64,
+                    (y as f64 + 0.5) * source[1] as f64 / height as f64,
+                ]);
+            }
+        }
+        let coverage = points.len() as f64 / mask.len() as f64;
+        if coverage <= 0.05 || coverage >= 0.88 {
+            return Err("Unreliable silhouette".into());
+        }
+        Ok(points)
+    }
+}
+
+impl WitnessMap {
+    fn unsigned_bin(dx: f64, dy: f64) -> usize {
+        (dy.atan2(dx) * (8. / std::f64::consts::PI)).round_ties_even().rem_euclid(8.) as usize
+    }
+
+    /// One-sided border differences and symmetric interior differences.
+    fn gradients(grey: &[u8], width: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let diff = move |a: usize, b: usize, step: usize| {
+            (grey[b] as f64 - grey[a] as f64) / ((b - a) / step) as f64
+        };
+        (0..grey.len()).map(move |i| {
+            let x = i % width;
+            let dx = diff(if x > 0 { i - 1 } else { i }, if x + 1 < width { i + 1 } else { i }, 1);
+            let dy = diff(if i >= width { i - width } else { i },
+                          if i + width < grey.len() { i + width } else { i }, width);
+            (Self::unsigned_bin(dx, dy), dx.hypot(dy))
+        })
+    }
+
+    /// Eight plane-major weights before the image library's spatial filters.
+    pub fn directional_planes(grey: &[u8], width: usize, out: &mut [u8]) -> Result<(), String> {
+        if width < 2 || grey.len() / width < 2 || grey.len() % width != 0
+            || grey.len().checked_mul(8) != Some(out.len())
+        {
+            return Err("Invalid directional planes".into());
+        }
+        for (i, (bin, amplitude)) in Self::gradients(grey, width).enumerate() {
+            for plane in 0..8usize {
+                let d = bin.abs_diff(plane);
+                let support = (1. - 0.48 * d.min(8 - d) as f64).max(0.);
+                out[plane * grey.len() + i] = ((amplitude / 24.).min(1.) * support * 255.) as u8;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep shaded samples in raster order for the existing report reduction.
+    pub fn directional_samples(
+        grey: &[u8], width: usize, mask: &[u8], field: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        if width < 2 || grey.len() / width < 2 || grey.len() % width != 0
+            || mask.len() != grey.len() || grey.len().checked_mul(8) != Some(field.len())
+        {
+            return Err("Invalid directional samples".into());
+        }
+        let mut hits = Vec::new();
+        for (i, (bin, amplitude)) in Self::gradients(grey, width).enumerate() {
+            if mask[i] != 0 && amplitude > 8. {
+                let value = field[bin * grey.len() + i];
+                if !value.is_finite() {
+                    return Err("Invalid directional support".into());
+                }
+                hits.push(value);
+            }
+        }
+        Ok(hits)
+    }
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -5452,12 +5610,8 @@ pub struct MotionProfile {
 
 impl MotionProfile {
     fn rounded(value: f64, places: usize) -> Result<f64, String> {
-        if places > 16 || !value.is_finite() {
-            return Err("Invalid component precision or value".into());
-        }
-        format!("{value:.places$}")
-            .parse()
-            .map_err(|_| "Invalid measurement".into())
+        crate::packed_decimal::decimal_value(value, places, crate::packed_decimal::DecimalTie::Even)
+            .ok_or_else(|| "Invalid component precision or value".into())
     }
 
     /// Normalize extents by the longest side without permuting the axes.
@@ -11977,6 +12131,12 @@ pub fn spans_directions(points: &[[f64; 3]]) -> Result<bool, String> {
     Ok(values.into_iter().filter(|&v| v > limit).count() >= 2)
 }
 
+/// Report scalar measurements at a fixed decimal precision without
+/// first scaling into integer ticks or passing through single precision.
+pub fn decimal_measurements(values: &[f64], places: usize) -> Result<Vec<f64>, String> {
+    values.iter().map(|&v| MotionProfile::rounded(v, places)).collect()
+}
+
 /// Express ordered samples on a fixed grid in the requested output units.
 /// Keep conversion and grid scaling separate to preserve half-step ties.
 pub fn quantized_landmarks(
@@ -13490,13 +13650,49 @@ pub fn junction_weights(
     if !full_rank(scales, 0., n as f64 * f64::EPSILON) {
         return Err("Ambiguous bevel corner supports".into());
     }
+    sample_junction(origin, &vectors, &order, points, JunctionFan::Ranked)
+}
+
+/// Sample a fan whose donor order is already established. Unlike an
+/// inferred cycle, an ordered fan admits a nonzero determinant exactly
+/// on the relative threshold. Equally good samples keep the first donor.
+pub fn ordered_junction_weights(
+    origin: Vec3,
+    bounds: &[Vec3],
+    points: &[Vec3],
+) -> Result<Vec<([usize; 3], [f64; 4])>, String> {
+    if bounds.len() < 3 || !origin.is_finite() {
+        return Err("Incomplete junction".into());
+    }
+    let vectors = bounds.iter().map(|&v| v - origin).collect::<Vec<_>>();
+    let order = (0..bounds.len()).collect::<Vec<_>>();
+    sample_junction(origin, &vectors, &order, points, JunctionFan::Ordered)
+}
+
+enum JunctionFan {
+    Ranked,
+    Ordered,
+}
+
+fn sample_junction(
+    origin: Vec3,
+    vectors: &[Vec3],
+    order: &[usize],
+    points: &[Vec3],
+    fan: JunctionFan,
+) -> Result<Vec<([usize; 3], [f64; 4])>, String> {
     let mut best = vec![None; points.len()];
     let mut scores = vec![-1.; points.len()];
     for pair in order[1..].windows(2) {
         let ids = [0, pair[0], pair[1]];
         let [a, b, c] = ids.map(|j| vectors[j]);
         let det = a.dot(b.cross(c));
-        if det.abs() <= 1e-12 * a.len() * b.len() * c.len() {
+        let limit = 1e-12 * a.len() * b.len() * c.len();
+        let degenerate = match fan {
+            JunctionFan::Ranked => det.abs() <= limit,
+            JunctionFan::Ordered => det == 0. || det.abs() < limit,
+        };
+        if degenerate {
             continue;
         }
         let dual = [b.cross(c), c.cross(a), a.cross(b)];
@@ -14949,6 +15145,52 @@ impl SampleFrame {
         let point = quantized_landmarks(&[center], units, 1000.)?[0];
         let extent = MotionProfile::rounded(span * factor, 3)?;
         Ok((point, extent.max(floor)))
+    }
+
+    /// Report a span in the same display units as its centre, keeping
+    /// nearest-grid coordinates distinct from decimal scalar rounding.
+    pub fn detail_report(
+        center: [f64; 3],
+        span: f64,
+        units: f64,
+        places: usize,
+    ) -> Result<([f64; 3], f64), String> {
+        if places > 16 || !span.is_finite() || span < 0. {
+            return Err("invalid detail report".into());
+        }
+        let point = quantized_landmarks(&[center], units, 10_f64.powi(places as i32))?[0];
+        let width = MotionProfile::rounded(span * units, places)?;
+        Ok((point, width))
+    }
+
+    /// Fit a detail within its scene. A nested crop must improve on the
+    /// parent span before either of its minimum size constraints is applied.
+    pub fn detail_span(
+        extent: f64,
+        scene: f64,
+        padding: f64,
+        minimum: f64,
+        parent: Option<(f64, f64, f64)>,
+    ) -> Result<Option<f64>, String> {
+        let valid = |v: f64| v.is_finite() && v >= 0.;
+        let padded = extent * padding;
+        let floor = scene * minimum;
+        if ![extent, scene, padding, minimum, padded, floor].into_iter().all(valid) {
+            return Err("invalid detail extent".into());
+        }
+        let mut span = padded.max(floor);
+        if let Some((outer, cutoff, fraction)) = parent {
+            let bound = outer * cutoff;
+            let limit = outer * fraction;
+            if ![outer, cutoff, fraction, bound, limit].into_iter().all(valid) {
+                return Err("invalid parent extent".into());
+            }
+            if padded >= bound {
+                return Ok(None);
+            }
+            span = span.max(limit);
+        }
+        Ok(Some(span))
     }
 
     /// Return the rounded frame extent only for motion reaching the minimum distance.
@@ -16836,15 +17078,64 @@ impl StripMeasures {
         )
     }
 
+    /// Test a proportional setback on both flanks of an edge. Assign each
+    /// corner to exactly one directed leg, then compare travel fractions
+    /// in the original corner order using the leg length as the scale.
+    pub fn proportional(
+        &self,
+        edge: [usize; 2],
+        flanks: [&[usize]; 2],
+        point: impl Fn(usize) -> Vec3,
+    ) -> bool {
+        let mut hits = [None; 4];
+        for ring in flanks {
+            for (&u, &v) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let key = match (edge.contains(&u), edge.contains(&v)) {
+                    (true, false) => (u, v),
+                    (false, true) => (v, u),
+                    _ => continue,
+                };
+                let leg = [point(key.0), point(key.1)];
+                for (&sample, hit) in self.wall.iter().zip(&mut hits) {
+                    if let Some(t) = crate::quad_ring::rail_fraction(leg, sample, self.tolerance) {
+                        if hit.replace((key, t, (leg[1] - leg[0]).len())).is_some() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, reference, _)) = hits[0] else {
+            return false;
+        };
+        let mut used = [(0, 0); 4];
+        for (i, hit) in hits.into_iter().enumerate() {
+            let Some((key, t, length)) = hit else {
+                return false;
+            };
+            if used[..i].contains(&key) || (t - reference).abs() * length > self.tolerance {
+                return false;
+            }
+            used[i] = key;
+        }
+        true
+    }
+
+    fn faces_parents(normal: Vec3, parents: [Vec3; 2]) -> bool {
+        normal.is_finite() && parents.iter().all(|p| p.is_finite() && p.dot(normal) > 0.)
+    }
+
+    /// An isolated chamfer must separate two distinct supporting planes.
+    /// A profiled strip can span tangent parents and only needs the facing test.
+    pub fn faces_crease(normal: Vec3, parents: [Vec3; 2]) -> bool {
+        Self::faces_parents(normal, parents) && parents[0].cross(parents[1]).len_sq() > 1e-12
+    }
+
     /// Ordered corners must turn outwards and agree with both parent
     /// directions. A ruled slide may be twisted, but never folded.
     pub fn winding(&self, normal: Vec3, parents: [Vec3; 2], twisted: bool) -> Result<(), String> {
         let wall = self.wall;
-        if !normal.is_finite()
-            || parents
-                .iter()
-                .any(|p| !p.is_finite() || p.dot(normal) <= 0.)
-        {
+        if !Self::faces_parents(normal, parents) {
             return Err("Reversed strip wall".into());
         }
         for i in 0..4 {

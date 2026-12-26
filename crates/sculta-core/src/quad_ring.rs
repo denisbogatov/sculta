@@ -1286,10 +1286,14 @@ pub fn packed_loop_move(
 /// Relative coordinate on the open segment. Use the same relative
 /// off-line tolerance for a removed geometric sample and its corner chart.
 pub fn interior_fraction(start: Vec3, end: Vec3, sample: Vec3) -> Option<f64> {
-    let edge = end - start;
-    let offset = sample - start;
-    let t = offset.dot(edge) / edge.len_sq();
-    (t > 0. && t < 1. && (offset - edge * t).len() <= edge.len() * 1e-10).then_some(t)
+    rail_fraction([start, end], sample, (end - start).len() * 1e-10)
+}
+
+/// Require a strictly interior projection and bound its perpendicular
+/// residual in the same units as the edge coordinates.
+pub fn rail_fraction([a, b]: [Vec3; 2], sample: Vec3, tolerance: f64) -> Option<f64> {
+    let t = edge_parameter([a, b], sample)?;
+    (t > 0. && t < 1. && ((sample - a) - (b - a) * t).len() <= tolerance).then_some(t)
 }
 
 /// Check a sliding cross-cut through a convex quad in two coordinate

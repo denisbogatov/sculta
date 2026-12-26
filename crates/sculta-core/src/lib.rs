@@ -54,6 +54,7 @@ pub mod sdf_blend;
 pub mod selector;
 pub(crate) mod simd;
 pub mod sketch2d;
+pub mod packed_decimal;
 pub mod spatial;
 pub mod step_brep;
 pub mod units;

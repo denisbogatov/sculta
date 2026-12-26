@@ -7406,6 +7406,7 @@ pub struct TrimmedSides {
     pub ordered: Vec<[usize; 3]>,
     pub rim: std::collections::BTreeMap<(usize, usize), usize>,
     pub shared: std::collections::HashMap<(usize, usize), (usize, usize)>,
+    corners: std::collections::HashMap<(usize, usize), usize>,
     source: std::collections::HashMap<(usize, usize), (usize, usize, usize)>,
 }
 impl TrimmedSides {
@@ -7428,6 +7429,13 @@ impl TrimmedSides {
                 .checked_add(row.len())
                 .ok_or("Corner index overflow")?;
         }
+        let mut corners = HashMap::new();
+        let mut child_offsets = Vec::with_capacity(new.len());
+        let mut total = 0usize;
+        for row in new {
+            child_offsets.push(total);
+            total = total.checked_add(row.len()).ok_or("Corner index overflow")?;
+        }
         for &(i, j) in changed {
             let face = old.get(i).ok_or("Missing source support")?;
             let child = new.get(j).ok_or("Missing trimmed support")?;
@@ -7444,6 +7452,11 @@ impl TrimmedSides {
                         .is_some()
                 {
                     return Err("Repeated directed source edge".into());
+                }
+            }
+            for (k, &v) in child.iter().enumerate() {
+                if corners.insert((i, v), child_offsets[j] + k).is_some() {
+                    return Err("Repeated trimmed corner".into());
                 }
             }
             for (a, b) in child
@@ -7469,6 +7482,7 @@ impl TrimmedSides {
         }
         Ok(Self {
             ordered,
+            corners,
             rim,
             shared,
             source,
@@ -7556,6 +7570,80 @@ impl TrimmedSides {
             })
             .collect()
     }
+    /// Identify a quad's unique pair of opposite support edges. The returned
+    /// start indexes the first outgoing edge, even when the quad was rotated.
+    /// The filter takes directed parent face indices, not vertex indices.
+    pub fn wall_pair(
+        &self,
+        row: &[usize],
+        accept: impl Fn(usize, usize) -> bool,
+    ) -> Option<[usize; 5]> {
+        let q: &[usize; 4] = row.try_into().ok()?;
+        let parent = |k: usize| self.rim.get(&(q[k], q[(k + 1) % 4])).copied();
+        let mut pairs = (0..2).filter_map(|start| {
+            let (i, j) = (parent(start)?, parent(start + 2)?);
+            let &(a, b) = self.shared.get(&(i, j))?;
+            accept(i, j).then_some([i, j, a, b, start])
+        });
+        let pair = pairs.next()?;
+        pairs.next().is_none().then_some(pair)
+    }
+
+    /// Resolve flattened child corners on the two supporting faces.
+    /// A sampled chart can remain valid without a direct corner copy.
+    pub fn wall_corners(
+        &self,
+        row: &[usize],
+        [i, j]: [usize; 2],
+        sides: [Option<usize>; 4],
+    ) -> Option<[usize; 4]> {
+        let q: &[usize; 4] = row.try_into().ok()?;
+        let mut corners = [0; 4];
+        for (k, &v) in q.iter().enumerate() {
+            let donor = |f: &usize| *f == i || *f == j;
+            let source = match (sides[k].filter(donor), sides[(k + 1) % 4].filter(donor)) {
+                (Some(a), Some(b)) if a != b => return None,
+                (Some(a), _) | (_, Some(a)) => a,
+                _ => return None,
+            };
+            corners[k] = *self.corners.get(&(source, v))?;
+        }
+        Some(corners)
+    }
+
+    /// Consume each selected support pair once. Report the selection row
+    /// and incoming parent at each corner in the wall's original order.
+    pub fn selected_walls(
+        &self,
+        rows: &[&[usize]],
+        strips: &[usize],
+        selected: &[[usize; 5]],
+    ) -> Result<Vec<(usize, [Option<usize>; 4])>, String> {
+        use crate::mesh::edge_key;
+        let mut remaining = std::collections::HashMap::new();
+        for (index, &[a, b, i, j, _]) in selected.iter().enumerate() {
+            if self.shared.get(&(i, j)) != Some(&(a, b))
+                || remaining.insert(edge_key(i, j), index).is_some()
+            {
+                return Err("Invalid bevel wall selection".into());
+            }
+        }
+        let mut result = Vec::with_capacity(strips.len());
+        for &face in strips {
+            let q = *rows.get(face).ok_or("Missing bevel wall")?;
+            let [i, j, ..] = self
+                .wall_pair(q, |u, v| remaining.contains_key(&edge_key(u, v)))
+                .ok_or("Cannot identify bevel strip parents")?;
+            let index = remaining.remove(&edge_key(i, j)).ok_or("Repeated bevel wall")?;
+            let sides = std::array::from_fn(|k| self.rim.get(&(q[(k + 3) % 4], q[k])).copied());
+            result.push((index, sides));
+        }
+        if !remaining.is_empty() {
+            return Err("Missing selected bevel wall".into());
+        }
+        Ok(result)
+    }
+
     /// Return the oriented source endpoints followed by the two source faces.
     pub fn across(&self, first: &[usize], last: &[usize]) -> Option<[usize; 4]> {
         let &[p, _, _, q] = first else { return None };
