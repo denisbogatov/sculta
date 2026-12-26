@@ -1260,6 +1260,99 @@ impl ComponentRemap {
     }
 }
 
+/// Return the cap followed by its walls, each in directed corner order.
+/// The input chart starts on the source ring. A wall shares the reversed
+/// cap edge exactly, including the original floating point sign bits.
+///
+/// ```
+/// use sculta_core::{boundary::band_charts,math::Vec3};
+/// let cap=[Vec3::ZERO,Vec3::X,Vec3::Y];
+/// let walls:Vec<_>=(0..3).map(|i|{
+///     let a=cap[i];let b=cap[(i+1)%3];vec![a-Vec3::Z,b-Vec3::Z,b,a]
+/// }).collect();
+/// let uv=[[0.,0.],[1.,0.],[0.,1.]];
+/// let out=band_charts(&cap,&walls,&uv,1).unwrap();
+/// assert_eq!(out[0],[uv[1],uv[2],uv[0]]);
+/// assert_eq!(out[1][2..],[uv[2],uv[1]]);
+/// ```
+pub fn band_charts(
+    cap: &[BoundaryPoint],
+    walls: &[Vec<BoundaryPoint>],
+    source: &[[f32; 2]],
+    start: usize,
+) -> Result<Vec<Vec<[f32; 2]>>, String> {
+    let n = cap.len();
+    if n < 3 || start >= n || walls.len() != n || source.len() != n {
+        return Err("invalid band chart size".into());
+    }
+    let mut chart = source.to_vec();
+    chart.rotate_left(start);
+    let mut rows = Vec::with_capacity(n + 1);
+    rows.push(chart);
+    for (i, wall) in walls.iter().enumerate() {
+        if wall.len() != 4 || wall[3] != cap[i] || wall[2] != cap[(i + 1) % n] {
+            return Err("unexpected shared cap edge".into());
+        }
+        let uv = wall_chart(cap, &rows[0], i, [wall[0], wall[1]])?;
+        rows.push(uv.to_vec());
+    }
+    Ok(rows)
+}
+
+pub(crate) fn wall_chart(
+    cap: &[BoundaryPoint],
+    chart: &[[f32; 2]],
+    i: usize,
+    base: [BoundaryPoint; 2],
+) -> Result<[[f32; 2]; 4], String> {
+    if i >= cap.len() || chart.len() != cap.len() {
+        return Err("missing cap edge".into());
+    }
+    let j = (i + 1) % cap.len();
+    let uv: Vec<_> = chart.iter().map(|pair| pair.map(f64::from)).collect();
+    let axis = cap[j] - cap[i];
+    let projected =
+        unfold_uvs(cap, &uv, [i, j], &base, None).ok_or("invalid cap chart or shared edge")?;
+    let pair = |k: usize| -> Result<[f32; 2], String> {
+        let value = projected[k].map(|x| x as f32);
+        if (base[k] - cap[i]).cross(axis / axis.len()).len() <= 0.
+            || value.iter().any(|a| !a.is_finite())
+        {
+            return Err("invalid wall projection".into());
+        }
+        Ok(value)
+    };
+    Ok([pair(0)?, pair(1)?, chart[j], chart[i]])
+}
+
+impl ComponentRemap {
+    /// A replacement may either keep the first corner during an inset
+    /// or match the recovered cyclic start under a translation.
+    pub fn aligned_band(
+        &self,
+        base: &[usize],
+        source: &[BoundaryPoint],
+        rows: &[&[usize]],
+        positions: &[Vec<BoundaryPoint>],
+        inset: bool,
+        epsilon: f64,
+    ) -> Option<FaceBand> {
+        if base.len() != source.len()
+            || rows.len() != positions.len()
+            || rows.iter().zip(positions).any(|(r, p)| r.len() != p.len())
+        {
+            return None;
+        }
+        let band = self.face_band(base, rows)?;
+        let first = if inset {
+            0
+        } else {
+            CornerField::translated_start(source, &positions[band.cap], epsilon)?
+        };
+        (band.start == first).then_some(band)
+    }
+}
+
 impl FaceBand {
     /// Validate the directed band against one whole mesh replacement.
     /// Ok(None) denotes an unrelated edit. A plausible band with incomplete

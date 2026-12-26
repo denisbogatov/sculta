@@ -1761,21 +1761,7 @@ impl PolyMesh {
             return Err("wall must reverse the shared edge".into());
         }
         let donor: Vec<_> = ring.iter().map(|&v| self.verts[v]).collect();
-        let uv: Vec<_> = chart.iter().map(|pair| pair.map(f64::from)).collect();
-        let base = [self.verts[a], self.verts[b]];
-        let axis = self.verts[d] - self.verts[c];
-        let projected = crate::boundary::unfold_uvs(&donor, &uv, [i, j], &base, None)
-            .ok_or("invalid cap chart or shared edge")?;
-        let pair = |k: usize| -> Result<[f32; 2], String> {
-            let value = projected[k].map(|x| x as f32);
-            if (base[k] - self.verts[c]).cross(axis / axis.len()).len() <= 0.
-                || value.iter().any(|a| !a.is_finite())
-            {
-                return Err("invalid wall projection".into());
-            }
-            Ok(value)
-        };
-        Ok([pair(0)?, pair(1)?, chart[j], chart[i]])
+        crate::boundary::wall_chart(&donor, chart, i, [self.verts[a], self.verts[b]])
     }
 
     /// Project one polygon toward its original plane, returning points in corner order.
