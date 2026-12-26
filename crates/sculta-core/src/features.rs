@@ -1592,6 +1592,12 @@ impl SurfaceRays {
         };
         let distance = height - sign * center.to_array()[axis];
         let chord = offsets.iter().all(Option::is_some);
+        let max_step = chord.then(|| {
+            offsets
+                .windows(2)
+                .map(|pair| (pair[1].unwrap() - pair[0].unwrap()).abs())
+                .fold(0., f64::max)
+        });
         let (first, last) = if chord {
             (offsets[0].unwrap(), offsets[count - 1].unwrap())
         } else {
@@ -1613,7 +1619,11 @@ impl SurfaceRays {
         if !distance.is_finite() {
             return Err("nonfinite central offset".into());
         }
-        Ok(Some(SectionProfile { distance, offsets }))
+        Ok(Some(SectionProfile {
+            distance,
+            offsets,
+            max_step,
+        }))
     }
 }
 
@@ -1621,6 +1631,8 @@ impl SurfaceRays {
 pub struct SectionProfile {
     pub distance: f64,
     pub offsets: Vec<Option<f64>>,
+    /// Largest successive height change before chord subtraction, if complete.
+    pub max_step: Option<f64>,
 }
 
 /// Measurements taken along the two broad axes of a thin panel.

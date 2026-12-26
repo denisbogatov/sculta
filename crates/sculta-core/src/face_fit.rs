@@ -74,6 +74,136 @@ fn least_axis(offsets: &[Vec3]) -> Result<Vec3, String> {
     Ok(spread[0].1.normalized())
 }
 
+/// Smooth separable influence over a rectangular footprint in a local plane.
+/// The two in-plane directions describe projected coordinates. The second
+/// direction and normal face away from the reference independently.
+pub struct ProjectedFalloff {
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub along: Vec3,
+    pub across: Vec3,
+    pub size: [f64; 2],
+    pub weights: Vec<f64>,
+}
+
+impl ProjectedFalloff {
+    /// The active fraction of either axis is centered on its projected bounds.
+    /// Input order is retained, including zero weights outside the active area.
+    pub fn measure(
+        points: &[Vec3],
+        reference: Vec3,
+        direction: Vec3,
+        guide: Vec3,
+        fraction: f64,
+    ) -> Result<Self, String> {
+        if !reference.is_finite()
+            || !direction.is_finite()
+            || !guide.is_finite()
+            || !(fraction > 0. && fraction <= 1.)
+        {
+            return Err("invalid projected influence".into());
+        }
+        let center = crate::spatial::Envelope::measure(points.iter().copied())?.center;
+        let delta = center - reference;
+        let orient = |axis: Vec3| if axis.dot(delta) < 0. { -axis } else { axis };
+        let normal = orient(direction.normalized());
+        let along = (guide - normal * normal.dot(guide)).normalized();
+        let across = orient(normal.cross(along));
+        if !delta.is_finite() || !across.is_finite() || across.len_sq() < 0.99 {
+            return Err("degenerate projection frame".into());
+        }
+        let project = |p: Vec3| Vec3::new(p.dot(along), p.dot(across), 0.);
+        let bounds = crate::spatial::point_bounds(points.iter().copied().map(project))?;
+        let size = [bounds.size().x, bounds.size().y];
+        if size.iter().any(|d| !d.is_finite() || *d <= 0.) {
+            return Err("empty projected footprint".into());
+        }
+        let smooth = |offset: f64, width: f64| {
+            let unit = 2. * offset / width - 1.;
+            let t = (1. - unit.abs() / fraction).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        let weights = points
+            .iter()
+            .map(|&p| {
+                let v = project(p) - bounds.min;
+                smooth(v.x, size[0]) * smooth(v.y, size[1])
+            })
+            .collect();
+        Ok(Self {
+            center,
+            normal,
+            along,
+            across,
+            size,
+            weights,
+        })
+    }
+}
+
+/// Principal directions of equally weighted positions, ordered by increasing
+/// variance. Each row gives the extent along that direction, not its variance.
+/// Repeated values use the projected world axes as a convention only.
+/// The largest coordinate of each axis is nonnegative, breaking ties X/Y/Z.
+pub fn principal_extents(points: &[[f64; 3]]) -> Result<[(f64, Vec3); 3], String> {
+    let center = crate::spatial::landmark_center(points)?;
+    let mut tensor = [Vec3::ZERO; 3];
+    for &p in points {
+        let d = Vec3::from_array(p) - center;
+        for (row, factor) in tensor.iter_mut().zip(d.to_array()) {
+            *row += d * factor;
+        }
+    }
+    let mut directions = principal_axes(&tensor)?;
+    // A repeated eigenvalue fixes a subspace, not a basis. For a tied
+    // pair, project the least parallel coordinate axis into that plane.
+    let tol = 64. * f64::EPSILON * directions[2].0;
+    let low = directions[1].0 - directions[0].0 <= tol;
+    let high = directions[2].0 - directions[1].0 <= tol;
+    let world = [Vec3::X, Vec3::Y, Vec3::Z];
+    if low && high {
+        for (row, axis) in directions.iter_mut().zip(world) {
+            row.1 = axis;
+        }
+    } else if low || high {
+        let start = usize::from(high);
+        let unique = directions[if low { 2 } else { 0 }].1;
+        let mut reference = world[0];
+        for candidate in &world[1..] {
+            if unique.dot(*candidate).abs() + 64. * f64::EPSILON < unique.dot(reference).abs() {
+                reference = *candidate;
+            }
+        }
+        let first = (reference - unique * unique.dot(reference)).normalized();
+        directions[start].1 = first;
+        directions[start + 1].1 = unique.cross(first).normalized();
+    }
+    for (value, axis) in &mut directions {
+        // Resolve sign by the largest component, with X/Y/Z tie order.
+        let mut dominant = axis.x;
+        for component in [axis.y, axis.z] {
+            if component.abs() > dominant.abs() + 64. * f64::EPSILON {
+                dominant = component;
+            }
+        }
+        if dominant < 0. {
+            *axis = -*axis;
+        }
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for &p in points {
+            let at = (Vec3::from_array(p) - center).dot(*axis);
+            low = low.min(at);
+            high = high.max(at);
+        }
+        if !value.is_finite() || !(high - low).is_finite() {
+            return Err("unrepresentable principal extent".into());
+        }
+        *value = high - low;
+    }
+    Ok(directions)
+}
+
 /// Dominant unoriented axis of a collection of polygon area vectors.
 /// Each nonzero vector contributes its length times the outer product
 /// of its unit direction. Opposite windings reinforce the same axis.

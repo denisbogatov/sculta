@@ -5997,6 +5997,288 @@ impl QuadDisplacement {
     }
 }
 
+/// A quadrilateral with two opposite sides shared by editable neighbours.
+pub struct QuadSupport {
+    pub face: usize,
+    pub edges: [[usize; 2]; 2],
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub width: f64,
+    pub folded: bool,
+    pub score: f64,
+}
+
+/// Geometric and topological constraints in the source coordinate frame.
+pub struct QuadQuery<'a> {
+    pub face: Option<usize>,
+    pub allowed: Option<&'a [usize]>,
+    pub obstacles: &'a [Aabb],
+    pub margin: f64,
+    pub target: Option<Vec3>,
+    pub alignment: Option<Vec3>,
+    pub min_edge: f64,
+    pub min_area: f64,
+    pub plane_tolerance: f64,
+    pub direction_weight: f64,
+}
+
+impl QuadSupport {
+    /// Preserve the source tessellation on a warped face. The central fan
+    /// and the trimmed frame each lie within the original pair of triangles.
+    pub fn charts(
+        points: [Vec3; 4],
+        ids: [usize; 4],
+        saved: Option<[[usize; 3]; 2]>,
+        fraction: f64,
+        min_edge: f64,
+        min_turn: f64,
+    ) -> Result<[PatchSupport; 2], String> {
+        use crate::boundary::{PolygonFrame, quad_vector};
+        let xyz = points.map(Vec3::to_array);
+        let mut frame = PolygonFrame::measure(&xyz, true, 1e-14)?;
+        let vector = Vec3::from_array(quad_vector(xyz));
+        let area = vector.len();
+        if !fraction.is_finite()
+            || !(0. < fraction && fraction < 1.)
+            || !area.is_finite()
+            || area == 0.
+            || !min_edge.is_finite()
+            || min_edge <= 0.
+            || !(0.0..=1.0).contains(&min_turn)
+        {
+            return Err("invalid support chart".into());
+        }
+        frame.normal = vector / area;
+        if frame.minimum_turn(&xyz, min_edge) <= min_turn {
+            return Err("nonconvex support chart".into());
+        }
+        let mut order = ids;
+        order.sort_unstable();
+        if order.windows(2).any(|p| p[0] == p[1]) {
+            return Err("duplicate support corner".into());
+        }
+        let rim = ids.map(|i| order.binary_search(&i).unwrap());
+        let mut triangles = if let Some(pair) = saved {
+            pair
+        } else {
+            crate::boundary::CornerTriangulator::default()
+                .triangles(&xyz)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "missing quad tessellation")?
+        };
+        // A saved draw stream can have the opposite winding. Reverse each
+        // triplet as a whole, keeping its position in the draw stream.
+        let mut sides = std::collections::BTreeSet::new();
+        for tri in triangles {
+            for k in 0..3 {
+                let u = tri[k];
+                let v = tri[(k + 1) % 3];
+                if u >= 4 || u == v || !sides.insert((u, v)) {
+                    return Err("invalid quad triangle".into());
+                }
+            }
+        }
+        let forward = sides.contains(&(0, 1));
+        for u in 0..4 {
+            let v = (u + 1) % 4;
+            if !sides.remove(&if forward { (u, v) } else { (v, u) }) {
+                return Err("invalid quad perimeter".into());
+            }
+        }
+        if sides
+            .iter()
+            .any(|&(u, v)| !sides.contains(&(v, u)) || (u + 2) % 4 != v)
+        {
+            return Err("invalid shared diagonal".into());
+        }
+        if !forward {
+            for tri in &mut triangles {
+                tri.reverse();
+            }
+        }
+        let [a, b] = &triangles;
+        let shared = a
+            .iter()
+            .filter(|i| b.contains(i))
+            .copied()
+            .collect::<Vec<_>>();
+        let [i, j] = shared.as_slice() else {
+            return Err("missing quad diagonal".into());
+        };
+        let pivot = (points[*i] + points[*j]) * 0.5;
+        let mut fan = Vec::new();
+        let mut panels = Vec::new();
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            fan.push(vec![rim[i], rim[j], 4]);
+            panels.push(vec![rim[i], rim[j], j + 4, i + 4]);
+        }
+        for tri in triangles {
+            panels.push(tri.map(|i| 4 + i).to_vec());
+        }
+        Ok([
+            PatchSupport {
+                kind: "fan",
+                added: vec![pivot],
+                faces: fan,
+            },
+            PatchSupport {
+                kind: "frame",
+                added: points.map(|p| p + (pivot - p) * fraction).to_vec(),
+                faces: panels,
+            },
+        ])
+    }
+
+    /// Keep mesh and edge order on ties. Without an explicit target, prefer
+    /// planar donors with planar neighbours, then larger projected areas.
+    pub fn ranked(
+        points: &[Vec3],
+        rows: &[&[usize]],
+        query: &QuadQuery,
+    ) -> Result<Vec<Self>, String> {
+        use crate::boundary::{polygon_edges, polygon_vector, quad_vector};
+        use std::collections::BTreeSet;
+        if points.iter().any(|p| !p.is_finite())
+            || rows.iter().any(|q| q.iter().any(|&i| i >= points.len()))
+            || query.face.is_some_and(|i| i >= rows.len())
+            || query.target.is_some_and(|p| !p.is_finite())
+            || query.alignment.is_some_and(|p| !p.is_finite())
+            || query.obstacles.iter().any(|b| !b.is_valid())
+            || [
+                query.margin,
+                query.min_edge,
+                query.min_area,
+                query.plane_tolerance,
+                query.direction_weight,
+            ]
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.)
+            || query.min_area == 0.
+        {
+            return Err("invalid quad search".into());
+        }
+        let graph = polygon_edges(rows.iter().copied())?;
+        let scope = query
+            .allowed
+            .map(|s| s.iter().copied().collect::<BTreeSet<_>>());
+        let eligible = |i: usize| scope.as_ref().is_none_or(|s| s.contains(&i));
+        let mut folded = vec![false; rows.len()];
+        if query.target.is_none() {
+            for (i, &q) in rows.iter().enumerate() {
+                if q.len() != 4 {
+                    continue;
+                }
+                let vector = Vec3::from_array(polygon_vector(
+                    q.iter().map(|&j| points[j].to_array()),
+                    true,
+                ));
+                let mut span = 0f64;
+                let mut error = 0f64;
+                for &j in q {
+                    let delta = points[j] - points[q[0]];
+                    span = span.max(delta.len());
+                    error = error.max(delta.dot(vector).abs());
+                }
+                folded[i] = error > span * vector.len() * query.plane_tolerance;
+            }
+        }
+        let mut result = Vec::new();
+        let mut corner = 0;
+        for (i, &row) in rows.iter().enumerate() {
+            let start = corner;
+            corner += row.len();
+            if query.face.is_some_and(|id| id != i) || !eligible(i) {
+                continue;
+            }
+            let Ok(ids) = <[usize; 4]>::try_from(row) else {
+                continue;
+            };
+            let p = ids.map(|j| points[j]);
+            let width = (0..4)
+                .map(|k| (p[k] - p[(k + 1) % 4]).len())
+                .fold(f64::INFINITY, f64::min);
+            if width < query.min_edge {
+                continue;
+            }
+            let vector = Vec3::from_array(quad_vector(p.map(Vec3::to_array)));
+            let area = vector.len();
+            if !area.is_finite() || !width.is_finite() {
+                return Err("unrepresentable quad".into());
+            }
+            if area < query.min_area {
+                continue;
+            }
+            let bounds = Envelope::measure(p)?.bounds;
+            if query
+                .obstacles
+                .iter()
+                .any(|b| bounds.overlaps(b, query.margin))
+            {
+                continue;
+            }
+            let center = centroid(&p.map(Vec3::to_array));
+            for j in 0..2 {
+                let sides = [j, j + 2];
+                let owners = sides.map(|k| &graph.owners[graph.corner_edges[start + k]]);
+                if owners.iter().any(|pair| {
+                    pair.len() != 2
+                        || pair
+                            .iter()
+                            .any(|&id| !eligible(id) || !(3..=4).contains(&rows[id].len()))
+                }) {
+                    continue;
+                }
+                let adjacent = owners
+                    .iter()
+                    .any(|pair| pair.iter().any(|&id| id != i && folded[id]));
+                let edges = sides.map(|k| [ids[k], ids[(k + 1) % 4]]);
+                let [a, b] = edges.map(|[u, v]| (points[u] + points[v]) * 0.5);
+                let d = b - a;
+                let length = d.len();
+                let score = if let Some(target) = query.target {
+                    let align = query
+                        .alignment
+                        .map_or(0., |axis| d.dot(axis).abs() / length.max(1e-9));
+                    (center - target).len() + width * query.direction_weight * (1. - align)
+                } else {
+                    0.
+                };
+                if !score.is_finite() || !length.is_finite() {
+                    return Err("invalid support rank".into());
+                }
+                result.push((
+                    adjacent,
+                    area,
+                    length,
+                    Self {
+                        face: i,
+                        edges,
+                        center,
+                        normal: vector / area,
+                        width,
+                        folded: folded[i],
+                        score,
+                    },
+                ));
+            }
+        }
+        result.sort_by(|a, b| {
+            if query.target.is_some() {
+                a.3.score.total_cmp(&b.3.score)
+            } else {
+                a.3.folded
+                    .cmp(&b.3.folded)
+                    .then(a.0.cmp(&b.0))
+                    .then(b.1.total_cmp(&a.1))
+                    .then(b.2.total_cmp(&a.2))
+            }
+        });
+        Ok(result.into_iter().map(|r| r.3).collect())
+    }
+}
+
 /// Traverse one oriented polygon patch from its lowest boundary label.
 /// A hole or an inconsistent interior edge makes the rim ambiguous.
 ///

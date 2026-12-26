@@ -3576,16 +3576,7 @@ pub fn recover_split_quad(
         .ok_or("missing perimeter vertex")?;
     ids.rotate_left(start);
     let p = ids.map(|i| Vec3::from_array(points[i]));
-    let rays = std::array::from_fn::<_, 4, _>(|i| p[(i + 1) % 4] - p[i]);
-    let first = rays[0].cross(rays[1]);
-    for i in 0..4 {
-        let n = rays[i].cross(rays[(i + 1) % 4]);
-        let length = n.len();
-        if !length.is_finite() || length <= minimum || n.dot(first) <= cosine * length * first.len()
-        {
-            return Err("expected a planar convex quad".into());
-        }
-    }
+    quad_quality(p, minimum, cosine).ok_or("expected a planar convex quad")?;
     let mut triangulator = CornerTriangulator::default();
     for _ in 0..4 {
         let result = triangulator.triangles(&ids.map(|i| points[i]))?;
@@ -3977,4 +3968,146 @@ impl<'a> PanelLineage<'a> {
         selected.extend(changed);
         Ok((map.picks(points)?, sides, selected))
     }
+}
+
+/// A directed boundary with a corresponding loop on the reverse surface.
+/// Offsets move existing samples before the two rings are connected.
+pub struct BackingLoop {
+    pub perimeter: Vec<usize>,
+    pub offsets: Option<Vec<crate::math::Vec3>>,
+    pub inner: Vec<[f64; 3]>,
+    pub reverse: bool,
+}
+
+fn quad_quality(p: [crate::math::Vec3; 4], minimum: f64, cosine: f64) -> Option<f64> {
+    let rays = std::array::from_fn::<_, 4, _>(|i| p[(i + 1) % 4] - p[i]);
+    let first = rays[0].cross(rays[1]);
+    let mut smallest = f64::INFINITY;
+    let mut largest = 0.0f64;
+    for i in 0..4 {
+        let n = rays[i].cross(rays[(i + 1) % 4]);
+        let length = n.len();
+        if !length.is_finite() || length <= minimum || n.dot(first) <= cosine * length * first.len()
+        {
+            return None;
+        }
+        smallest = smallest.min(length);
+        largest = largest.max(length);
+    }
+    Some(smallest / largest)
+}
+
+/// Pair compatible neighboring ears by the ratio of minimum to maximum
+/// corner area. Resolve ties by descending triangle indices, keeping
+/// unmatched triangles in source order. The returned polygons are local
+/// indices in the winding of the input loop.
+pub fn cap_polygons(
+    points: &[[f64; 3]],
+    minimum: f64,
+    cosine: f64,
+) -> Result<Vec<Vec<usize>>, String> {
+    use crate::math::Vec3;
+    if !minimum.is_finite() || minimum < 0. || !(0.0..1.).contains(&cosine) {
+        return Err("invalid cap quality limits".into());
+    }
+    let triangles = CornerTriangulator::default().triangles(points)?;
+    let mut earlier = std::collections::HashMap::new();
+    let mut choices = Vec::new();
+    for (i, t) in triangles.iter().enumerate() {
+        for j in 0..3 {
+            let [a, b, c] = [t[j], t[(j + 1) % 3], t[(j + 2) % 3]];
+            if let Some(&(k, d)) = earlier.get(&(b, a)) {
+                let ids = [a, d, b, c];
+                if let Some(score) =
+                    quad_quality(ids.map(|v| Vec3::from_array(points[v])), minimum, cosine)
+                {
+                    choices.push((score, (i, k, ids)));
+                }
+            }
+            if earlier.insert((a, b), (i, c)).is_some() {
+                return Err("duplicate directed cap side".into());
+            }
+        }
+    }
+    choices.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut taken = vec![false; triangles.len()];
+    let mut result = Vec::new();
+    for (_, (a, b, ids)) in choices {
+        if !taken[a] && !taken[b] {
+            taken[a] = true;
+            taken[b] = true;
+            result.push(ids.to_vec());
+        }
+    }
+    for (i, t) in triangles.iter().enumerate() {
+        if !taken[i] {
+            result.push(t.to_vec());
+        }
+    }
+    Ok(result)
+}
+
+/// Extend a partial mesh along oriented loops, then discard unused points
+/// in ascending source order. Caller checks final solid intersections.
+/// The input mesh is consumed so no partial edit escapes on failure.
+pub fn back_loops(
+    mut mesh: crate::mesh::PolyMesh,
+    loops: Vec<BackingLoop>,
+    minimum: f64,
+    cosine: f64,
+) -> Result<crate::mesh::PolyMesh, String> {
+    use crate::math::Vec3;
+    let n = mesh.verts.len();
+    if mesh.faces.is_empty()
+        || mesh.verts.iter().any(|p| !p.is_finite())
+        || mesh
+            .faces
+            .iter()
+            .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= n))
+    {
+        return Err("invalid input patch".into());
+    }
+    let mut offsets = std::collections::HashSet::new();
+    for item in loops {
+        let mut rim = item.perimeter;
+        let m = rim.len();
+        if m < 3
+            || m != item.inner.len()
+            || rim.iter().any(|&v| v >= n)
+            || rim.iter().collect::<std::collections::HashSet<_>>().len() != m
+        {
+            return Err("expected two matching simple loops".into());
+        }
+        if item.reverse {
+            rim.reverse()
+        }
+        if let Some(shifts) = item.offsets {
+            if shifts.len() != m {
+                return Err("missing boundary displacements".into());
+            }
+            for (&id, shift) in rim.iter().zip(shifts) {
+                mesh.verts[id] += shift;
+                if !offsets.insert(id) || !mesh.verts[id].is_finite() {
+                    return Err("invalid or repeated displacement".into());
+                }
+            }
+        }
+        let cap = cap_polygons(&item.inner, minimum, cosine)?;
+        let base = mesh.verts.len();
+        mesh.verts
+            .extend(item.inner.into_iter().map(Vec3::from_array));
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            mesh.add_face(vec![rim[i], rim[prev], base + prev, base + i], 0, None);
+        }
+        for poly in cap {
+            mesh.add_face(
+                poly.into_iter().rev().map(|j| j + base).collect::<Vec<_>>(),
+                0,
+                None,
+            );
+        }
+    }
+    mesh.compact_unused_verts();
+    Ok(mesh)
 }

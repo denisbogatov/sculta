@@ -798,3 +798,338 @@ impl<'a> ThroughSlot<'a> {
         Ok(SlotTransfer { addresses, cuts, retained, layers })
     }
 }
+
+/// Equal radii on the two axes perpendicular to the link.
+pub fn square_profile(radius: f64) -> Result<[[f64; 2]; 4], String> {
+    let r = radius;
+    if !r.is_finite() || r <= 0. {
+        return Err("expected positive skin radius".into());
+    }
+    Ok([[-r, -r], [r, -r], [r, r], [-r, r]])
+}
+
+/// Preserve the original sign and alignment test on stored quads without
+/// replacing supplied face directions by normals recalculated after rounding.
+pub fn check_stored_quads(
+    mesh: &PolyMesh,
+    normals: &[[f64; 3]],
+) -> Result<(), String> {
+    if mesh.faces.is_empty() || mesh.faces.len() != normals.len() {
+        return Err("expected one direction per stored quad".into());
+    }
+    for (face, &normal) in mesh.faces.iter().zip(normals) {
+        let ring: [usize; 4] = face.verts.as_slice().try_into().map_err(|_| "expected stored quad")?;
+        if ring.iter().any(|&v| v >= mesh.verts.len()) {
+            return Err("invalid stored corner".into());
+        }
+        let points = ring.map(|v| mesh.verts[v].to_array());
+        let vector = Vec3::from_array(crate::boundary::polygon_vector(points, true));
+        let magnitude = vector.len();
+        let n = Vec3::from_array(normal);
+        if !n.is_finite() || !magnitude.is_finite() || magnitude == 0.
+            || vector.dot(n) < 0.999999 * magnitude
+        {
+            return Err("the stored mesh would lose its face directions".into());
+        }
+    }
+    Ok(())
+}
+
+/// Recover station IDs and sample the six original charts along a single
+/// axis-aligned link. The station numbers follow the directed source edge.
+pub fn skin_panels(
+    source: &PolyMesh,
+    edge: [usize; 2],
+    radius: f64,
+    stored: &PolyMesh,
+    normals: &[[f64; 3]],
+    fields: &[crate::boundary::CornerField],
+) -> Result<(Vec<[i32; 3]>, PanelTransfer), String> {
+    let axes = box_panels(source)?;
+    let path = source.skin_link_path(edge, radius)?;
+    let count = path.len();
+    let nf = 4 * (count - 1) + 2;
+    if !(2..=17).contains(&count) || stored.verts.len() != count * 4
+        || stored.faces.len() != nf || normals.len() != 4 * nf
+    {
+        return Err("unexpected skin stations or corners".into());
+    }
+    let start = path[0].to_array();
+    let end = path[count - 1].to_array();
+    let axis = (0..3).find(|&k| start[k] != end[k]).ok_or("collapsed skin edge")?;
+    let mut addresses = Vec::new();
+    for point in &stored.verts {
+        if !point.is_finite() { return Err("nonfinite skin point".into()); }
+        let p = point.to_array();
+        let distance = |q: &Vec3| (q.to_array()[axis] - p[axis]).abs();
+        let (id, station) = path.iter().enumerate()
+            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b))).ok_or("empty skin link")?;
+        if distance(station) > 6e-7 + 2e-7 * p[axis].abs() {
+            return Err("skin point left its station".into());
+        }
+        let mut address = [id as i32, 0, 0];
+        let mut next = 1;
+        for k in 0..3 {
+            if k == axis { continue; }
+            let delta = p[k] - start[k];
+            if (delta.abs() - radius).abs() > 1e-6 {
+                return Err("skin point left its square section".into());
+            }
+            address[next] = if delta < 0. { -1 } else { 1 };
+            next += 1;
+        }
+        if addresses.contains(&address) { return Err("duplicate skin corner".into()); }
+        addresses.push(address);
+    }
+    let before = source.aabb();
+    let after = stored.aabb();
+    let span = (after.max - after.min).to_array();
+    let size = (before.max - before.min).to_array();
+    if span.iter().any(|&d| d <= 0.) { return Err("collapsed skin extent".into()); }
+    let mut layers = PanelTransfer::new();
+    for (i, face) in stored.faces.iter().enumerate() {
+        if face.verts.len() != 4 { return Err("expected skin quad".into()); }
+        let (points, normal, _) = stored_panel(stored, i)?;
+        let n = normal.to_array();
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| {
+            (a[k] - b[k]).abs() <= 1e-6 + 1e-5 * b[k].abs()
+        });
+        if normals[4*i..4*i+4].iter().any(|&p| !near(n, p)) {
+            return Err("expected flat skin wall normals".into());
+        }
+        let donor = axes.iter().position(|&(k, side)| {
+            let mut direction = [0.; 3];
+            direction[k] = if side == 0 { -1. } else { 1. };
+            near(direction, n)
+        }).ok_or("missing skin panel direction")?;
+        let mapped: Vec<_> = points.iter().map(|&p| {
+            let delta = (p - after.min).to_array();
+            Vec3::from_array(std::array::from_fn(|k| before.min.to_array()[k] + delta[k] / span[k] * size[k]))
+        }).collect();
+        layers.append(fields, vec![donor], &mapped, normal, false)?;
+    }
+    Ok((addresses, layers))
+}
+
+/// Rectangular section of a closed revolution. Source coordinates use the
+/// kernel's Z-up frame. Stored positions and normals use the Y-up frame.
+pub struct RadialSection {
+    pub profile: [[f64; 2]; 4],
+    order: [usize; 4],
+    source: [[f64; 3]; 4],
+}
+
+pub struct RevolutionMap {
+    pub stations: Vec<[usize; 2]>,
+    pub edges: Vec<[usize; 2]>,
+    pub corners: Vec<usize>,
+}
+
+impl RadialSection {
+    pub fn new(source: [[f64; 3]; 4]) -> Result<Self, String> {
+        if source.iter().any(|p| p[2] != 0. || p[1] < 0.001 || !p.iter().all(|x| x.is_finite())) {
+            return Err("select a radial panel on the zero plane".into());
+        }
+        let lo = |k: usize| source.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+        let hi = |k: usize| source.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max);
+        if lo(0) == hi(0) || lo(1) == hi(1) {
+            return Err("collapsed radial section".into());
+        }
+        let profile = [[lo(1), lo(0)], [hi(1), lo(0)], [hi(1), hi(0)], [lo(1), hi(0)]];
+        let mut order = [0; 4];
+        for (i, [r, x]) in profile.into_iter().enumerate() {
+            order[i] = source.iter().position(|p| *p == [x, r, 0.]).ok_or("missing radial corner")?;
+        }
+        if (0..4).any(|k| order[k].abs_diff(order[(k + 1) % 4]) == 2) {
+            return Err("crossed radial perimeter".into());
+        }
+        Ok(Self { profile, order, source })
+    }
+
+    /// Keep analytic cylinder samples. Their alignment with the directed
+    /// chord, not equality to the flat polygon normal, certifies the sweep.
+    pub fn inspect(
+        &self,
+        mesh: &PolyMesh,
+        steps: usize,
+        normals: &[[f64; 3]],
+    ) -> Result<RevolutionMap, String> {
+        if !matches!(steps, 8 | 16) || mesh.verts.len() != 4 * steps
+            || mesh.faces.len() != 4 * steps || normals.len() != 16 * steps
+        {
+            return Err("expected four complete revolution bands".into());
+        }
+        let mut stations = vec![[usize::MAX; 2]; mesh.verts.len()];
+        let mut owners = vec![usize::MAX; mesh.verts.len()];
+        let mut edges = Vec::new();
+        let mut corners = Vec::new();
+        for (i, face) in mesh.faces.iter().enumerate() {
+            let band = i / steps;
+            let j = i % steps;
+            let next = (j + 1) % steps;
+            let a = self.order[band];
+            let b = self.order[(band + 1) % 4];
+            edges.push([a, b]);
+            if face.verts.len() != 4 { return Err("expected a revolution quad".into()); }
+            for (&v, address) in face.verts.iter().zip([[a, j], [a, next], [b, next], [b, j]]) {
+                let [corner, step] = address;
+                let id = corner * steps + step;
+                if v >= stations.len() || (owners[id] != usize::MAX && owners[id] != v)
+                    || (stations[v][0] != usize::MAX && stations[v] != address)
+                {
+                    return Err("inconsistent revolution junction".into());
+                }
+                owners[id] = v;
+                stations[v] = address;
+                corners.push(corner);
+            }
+            let [p, q, r] = [0, 1, 2].map(|k| mesh.verts[face.verts[k]]);
+            let axis = (q - p).cross(r - p).normalized();
+            for &sample in &normals[4*i..4*i+4] {
+                let n = Vec3::from_array(sample);
+                if !n.is_finite() || (n.len() - 1.).abs() > 1.1e-5 || axis.dot(n) <= 0.97 {
+                    return Err("revolved normal disagrees with wall winding".into());
+                }
+            }
+        }
+        for (&[corner, step], p) in stations.iter().zip(&mesh.verts) {
+            let [x, radius, _] = *self.source.get(corner).ok_or("unused revolution point")?;
+            let (sin, cos) = (step as f64 * std::f64::consts::TAU / steps as f64).sin_cos();
+            let expected = [x, radius * sin, -radius * cos];
+            if !p.is_finite() || (0..3).any(|k| {
+                (p.to_array()[k] - expected[k]).abs() > 6e-7 + 2e-7 * expected[k].abs()
+            }) {
+                return Err("revolution stations disagree with the original profile".into());
+            }
+        }
+        Ok(RevolutionMap { stations, edges, corners })
+    }
+}
+
+/// Exact ancestry on the stored dual grid. The original eight corner IDs
+/// drive selection. Retained IDs for a revision refer to the preceding grid.
+pub struct GridTransfer {
+    pub original: Vec<(usize, usize)>,
+    pub points: Vec<(usize, usize)>,
+    pub faces: Vec<(usize, usize)>,
+    pub edges: Vec<[usize; 2]>,
+    pub uv: Vec<[f64; 2]>,
+}
+
+fn exact_grid(mesh: &PolyMesh) -> Result<HashMap<[u64; 3], usize>, String> {
+    let mut ids = HashMap::with_capacity(mesh.verts.len());
+    for (i, p) in mesh.verts.iter().enumerate() {
+        let key = p.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() });
+        if !p.is_finite() || ids.insert(key, i).is_some() {
+            return Err("invalid or duplicate grid station".into());
+        }
+    }
+    Ok(ids)
+}
+
+fn grid_quad(mesh: &PolyMesh, i: usize) -> Result<[usize; 4], String> {
+    let q: [usize; 4] = mesh.faces[i].verts.as_slice().try_into().map_err(|_| "expected a grid quad")?;
+    if q.iter().enumerate().any(|(i, v)| *v >= mesh.verts.len() || q[..i].contains(v)) {
+        return Err("invalid grid quad".into());
+    }
+    Ok(q)
+}
+
+fn grid_borders(
+    source: &PolyMesh,
+    stored: &PolyMesh,
+    donors: &[usize],
+    selected: &[[usize; 2]],
+) -> Result<Vec<[usize; 2]>, String> {
+    if selected.is_empty() { return Ok(Vec::new()); }
+    let edges = |m: &PolyMesh| crate::boundary::polygon_edges(m.faces.iter().map(|q| q.verts.as_slice()));
+    let old = edges(source)?;
+    let mut borders = HashMap::new();
+    for &edge in selected {
+        let mut key = edge;
+        key.sort_unstable();
+        let id = old.edges.iter().position(|&e| e == key).ok_or("missing selected box edge")?;
+        let mut pair = old.owners[id].clone();
+        pair.sort_unstable();
+        borders.insert(pair, false);
+    }
+    let new = edges(stored)?;
+    let mut result = Vec::new();
+    for (edge, owners) in new.edges.into_iter().zip(new.owners) {
+        let mut pair: Vec<_> = owners.into_iter().map(|i| donors[i]).collect();
+        pair.sort_unstable();
+        if let Some(found) = borders.get_mut(&pair) {
+            *found = true;
+            result.push(edge);
+        }
+    }
+    if borders.values().any(|&v| !v) { return Err("selected box edge lost its panel boundary".into()); }
+    Ok(result)
+}
+
+/// Sample each directed chart in the exact parameterization of the source
+/// rectangle, after rounding to the saved mesh representation.
+pub fn transfer_grid(
+    source: &PolyMesh,
+    previous: &PolyMesh,
+    stored: &PolyMesh,
+    donors: &[usize],
+    normals: &[[f64; 3]],
+    charts: &[[[f64; 2]; 4]; 6],
+    selected: &[[usize; 2]],
+) -> Result<GridTransfer, String> {
+    box_panels(source)?;
+    if stored.faces.len() != donors.len() || donors.len() != normals.len()
+        || stored.verts.len() != donors.len() + 2 || previous.verts.len() >= stored.verts.len()
+        || charts.iter().flatten().flatten().any(|x| !x.is_finite())
+    {
+        return Err("expected a finer dual grid and its panel sources".into());
+    }
+    let current = exact_grid(stored)?;
+    let remap = |mesh: &PolyMesh| -> Result<Vec<_>, String> {
+        let mut pairs: Vec<_> = exact_grid(mesh)?.into_iter()
+            .filter_map(|(key, id)| current.get(&key).map(|&v| (v, id))).collect();
+        pairs.sort_unstable();
+        Ok(pairs)
+    };
+    let original = remap(source)?;
+    if original.len() != 8 { return Err("missing original box corner".into()); }
+    let points = remap(previous)?;
+    let mut kept = vec![None; stored.verts.len()];
+    for &(new, old) in &points { kept[new] = Some(old); }
+    let mut previous_faces = HashMap::new();
+    for i in 0..previous.faces.len() {
+        let mut key = grid_quad(previous, i)?;
+        key.sort_unstable();
+        if previous_faces.insert(key, i).is_some() { return Err("duplicate previous grid face".into()); }
+    }
+    let mut faces = Vec::new();
+    let mut uv = Vec::with_capacity(stored.faces.len() * 4);
+    for (i, &id) in donors.iter().enumerate() {
+        let quad = grid_quad(stored, i)?;
+        if let [Some(a), Some(b), Some(c), Some(d)] = quad.map(|v| kept[v]) {
+            let mut key = [a, b, c, d];
+            key.sort_unstable();
+            if let Some(&j) = previous_faces.get(&key) { faces.push((i, j)); }
+        }
+        if id >= 6 { return Err("missing grid donor".into()); }
+        let [a, b, _, d] = grid_quad(source, id)?.map(|v| source.verts[v]);
+        let (u, v) = (b - a, d - a);
+        let normal = u.cross(v).normalized();
+        if normal.to_array() != normals[i] { return Err("grid panel changed winding".into()); }
+        let [p, q, r, w] = charts[id];
+        for corner in quad {
+            let offset = stored.verts[corner] - a;
+            let s = offset.dot(u) / u.len_sq();
+            let t = offset.dot(v) / v.len_sq();
+            if offset.dot(normal) != 0. || !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
+                return Err("dual corner left its source rectangle".into());
+            }
+            uv.push(std::array::from_fn(|k| {
+                (1. - t) * ((1. - s) * p[k] + s * q[k]) + t * ((1. - s) * w[k] + s * r[k])
+            }));
+        }
+    }
+    let edges = grid_borders(source, stored, donors, selected)?;
+    Ok(GridTransfer { original, points, faces, edges, uv })
+}
