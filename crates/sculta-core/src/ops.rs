@@ -1002,29 +1002,9 @@ pub enum BevelMeasure {
 
 // Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
 // slide_dist, offset_meet_lines_percent_or_absolute and offset_on_edge_between.
-#[derive(Clone, Copy)]
-enum LegSlide {
-    Percent(f64),
-    Absolute(f64),
-}
+use crate::spatial::LegSlide;
 
 impl LegSlide {
-    fn distance(self, length: f64) -> Result<f64, String> {
-        let d = match self {
-            Self::Percent(fraction) => fraction * length,
-            Self::Absolute(distance) => distance,
-        };
-        if !d.is_finite() || d <= 1e-12 || d >= length {
-            return Err("bevel: slide must stay inside the adjacent leg".into());
-        }
-        Ok(d)
-    }
-
-    fn along(self, ray: Vec3) -> Result<Vec3, String> {
-        let length = ray.len();
-        Ok(ray * (self.distance(length)? / length))
-    }
-
     // Work relative to the common corner. The two far legs need not
     // be parallel to either of the legs at the corner.
     fn meet(self, incoming: Vec3, outgoing: Vec3, before: Vec3, after: Vec3) -> Result<Vec3, String> {
@@ -1179,13 +1159,10 @@ fn prepare_bevel(
             }
             // Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
             // bevel_vert_construct. Face normals give the supplementary angle.
-            let half = mesh.dihedral_angle(left, right) * 0.5;
-            let divisor = match measure {
-                BevelMeasure::Width => 2.0 * half.cos(),
-                BevelMeasure::Depth => half.sin(),
-                _ => unreachable!(),
-            };
-            let ratio = if divisor < 1e-6 { 0.01 } else { divisor.recip() };
+            let ratio = crate::spatial::bevel_offset_ratio(
+                mesh.dihedral_angle(left, right),
+                matches!(measure, BevelMeasure::Width),
+            );
             if !(width * ratio).is_finite() || width * ratio <= 1e-7 {
                 return Err("bevel: invalid derived face offset".into());
             }

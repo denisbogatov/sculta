@@ -7238,6 +7238,151 @@ impl BevelRuns {
     }
 }
 
+/// Convert a measured width or depth to an edge offset ratio.
+/// Blender Authors, GPL-2.0-or-later, fbe6228777e7 bmesh_bevel.cc,
+/// bevel_vert_construct. Face normals give the supplementary angle.
+pub fn bevel_offset_ratio(dihedral: f64, width: bool) -> f64 {
+    let half = dihedral * 0.5;
+    let divisor = if width { 2. * half.cos() } else { half.sin() };
+    if divisor < 1e-6 {
+        0.01
+    } else {
+        divisor.recip()
+    }
+}
+
+/// Support positions on an edge bevel. Percent is a fraction of each
+/// incident leg, Absolute a distance in the units of the input points.
+/// Blender Authors (GPL-2.0-or-later), fbe6228777e7 bmesh_bevel.cc,
+/// slide_dist and offset_meet_lines_percent_or_absolute.
+#[derive(Clone, Copy)]
+pub enum LegSlide {
+    Percent(f64),
+    Absolute(f64),
+}
+impl LegSlide {
+    pub fn distance(self, length: f64) -> Result<f64, String> {
+        let d = match self {
+            Self::Percent(fraction) => fraction * length,
+            Self::Absolute(distance) => distance,
+        };
+        if !length.is_finite() || !d.is_finite() || d <= 1e-12 || d >= length {
+            return Err("bevel: slide must stay inside the adjacent leg".into());
+        }
+        Ok(d)
+    }
+    pub fn along(self, ray: Vec3) -> Result<Vec3, String> {
+        let length = ray.len();
+        Ok(ray * (self.distance(length)? / length))
+    }
+
+    /// Check all four corners against the incident leg or, for a welded
+    /// pair, against both offset segments. No corner may be reused.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::LegSlide,math::Vec3};
+    /// let p=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y,Vec3::Z,Vec3::X+Vec3::Z];
+    /// let q=[Vec3::Y*0.1,Vec3::X+Vec3::Y*0.1,Vec3::Z*0.1,Vec3::X+Vec3::Z*0.1];
+    /// LegSlide::Percent(0.1).verify(&p,[0,1],[&[0,1,2,3],&[1,0,4,5]],q,&[],2e-6).unwrap();
+    /// ```
+    pub fn verify(
+        self,
+        p: &[Vec3],
+        ends: [usize; 2],
+        rows: [&[usize]; 2],
+        corners: [Vec3; 4],
+        adjacent: &[[usize; 2]],
+        tol: f64,
+    ) -> Result<(), String> {
+        if !tol.is_finite()
+            || tol < 0.
+            || ends[0] == ends[1]
+            || !corners.iter().all(|q| q.is_finite())
+        {
+            return Err("Invalid slide input".into());
+        }
+        let mut used = [false; 4];
+        let slide =
+            |v: usize, w: usize| -> Result<Vec3, String> { Ok(p[v] + self.along(p[w] - p[v])?) };
+        let on = |q: Vec3, a: Vec3, b: Vec3| {
+            let len = (b - a).len();
+            if len <= 1e-9 {
+                return false;
+            }
+            let dir = (b - a) / len;
+            (-tol..=len + tol).contains(&(q - a).dot(dir)) && (q - a).cross(dir).len() <= tol
+        };
+        for row in rows {
+            if row.len() < 3 || row.iter().any(|&v| v >= p.len()) {
+                return Err("Invalid slide support".into());
+            }
+            for [v, other] in [ends, [ends[1], ends[0]]] {
+                let k = row
+                    .iter()
+                    .position(|&i| i == v)
+                    .ok_or("Missing slide endpoint")?;
+                let n = row.len();
+                let step = if row[(k + n - 1) % n] == other {
+                    1
+                } else if row[(k + 1) % n] == other {
+                    n - 1
+                } else {
+                    return Err("Missing slide edge".into());
+                };
+                let w = row[(k + step) % n];
+                let expected = slide(v, w)?;
+                let lines = if adjacent.iter().any(|&e| e == [v, w] || e == [w, v]) {
+                    Some((
+                        slide(other, row[(k + 2 * (n - step)) % n])?,
+                        slide(v, other)?,
+                        slide(w, row[(k + 2 * step) % n])?,
+                    ))
+                } else {
+                    None
+                };
+                let mut hits = (0..4).filter(|&i| {
+                    !used[i]
+                        && match lines {
+                            Some((far, across, opposite)) => {
+                                on(corners[i], expected, far) && on(corners[i], across, opposite)
+                            }
+                            None => (corners[i] - expected).len() <= tol,
+                        }
+                });
+                let i = hits.next().ok_or("Unmatched bevel slide")?;
+                if hits.next().is_some() {
+                    return Err("Ambiguous bevel slide".into());
+                }
+                used[i] = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Offset from the original support quads, in metres. A width spans
+/// the two rails. A depth measures inward from the old edge.
+pub fn measured_quad_offset(
+    supports: [[[f64; 3]; 4]; 2],
+    amount_mm: f64,
+    width: Option<bool>,
+) -> Result<f64, String> {
+    let mut offset = amount_mm / 1000.;
+    if let Some(w) = width {
+        let [a, b] = supports;
+        let x = quad_direction(a, 1e-12)?;
+        let y = quad_direction(b, 1e-12)?;
+        if x.len() < 1. - 1e-8 || y.len() < 1. - 1e-8 {
+            return Err("Degenerate bevel support".into());
+        }
+        offset *= bevel_offset_ratio(x.dot(y).clamp(-1., 1.).acos(), w);
+    }
+    if !offset.is_finite() || offset <= 0. {
+        return Err("Invalid bevel offset".into());
+    }
+    Ok(offset)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
