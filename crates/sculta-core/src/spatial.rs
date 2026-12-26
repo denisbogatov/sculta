@@ -3986,6 +3986,137 @@ pub fn supported_directions(
     Ok(keep)
 }
 
+/// Rules for carrying sampled directions across an edit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirectionEdit {
+    Sample,
+    FixedPlane,
+    ReverseQuads,
+    Reflected,
+    Scaled,
+}
+
+/// Resolve sampled split normals in destination corner order. A reversed
+/// quad must keep the original first corner and positions. Scaled and
+/// reflected samples are already transformed and cannot be regenerated.
+///
+/// ```
+/// use sculta_core::spatial::{resolve_directions,DirectionEdit};
+/// let a=[[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]];
+/// let order=[0,3,2,1];
+/// let changed=resolve_directions(&a,&order.map(|i|a[i]),&[4],&[4],&order.map(Some),
+///     vec![[0.,0.,1.];4],&[[0.,0.,-1.];4],vec![true;4],&[],DirectionEdit::ReverseQuads,1e-6).unwrap();
+/// assert_eq!(changed,(vec![[0.,0.,-1.];4],vec![true;4]));
+/// ```
+pub fn resolve_directions(
+    source: &[[f64; 3]],
+    output: &[[f64; 3]],
+    original: &[usize],
+    sizes: &[usize],
+    donors: &[Option<usize>],
+    mut normals: Vec<[f32; 3]>,
+    display: &[[f32; 3]],
+    mut valid: Vec<bool>,
+    walls: &[usize],
+    edit: DirectionEdit,
+    tolerance: f64,
+) -> Result<(Vec<[f32; 3]>, Vec<bool>), String> {
+    use DirectionEdit::*;
+    let count = output.len();
+    if valid.len() != count
+        || normals.len() != count
+        || display.len() != count
+        || donors.len() != count
+        || original.iter().any(|&v| v < 3)
+        || original.iter().try_fold(0usize, |n, &k| n.checked_add(k)) != Some(source.len())
+        || !display
+            .iter()
+            .chain(&normals)
+            .flatten()
+            .all(|v| v.is_finite())
+    {
+        return Err("invalid direction streams".into());
+    }
+    let ordered = original == sizes && donors.iter().enumerate().all(|(i, &v)| v == Some(i));
+    if edit == Scaled && (!ordered || !valid.iter().all(|&v| v) || !walls.is_empty()) {
+        return Err("scale requires ordered normals".into());
+    }
+    if edit == ReverseQuads {
+        if original != sizes
+            || sizes.iter().any(|&v| v != 4)
+            || source.len() != count
+            || !valid.iter().all(|&v| v)
+        {
+            return Err("expected complete quad normals".into());
+        }
+        let mut flipped = Vec::new();
+        for i in (0..count).step_by(4) {
+            let reverse = donors[i + 1] == Some(i + 3);
+            for j in i..i + 4 {
+                let prior = if reverse && j > i { i + 4 - (j - i) } else { j };
+                if donors[j] != Some(prior) || output[j] != source[prior] {
+                    return Err("invalid reversed quad".into());
+                }
+                if reverse {
+                    normals[j] = normals[j].map(|v| -v);
+                    flipped.push(j);
+                }
+            }
+        }
+        // Preserve exact flat display zeros for a wholly geometric reversal.
+        if flipped.iter().all(|&i| normals[i] == display[i]) {
+            for i in flipped {
+                normals[i] = display[i];
+            }
+        }
+    }
+    if edit != Scaled {
+        let keep = supported_directions(
+            source,
+            output,
+            sizes,
+            donors,
+            &normals,
+            display,
+            edit == FixedPlane && ordered,
+            tolerance,
+        )?;
+        for (v, k) in valid.iter_mut().zip(keep) {
+            *v &= k;
+        }
+    }
+    let mut wall = vec![false; sizes.len()];
+    for &i in walls {
+        *wall.get_mut(i).ok_or("unknown wall")? = true;
+    }
+    let vector = |v: [f32; 3]| Vec3::from_array(v.map(f64::from));
+    let mut i = 0;
+    for (&size, is_wall) in sizes.iter().zip(wall) {
+        for _ in 0..size {
+            let g = vector(display[i]);
+            if is_wall {
+                normals[i] = display[i];
+                valid[i] = (g.len() - 1.).abs() <= 1e-6;
+            } else {
+                let n = vector(normals[i]);
+                let length = n.len();
+                valid[i] &= length > 1e-8 && n.dot(g) > 0.;
+                let normalize = (length - 1.).abs() > 1e-6;
+                if matches!(edit, Scaled | Reflected) && (!valid[i] || normalize) {
+                    return Err("cannot preserve transformed normal".into());
+                }
+                if !valid[i] {
+                    normals[i] = display[i];
+                } else if normalize {
+                    normals[i] = (n / length).to_array().map(|v| v as f32);
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok((normals, valid))
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
