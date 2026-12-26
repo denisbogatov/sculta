@@ -8767,6 +8767,188 @@ pub fn resize_ratio(initial: f64, current: f64, target: f64, minimum: f64) -> Re
     Ok(target / initial)
 }
 
+/// Relative footprint of an axis-aligned rectangular contact. Coordinates of
+/// the four seat corners use the two remaining axes in increasing order.
+pub struct RectangularSeat {
+    pub side: i32,
+    pub center: [f64; 2],
+    pub size: [f64; 3],
+    pub corners: [[f64; 2]; 4],
+    pub layout: Vec<[i64; 3]>,
+}
+
+impl RectangularSeat {
+    pub fn inspect(
+        moving: &[[Vec3; 3]],
+        support: &[[Vec3; 3]],
+        points: &[Vec3],
+        epsilon: f64,
+        scale: f64,
+    ) -> Option<Self> {
+        if points.is_empty()
+            || !epsilon.is_finite()
+            || epsilon < 0.
+            || !scale.is_finite()
+            || scale <= 0.
+        {
+            return None;
+        }
+        let bounds = |tris: &[[Vec3; 3]]| Envelope::measure(tris.iter().flatten().copied()).ok();
+        let a = bounds(moving)?;
+        let b = bounds(support)?;
+        if a.shortest.min(b.shortest) <= epsilon {
+            return None;
+        }
+        let lo = a.bounds.min.to_array();
+        let hi = a.bounds.max.to_array();
+        let low = b.bounds.min.to_array();
+        let high = b.bounds.max.to_array();
+        let mut joint = None;
+        for i in 0..3 {
+            for (sign, x, y) in [(1, lo[i], high[i]), (-1, hi[i], low[i])] {
+                if (x - y).abs() <= epsilon && joint.replace((i, sign, x, y)).is_some() {
+                    return None;
+                }
+            }
+        }
+        let (axis, sign, x, y) = joint?;
+        let uv = [[1, 2], [0, 2], [0, 1]][axis];
+        // Encode each projected endpoint by its pair of rectangle sides.
+        // Two triangles cover a rectangle iff they meet across a diagonal.
+        let rectangle = |tris: &[[Vec3; 3]], plane: f64| -> Option<[[f64; 2]; 4]> {
+            let mut rows = tris.iter().filter(|tri| {
+                tri.iter()
+                    .all(|v| (v.to_array()[axis] - plane).abs() <= epsilon)
+            });
+            let pair = [rows.next()?, rows.next()?];
+            if rows.next().is_some() {
+                return None;
+            }
+            let bounds = Envelope::measure(pair.iter().flat_map(|t| t.iter().copied())).ok()?;
+            let sides = uv.map(|i| {
+                [
+                    bounds.bounds.min.to_array()[i],
+                    bounds.bounds.max.to_array()[i],
+                ]
+            });
+            if sides.iter().any(|s| s[0] == s[1]) {
+                return None;
+            }
+            let corners = std::array::from_fn::<_, 4, _>(|i| [sides[0][i / 2], sides[1][i % 2]]);
+            let mut masks = [0u8; 2];
+            for (t, row) in pair.iter().enumerate() {
+                for v in *row {
+                    let p = uv.map(|i| v.to_array()[i]);
+                    masks[t] |= 1 << corners.iter().position(|q| *q == p)?;
+                }
+                if masks[t].count_ones() != 3 {
+                    return None;
+                }
+            }
+            matches!(masks[0] & masks[1], 0b1001 | 0b0110).then_some(corners)
+        };
+        let seat = rectangle(moving, x)?;
+        let face = rectangle(support, y)?;
+        if (0..2).any(|i| seat[0][i] < face[0][i] - epsilon || seat[3][i] > face[3][i] + epsilon) {
+            return None;
+        }
+        let mut layout = Vec::with_capacity(points.len());
+        let span = a.size.to_array();
+        for p in points {
+            let q = std::array::from_fn::<_, 3, _>(|i| {
+                ((p.to_array()[i] - lo[i]) / span[i] * scale).round_ties_even()
+            });
+            if q.iter()
+                .any(|v| !v.is_finite() || v.abs() >= i64::MAX as f64)
+            {
+                return None;
+            }
+            layout.push(q.map(|v| v as i64));
+        }
+        layout.sort_unstable();
+        if layout.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        let parent = b.size.to_array();
+        let center = uv.map(|i| (lo[i] + hi[i] - low[i] - high[i]) / (2. * parent[i]));
+        let size = std::array::from_fn(|i| span[i] / parent[i]);
+        let corners = seat.map(|p| std::array::from_fn(|j| (p[j] - low[uv[j]]) / parent[uv[j]]));
+        Some(Self {
+            side: sign * (axis as i32 + 1),
+            center,
+            size,
+            corners,
+            layout,
+        })
+    }
+}
+
+/// First minimum in each directed loop. Ordering uses either stable labels
+/// or exact coordinates, never a tolerance or a reversed cycle.
+pub fn loop_origins(
+    points: &[Vec3],
+    ids: Option<&[u64]>,
+    sizes: &[u32],
+    corners: &[u32],
+) -> Result<Vec<usize>, String> {
+    if ids.is_some_and(|v| v.len() != points.len()) || points.iter().any(|v| !v.is_finite()) {
+        return Err("invalid loop keys".into());
+    }
+    let mut result = Vec::with_capacity(sizes.len());
+    let mut offset = 0;
+    for &size in sizes {
+        let n = size as usize;
+        if n < 3 || n > corners.len() - offset {
+            return Err("invalid loop size".into());
+        }
+        let row = &corners[offset..offset + n];
+        let mut first = 0;
+        for (i, &id) in row.iter().enumerate() {
+            let v = id as usize;
+            if v >= points.len() {
+                return Err("unknown corner".into());
+            }
+            let u = row[first] as usize;
+            let earlier = match ids {
+                Some(labels) => labels[v] < labels[u],
+                None => points[v].to_array() < points[u].to_array(),
+            };
+            if earlier {
+                first = i;
+            }
+        }
+        result.push(first);
+        offset += n;
+    }
+    if offset != corners.len() {
+        return Err("unclaimed corner".into());
+    }
+    Ok(result)
+}
+
+/// Return the number of displacements strictly above a threshold and the
+/// largest length, both measured after converting to reporting units.
+pub fn movement_summary(
+    pairs: &[[Vec3; 2]],
+    units: f64,
+    threshold: f64,
+) -> Result<(usize, f64), String> {
+    if !units.is_finite() || units <= 0. || !threshold.is_finite() || threshold < 0. {
+        return Err("invalid measurement units".into());
+    }
+    let mut count = 0;
+    let mut peak = 0f64;
+    for &[a, b] in pairs {
+        let d = WitnessGap::measure(a, b, 0.)?.distance * units;
+        if !d.is_finite() {
+            return Err("unrepresentable movement".into());
+        }
+        count += usize::from(d > threshold);
+        peak = peak.max(d);
+    }
+    Ok((count, peak))
+}
+
 /// Measurements for two ordered rectangular solids in face contact.
 pub struct FlushResize {
     pub prior: f64,
