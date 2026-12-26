@@ -7383,6 +7383,301 @@ pub fn measured_quad_offset(
     Ok(offset)
 }
 
+/// Affine samples on a two-leg support. Coordinates are deliberately
+/// unclamped, since a curved profile can extend past its straight chord.
+/// The residual is returned in model coordinates.
+pub fn leg_coordinates(
+    support: [Vec3; 3],
+    points: &[Vec3],
+) -> Result<Vec<([f64; 3], Vec3)>, String> {
+    let [o, a, b] = support;
+    let (u, v) = (a - o, b - o);
+    let cross = u.cross(v);
+    let area = cross.len();
+    let sum = u.len_sq() + v.len_sq();
+    let major_sq = 0.5 * (sum + (u.len_sq() - v.len_sq()).hypot(2. * u.dot(v)));
+    if !area.is_finite() || !major_sq.is_finite() || area <= 3. * f64::EPSILON * major_sq {
+        return Err("Degenerate leg pair".into());
+    }
+    let n = cross / area;
+    points
+        .iter()
+        .map(|&p| {
+            let d = p - o;
+            let x = d.cross(v).dot(n) / area;
+            let y = u.cross(d).dot(n) / area;
+            let error = u * x + v * y - d;
+            let w = [1. - (x + y), x, y];
+            if !error.is_finite() || !w.iter().all(|v| v.is_finite()) {
+                return Err("Nonfinite leg sample".into());
+            }
+            Ok((w, error))
+        })
+        .collect()
+}
+
+/// Return the origin and two endpoint weights in rail order.
+pub fn rail_weights(origin: Vec3, points: &[Vec3], concave: bool) -> Result<Vec<[f64; 3]>, String> {
+    if points.len() < 2 {
+        return Err("Incomplete bevel rail".into());
+    }
+    leg_coordinates([origin, points[0], points[points.len() - 1]], points)?
+        .into_iter()
+        .map(|(w, error)| {
+            let [_, x, y] = w;
+            let max = if concave { x.max(y) } else { x + y };
+            if error.to_array().iter().any(|d| d.abs() > 2e-6) || x.min(y) < -1e-5 || max > 1.00001
+            {
+                return Err("Invalid bevel weld plane".into());
+            }
+            Ok(w)
+        })
+        .collect()
+}
+
+/// Sparse affine samples of a junction bounded by a cycle of rails.
+/// Returns three rail indices and four weights, with the origin first.
+///
+/// ```
+/// use sculta_core::{spatial::junction_weights,math::Vec3};
+/// let axes=[Vec3::X,Vec3::Y,Vec3::Z];
+/// let sample=junction_weights(Vec3::ZERO,&axes,&[1,2,0],&[(Vec3::X+Vec3::Z)*0.25]).unwrap();
+/// assert_eq!(sample[0],([0,1,2],[0.5,0.25,0.,0.25]));
+/// ```
+pub fn junction_weights(
+    origin: Vec3,
+    bounds: &[Vec3],
+    next: &[usize],
+    points: &[Vec3],
+) -> Result<Vec<([usize; 3], [f64; 4])>, String> {
+    let n = bounds.len();
+    if n < 3 || next.len() != n || !origin.is_finite() {
+        return Err("Incomplete junction".into());
+    }
+    let mut order = Vec::new();
+    let mut seen = vec![false; n];
+    let mut i = 0;
+    for _ in 0..n {
+        if i >= n || seen[i] {
+            return Err("Disconnected corner rails".into());
+        }
+        seen[i] = true;
+        order.push(i);
+        i = next[i];
+    }
+    if i != 0 {
+        return Err("Open corner rails".into());
+    }
+    if n == 3 {
+        order.sort_unstable()
+    }
+    let vectors = bounds.iter().map(|&v| v - origin).collect::<Vec<_>>();
+    let mut rows = vectors.iter().map(|v| v.to_array()).collect::<Vec<_>>();
+    let (_, scales) = orthogonal_columns(&mut rows)?;
+    if !full_rank(scales, 0., n as f64 * f64::EPSILON) {
+        return Err("Ambiguous bevel corner supports".into());
+    }
+    let mut best = vec![None; points.len()];
+    let mut scores = vec![-1.; points.len()];
+    for pair in order[1..].windows(2) {
+        let ids = [0, pair[0], pair[1]];
+        let [a, b, c] = ids.map(|j| vectors[j]);
+        let det = a.dot(b.cross(c));
+        if det.abs() <= 1e-12 * a.len() * b.len() * c.len() {
+            continue;
+        }
+        let dual = [b.cross(c), c.cross(a), a.cross(b)];
+        for (j, &p) in points.iter().enumerate() {
+            let [x, y, z] = dual.map(|v| v.dot(p - origin) / det);
+            let weights = [1. - x - y - z, x, y, z];
+            let score = x.min(y).min(z);
+            if score > scores[j] + 1e-8 && weights.iter().all(|w| (-0.51..=1.01).contains(w)) {
+                scores[j] = score;
+                best[j] = Some((ids, weights));
+            }
+        }
+    }
+    best.into_iter()
+        .map(|x| x.ok_or_else(|| String::from("Unbound bevel grid samples")))
+        .collect()
+}
+
+/// Validate the complete directed rim before deriving sparse donors.
+/// Input rail IDs and polygon loops share a single local point table.
+pub fn checked_grid(
+    origin: Vec3,
+    pts: &[Vec3],
+    rails: &[Vec<usize>],
+    cells: &[Vec<usize>],
+    inward: bool,
+    center: Option<usize>,
+) -> Result<Vec<(usize, [usize; 3], [f64; 4])>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let sides = rails.len();
+    if sides < 3
+        || (inward || center.is_some()) && sides != 3
+        || rails[0].len() < 3
+        || rails[0].len() > 1001
+        || rails
+            .iter()
+            .any(|r| r.len() != rails[0].len() || r.iter().any(|&v| v >= pts.len()))
+    {
+        return Err("Invalid bevel grid rails".into());
+    }
+    let n = rails[0].len() - 1;
+    let (h, odd) = (n / 2, n % 2);
+    let sector = h * (h + odd);
+    let size = if inward { odd } else { sides * sector + odd };
+    if cells.len() != size {
+        return Err("Incomplete bevel grid".into());
+    }
+    let index = rails
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r[0], i))
+        .collect::<BTreeMap<_, _>>();
+    if index.len() != sides {
+        return Err("Repeated junction endpoint".into());
+    }
+    let mut next = Vec::new();
+    let mut border = BTreeSet::new();
+    let bounds = rails.iter().map(|r| pts[r[0]]).collect::<Vec<_>>();
+    for rail in rails {
+        let &k = index.get(&rail[n]).ok_or("Missing junction endpoint")?;
+        next.push(k);
+        for pair in rail.windows(2) {
+            if !border.insert((pair[1], pair[0])) {
+                return Err("Duplicate rail segment".into());
+            }
+        }
+        if inward {
+            let pivot = (bounds[0] + bounds[1] + bounds[2] - origin) * 0.5;
+            for j in 0..=h {
+                let t = j as f64 / (h as f64 + odd as f64 * std::f64::consts::FRAC_1_SQRT_2);
+                let a = pts[rail[n]];
+                let d = pts[rail[n - j]] - (a + (pivot - a) * t);
+                if rails[k][j] != rail[n - j]
+                    || !d.is_finite()
+                    || d.to_array().iter().any(|v| v.abs() > 2e-6)
+                {
+                    return Err("Inward arms diverged".into());
+                }
+            }
+        }
+    }
+    let mut arcs = BTreeSet::new();
+    for (pos, q) in cells.iter().enumerate() {
+        let want = if inward || pos == sides * sector {
+            sides
+        } else {
+            4
+        };
+        if q.len() != want
+            || q.iter().copied().collect::<BTreeSet<_>>().len() != want
+            || q.iter().any(|&v| v >= pts.len())
+        {
+            return Err("Invalid bevel cell".into());
+        }
+        for j in 0..want {
+            if !arcs.insert((q[j], q[(j + 1) % want])) {
+                return Err("Repeated directed cell edge".into());
+            }
+        }
+    }
+    let exterior = |edges: &BTreeSet<(usize, usize)>| {
+        edges
+            .iter()
+            .copied()
+            .filter(|&(a, b)| !edges.contains(&(b, a)))
+            .collect::<BTreeSet<_>>()
+    };
+    if exterior(&arcs) != if inward { exterior(&border) } else { border } {
+        return Err("Grid does not reverse strip borders".into());
+    }
+    if let Some(v) = center {
+        if inward || (1..=3).any(|i| cells[i * sector - 1][2] != v) {
+            return Err("Inconsistent square bevel center".into());
+        }
+    }
+    let ids: BTreeSet<_> = if inward {
+        rails.iter().flatten().copied().collect()
+    } else {
+        arcs.iter().map(|&(i, _)| i).collect()
+    };
+    let count = if inward {
+        3 * (h + odd) + 1 - odd
+    } else {
+        sides * n + sides * h * (h + odd - 1) + 1 - odd
+    };
+    if ids.len() != count {
+        return Err("Unexpected junction point count".into());
+    }
+    let targets = ids.iter().map(|&v| pts[v]).collect::<Vec<_>>();
+    let samples = junction_weights(origin, &bounds, &next, &targets)?;
+    Ok(ids
+        .into_iter()
+        .zip(samples)
+        .map(|(p, (i, w))| (p, i, w))
+        .collect())
+}
+
+/// Bind a profile to two ordered face-corner streams by point identity.
+/// A reversed rail requires reversed supports even at coincident positions.
+pub fn rail_donors(rail: &[usize], supports: [(usize, &[usize]); 2]) -> Result<[usize; 2], String> {
+    if rail.len() < 2 || rail.iter().collect::<std::collections::BTreeSet<_>>().len() != rail.len()
+    {
+        return Err("Invalid rail identity".into());
+    }
+    let mut ids = [0; 2];
+    for (i, (start, row)) in supports.into_iter().enumerate() {
+        let end = if i == 0 {
+            rail[0]
+        } else {
+            rail[rail.len() - 1]
+        };
+        let mut hits = row.iter().enumerate().filter(|&(_, &v)| v == end);
+        let (k, _) = hits
+            .next()
+            .ok_or("Rail endpoint missing from its support")?;
+        if hits.next().is_some() || row.len() < 3 {
+            return Err("Ambiguous rail support".into());
+        }
+        ids[i] = start.checked_add(k).ok_or("Invalid corner offset")?;
+    }
+    if ids[0] == ids[1] {
+        return Err("Duplicate rail donor".into());
+    }
+    Ok(ids)
+}
+
+/// Apply one affine combination in a stable donor order. The first
+/// sample is the old corner. The others are trimmed support corners.
+pub fn affine_channels<const N: usize>(
+    samples: &[[f64; N]],
+    weights: &[f64],
+    sides: &[usize],
+) -> Result<[f64; N], String> {
+    if !(3..=4).contains(&weights.len())
+        || samples.len() != weights.len()
+        || sides.len() + 1 != samples.len()
+        || (weights.iter().sum::<f64>() - 1.).abs() > 1e-10
+    {
+        return Err("Invalid affine sample".into());
+    }
+    let mut order = (1..samples.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&i| sides[i - 1]);
+    let mut result = [0.; N];
+    for i in std::iter::once(0).chain(order) {
+        for (v, s) in result.iter_mut().zip(samples[i]) {
+            *v += s * weights[i];
+        }
+    }
+    if result.iter().any(|v| !v.is_finite()) {
+        return Err("Nonfinite affine sample".into());
+    }
+    Ok(result)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
