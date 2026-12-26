@@ -1470,8 +1470,6 @@ impl WitnessGap {
     }
 
     /// Compare a pair of finite sample centres using the smaller footprint.
-    /// Keep a residual for the squared lengths and refine the square root
-    /// once so a rounded distance on the inclusive boundary stays inside.
     pub fn within_footprint(
         a: Vec3,
         b: Vec3,
@@ -1485,13 +1483,23 @@ impl WitnessGap {
             return Err("invalid sample footprint".into());
         }
         let radius = fraction * spans[0].min(spans[1]);
+        if !radius.is_finite() {
+            return Err("invalid sample separation".into());
+        }
+        Ok(Self::sample_distance(a, b)? <= radius)
+    }
+
+    /// Distance between sample centres, in their original units.
+    /// Keep a residual for the squared lengths and refine the square root
+    /// once so a rounded distance on the inclusive boundary stays inside.
+    pub fn sample_distance(a: Vec3, b: Vec3) -> Result<f64, String> {
         let mut terms = (b - a).to_array().map(f64::abs);
-        if !radius.is_finite() || terms.iter().any(|v| !v.is_finite()) {
+        if terms.iter().any(|v| !v.is_finite()) {
             return Err("invalid sample separation".into());
         }
         terms.sort_by(|x, y| y.total_cmp(x));
         if terms[0] == 0. {
-            return Ok(true);
+            return Ok(0.);
         }
         // A power-of-two scale preserves all significant bits before squaring.
         let exponent = ((terms[0].to_bits() >> 52) as i32 - 1023).max(-1022);
@@ -1507,7 +1515,7 @@ impl WitnessGap {
         }
         let root = sum.sqrt();
         let correction = (-root).mul_add(root, sum) + residual;
-        Ok((root + correction / (2. * root)) / scale <= radius)
+        Ok((root + correction / (2. * root)) / scale)
     }
 
     /// Signed displacement in fixed-point units. Round halfway values to even.
@@ -2969,6 +2977,8 @@ pub enum MetricConversion {
     /// Multiplication by its rounded reciprocal can differ by one ULP.
     MillimetresByDivision,
     SquareMetresToSquareMillimetres,
+    /// Use division for exact replay of signed slide and strength percentages.
+    PercentToFraction,
 }
 
 impl MetricConversion {
@@ -2982,6 +2992,7 @@ impl MetricConversion {
                 Self::MillimetresToMetres => value * 0.001,
                 Self::MillimetresByDivision => value / 1000.,
                 Self::SquareMetresToSquareMillimetres => value * 1_000_000.,
+                Self::PercentToFraction => value / 100.,
                 Self::MillimetresToSquaredMetres => {
                     let metres = value * 0.001;
                     metres * metres
@@ -6495,6 +6506,81 @@ pub fn feature_bounds(
         return Err("Unused feature points".into());
     }
     Ok(())
+}
+
+/// Match only referenced points, keeping sorted source IDs as the tie
+/// breaker. Non-bijective matches can still report shared edges and faces.
+pub fn feature_correspondence(
+    left: &[[f64; 3]], sizes: &[u32], corners: &[u32],
+    right: &[[f64; 3]], counts: &[u32], indices: &[u32],
+) -> Result<[f64; 7], String> {
+    use std::collections::{HashMap, HashSet};
+    fn component(xyz: &[[f64; 3]], ids: &[u32]) -> Result<(Vec<u32>, Vec<Vec3>), String> {
+        let mut keys = ids.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut points = Vec::with_capacity(keys.len());
+        for &id in &keys {
+            let &[x, y, z] = xyz.get(id as usize).ok_or("Unknown study vertex")?;
+            // nearest_points accumulates horizontal XZ before height.
+            // Exchange Y/Z to preserve the original XYZ sum order.
+            points.push(Vec3::new(x, z, y));
+        }
+        Ok((keys, points))
+    }
+    fn signatures(
+        sizes: &[u32], ids: &[u32], keys: &[u32], targets: &[u32], mapping: Option<&[(usize, f64)]>,
+    ) -> Result<(HashSet<[usize; 2]>, HashMap<Vec<usize>, usize>), String> {
+        let mut rings = Vec::with_capacity(sizes.len());
+        let mut rest = ids;
+        for &size in sizes {
+            if size < 3 || size as usize > rest.len() {
+                return Err("Invalid study polygon".into());
+            }
+            let (face, tail) = rest.split_at(size as usize);
+            rest = tail;
+            let mut row = Vec::with_capacity(face.len());
+            for id in face {
+                let i = keys.binary_search(id).map_err(|_| "Missing study point")?;
+                row.push(mapping.map_or(i, |pairs| pairs[i].0));
+            }
+            rings.push(row);
+        }
+        if !rest.is_empty() {
+            return Err("Unclaimed study corners".into());
+        }
+        let mut edges = HashSet::new();
+        let mut faces = HashMap::new();
+        for row in directed_rings(targets, rings)? {
+            for (&a, &b) in row.iter().zip(row.iter().cycle().skip(1)) {
+                edges.insert([a.min(b), a.max(b)]);
+            }
+            *faces.entry(row).or_default() += 1;
+        }
+        Ok((edges, faces))
+    }
+    if corners.is_empty() || indices.is_empty() {
+        return Err("Empty study component".into());
+    }
+    let (a, x) = component(left, corners)?;
+    let (b, y) = component(right, indices)?;
+    let pairs = nearest_points(&x, &y)?;
+    let bijective = a.len() == b.len()
+        && pairs.iter().map(|p| p.0).collect::<HashSet<_>>().len() == a.len();
+    let distances: Vec<_> = pairs.iter().map(|p| p.1.sqrt()).collect();
+    let mean = edge_mass(&distances) / distances.len() as f64;
+    let maximum = distances.into_iter().fold(0., f64::max);
+    if !mean.is_finite() {
+        return Err("Study mean distance overflow".into());
+    }
+    let (e1, f1) = signatures(sizes, corners, &a, &b, Some(&pairs))?;
+    let (e2, f2) = signatures(counts, indices, &b, &b, None)?;
+    let edges = e1.intersection(&e2).count();
+    let faces: usize = f1.iter().map(|(row, &n)| n.min(*f2.get(row).unwrap_or(&0))).sum();
+    let same = bijective && f1 == f2;
+    let flag = |v| if v { 1. } else { 0. };
+    Ok([flag(bijective), mean * 1000., maximum * 1000., edges as f64, faces as f64,
+        flag(same), flag(same && maximum == 0.)])
 }
 
 /// Match ranked features within one report category. Rows hold low/high mm,
