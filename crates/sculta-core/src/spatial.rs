@@ -2735,7 +2735,126 @@ pub fn signed_axes(points: &[Vec3], axes: [i8; 3]) -> Result<Vec<Vec3>, String> 
         .collect()
 }
 
+fn oriented_fraction(local: Vec3, axes: [i8; 3]) -> Result<Vec3, String> {
+    let mut fractions = signed_axes(&[local], axes)?[0].to_array();
+    for (f, axis) in fractions.iter_mut().zip(axes) {
+        if axis < 0 {
+            *f += 1.;
+        }
+    }
+    Ok(Vec3::from_array(fractions))
+}
+
 impl Envelope {
+    /// Recover the local coordinates accepted by oriented_anchor. A fixed
+    /// axis can retain its one representable position. Other axes permit
+    /// extrapolation. Check the actual round trip before returning a result.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::Envelope, math::Vec3};
+    /// let e=Envelope::measure([Vec3::ZERO,Vec3::X*2.]).unwrap();
+    /// let f=e.local_anchor(Vec3::X*3.,[-1,2,3],0.).unwrap();
+    /// assert_eq!(f,Vec3::X * -0.5);
+    /// assert_eq!(e.oriented_anchor(f,[-1,2,3],None).unwrap(),Vec3::X*3.);
+    /// assert!(e.local_anchor(Vec3::Y,[1,2,3],0.).is_err());
+    /// ```
+    pub fn local_anchor(&self, point: Vec3, axes: [i8; 3], epsilon: f64) -> Result<Vec3, String> {
+        if !epsilon.is_finite() || epsilon < 0. || !point.is_finite() {
+            return Err("invalid anchor tolerance or point".into());
+        }
+        let mut floor = 1.0_f64;
+        for (i, d) in self.size.to_array().into_iter().enumerate() {
+            if d == 0. {
+                if point.to_array()[i] != self.bounds.min.to_array()[i] {
+                    return Err("anchor off the fixed plane".into());
+                }
+            } else {
+                floor = floor.min(d);
+            }
+        }
+        let normalized = self.unit_points(&[point], floor, false)?[0];
+        let mut inverse = [0; 3];
+        signed_axes(&[], axes)?;
+        for (i, axis) in axes.into_iter().enumerate() {
+            inverse[usize::from(axis.unsigned_abs()) - 1] = (i as i8 + 1) * axis.signum();
+        }
+        let local = oriented_fraction(normalized, inverse)?;
+        self.verify_anchor(local, axes, point, epsilon)?;
+        Ok(local)
+    }
+
+    /// A separate f32 origin and local buffer must retain distinct world
+    /// positions. Coincident input corners may still share a coordinate.
+    pub fn check_relative_storage(
+        points: &[Vec3],
+        origin: Vec3,
+        tolerance: f32,
+    ) -> Result<(), String> {
+        use crate::quad_ring::{PackedMotion, verify_packed_motion};
+        let base = origin.to_array().map(|x| x as f32);
+        let mut donors = std::collections::HashMap::new();
+        let mut source = Vec::with_capacity(points.len());
+        let mut stored = Vec::with_capacity(points.len());
+        for &p in points {
+            let local = (p - origin).to_array().map(|x| x as f32);
+            let world: [f32; 3] = std::array::from_fn(|i| base[i] + local[i]);
+            let key = world.map(|x| if x == 0. { 0 } else { x.to_bits() });
+            if *donors.entry(key).or_insert(p) != p {
+                return Err("positions merge under relative storage".into());
+            }
+            source.push(p.to_array().map(|x| x as f32));
+            stored.push(world);
+        }
+        let count = u32::try_from(points.len()).map_err(|_| "too many positions")?;
+        let ids = (0..count).collect::<Vec<_>>();
+        verify_packed_motion(&source, &stored, &ids, PackedMotion::Fixed, tolerance)
+    }
+
+    /// Persist a new pivot only for a volume and a measurable change.
+    pub fn changed_anchor(
+        &self,
+        point: Vec3,
+        previous: Option<Vec3>,
+        minimum: f64,
+        epsilon: f64,
+    ) -> Result<Vec3, String> {
+        if self.shortest <= minimum || minimum < 0. || !minimum.is_finite() {
+            return Err("expected a three-dimensional part".into());
+        }
+        let local = self.local_anchor(point, [1, 2, 3], epsilon)?;
+        if let Some(old) = previous {
+            let change = (local - old).to_array();
+            if !old.is_finite() {
+                return Err("invalid previous anchor".into());
+            }
+            if change
+                .iter()
+                .zip(self.size.to_array())
+                .all(|(&c, d)| (c * d).abs() <= minimum)
+            {
+                return Err("the part already uses this pivot".into());
+            }
+        }
+        Ok(local)
+    }
+
+    pub fn verify_anchor(
+        &self,
+        local: Vec3,
+        axes: [i8; 3],
+        point: Vec3,
+        epsilon: f64,
+    ) -> Result<(), String> {
+        let delta = self.oriented_anchor(local, axes, None)? - point;
+        if !epsilon.is_finite()
+            || epsilon < 0.
+            || !delta.is_finite()
+            || delta.to_array().iter().any(|v| v.abs() > epsilon)
+        {
+            return Err("anchor does not resolve to requested position".into());
+        }
+        Ok(())
+    }
     /// Re-express a unit-box coordinate in a signed axis frame.
     /// A negative axis maps t to 1-t, retaining the zero-to-one domain.
     pub fn oriented_anchor(
@@ -2744,13 +2863,7 @@ impl Envelope {
         axes: [i8; 3],
         flat: Option<Vec3>,
     ) -> Result<Vec3, String> {
-        let mut fractions = signed_axes(&[local], axes)?[0].to_array();
-        for (f, axis) in fractions.iter_mut().zip(axes) {
-            if axis < 0 {
-                *f += 1.;
-            }
-        }
-        self.point_at(Vec3::from_array(fractions), flat)
+        self.point_at(oriented_fraction(local, axes)?, flat)
     }
     /// Resolve a fractional anchor, optionally retaining an existing coordinate
     /// on each zero-width axis. Fractions outside [0,1] extrapolate.
