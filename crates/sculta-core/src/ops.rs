@@ -1582,6 +1582,31 @@ impl<'a> VertexCapCharts<'a> {
         Ok(self.layer_mask(edges, true)?.independent_samples)
     }
 
+    /// Check the two directed donors before sampling an independent strip.
+    /// Face roles are separate from material slots. Custom normals would need
+    /// their own explicit donors, which strip sampling does not supply.
+    pub fn check_strip_domains(
+        &self,
+        strip: &BevelStrip,
+        roles: Option<&[u32]>,
+        custom_normals: bool,
+    ) -> Result<(), String> {
+        if custom_normals {
+            return Err("Split bevel strips need explicit custom normal donors".into());
+        }
+        let [i, j] = strip.faces;
+        if let Some(roles) = roles {
+            if roles.len() != self.mesh.faces.len()
+                || i >= roles.len()
+                || j >= roles.len()
+                || roles[i] != roles[j]
+            {
+                return Err("Split bevel strips need matching roles".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Report direct UV seams and their connected selected strips.
     pub fn strip_layer_mask(&self, edges: &[(usize, usize)]) -> Result<StripLayerMask, String> {
         self.layer_mask(edges, false)

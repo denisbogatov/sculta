@@ -6520,6 +6520,232 @@ pub fn feature_matches(
     Ok(count)
 }
 
+/// Classify opposite sides (0,2) then (1,3) of each study quad. Measurements
+/// are outgoing lengths in metres, signed folds in degrees, then twice area.
+/// A nonzero score is the unrounded span. Report width and length are in mm.
+pub fn feature_bevels(
+    points: &[[f64; 3]], quads: &[[u32; 4]], measured: &[[f64; 9]], out: &mut [[[f64; 3]; 2]],
+) -> Result<(), String> {
+    if quads.len() != measured.len() || quads.len() != out.len() {
+        return Err("Invalid bevel measurements".into());
+    }
+    for ((face, m), result) in quads.iter().zip(measured).zip(out) {
+        if face.iter().any(|&v| v as usize >= points.len())
+            || m.iter().any(|x| !x.is_finite()) || m[8] < 0. || m[..4].iter().any(|&x| x < 0.)
+        {
+            return Err("Invalid bevel face".into());
+        }
+        let p = face.map(|v| Vec3::from_array(points[v as usize]));
+        if p.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid bevel coordinates".into());
+        }
+        for (i, row) in result.iter_mut().enumerate() {
+            *row = [0.; 3];
+            let (u, v) = (m[4 + i], m[6 + i]);
+            if u * v <= 0. || u.abs().min(v.abs()) < 12. || u.abs().max(v.abs()) > 78. {
+                continue;
+            }
+            let (a, b) = (m[i], m[i + 2]);
+            let span = (a + b) / 2.;
+            if span == 0. {
+                continue;
+            }
+            let width = m[8] / (2. * span);
+            if width < 1e-9 || a.min(b) < 2. * width {
+                continue;
+            }
+            let dot = (p[i] - p[i + 1]).dot(p[i + 2] - p[(i + 3) % 4]);
+            if dot.abs() >= 0.94 * a * b {
+                let mm = |x: f64| (x * 1000. * 100.).round_ties_even() / 100.;
+                *row = [span, mm(width), mm(span)];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// First matching hub in part order. Use the rounded report values in mm,
+/// including each hub's largest station radius and full axial size.
+pub fn feature_hub(
+    arc: &[f64; 7], hubs: &[[f64; 7]], ends: &[u32], radii: &[f64],
+) -> Result<Option<usize>, String> {
+    if arc.iter().any(|x| !x.is_finite()) || hubs.len() != ends.len()
+        || radii.iter().any(|&r| !r.is_finite() || r < 0.)
+    {
+        return Err("Invalid arch or hub stations".into());
+    }
+    let mut start = 0;
+    let mut first = None;
+    for (i, (hub, &end)) in hubs.iter().zip(ends).enumerate() {
+        let end = end as usize;
+        let k = match hub[6] {
+            0. => 0, 1. => 1, 2. => 2,
+            _ => return Err("Invalid hub axis".into()),
+        };
+        if end <= start || end > radii.len() || hub.iter().any(|x| !x.is_finite())
+            || hub[3..6].iter().any(|&x| x < 0.)
+        {
+            return Err("Invalid hub dimensions".into());
+        }
+        let radius = radii[start..end].iter().copied().fold(0., f64::max);
+        start = end;
+        if first.is_some() || arc[k + 3].abs() < 0.90 || arc[6] <= radius || arc[6] >= radius * 1.6 {
+            continue;
+        }
+        let offset = (0..3).filter(|&j| j != k).map(|j| (arc[j] - hub[j]).powi(2)).sum::<f64>().sqrt();
+        if (arc[k] - hub[k]).abs() < hub[k + 3] && offset < radius * 0.32 {
+            first = Some(i);
+        }
+    }
+    if start != radii.len() {
+        return Err("Unused hub stations".into());
+    }
+    Ok(first)
+}
+
+/// Fit the ordered samples in their supplied signed plane without forming
+/// normal equations. Discard singular values at or below n * eps * sigma_max.
+fn arc_coefficients(local: &[[f64; 3]]) -> Result<[f64; 3], String> {
+    let mut design: Vec<_> = local.iter().map(|&[u, v, _]| [2. * u, 2. * v, 1.]).collect();
+    let (axes, lengths) = orthogonal_columns(&mut design)?;
+    let cutoff = lengths.into_iter().fold(0., f64::max) * (f64::EPSILON * local.len() as f64);
+    let response: Vec<_> = local.iter().map(|&[u, v, _]| [u * u + v * v, 0., 0.]).collect();
+    let fit = column_fit(axes, lengths, cutoff, &design, &response).map(|row| row[0]);
+    if fit.iter().any(|v| !v.is_finite()) {
+        return Err("Invalid arch fit".into());
+    }
+    Ok(fit)
+}
+
+/// Evaluate an ordered open circular arc in the signed study frame.
+/// Frame rows: world origin, then two in-plane directions.
+/// Return radius and RMS in mm, sweep in degrees, and centre in mm.
+pub fn feature_arc(
+    local: &[[f64; 3]], frame: &[[f64; 3]; 3],
+) -> Result<Option<[f64; 6]>, String> {
+    if local.len() < 6 || frame.iter().flatten().chain(local.iter().flatten()).any(|x| !x.is_finite()) {
+        return Err("Invalid projected arch".into());
+    }
+    let [a, b, c] = arc_coefficients(local)?;
+    let radius = (c + a * a + b * b).max(0.).sqrt();
+    if radius < 1e-9 {
+        return Ok(None);
+    }
+    let mut previous = None;
+    let mut first = 0.;
+    let mut turn = 0.;
+    let mut last = 0.;
+    let mut travel = 0_f64;
+    let mut steps = Vec::with_capacity(local.len() - 1);
+    let mut squares = 0.;
+    let mut worst = 0_f64;
+    for &[u, v, w] in local {
+        let (x, y) = (u - a, v - b);
+        let err = (x.hypot(y) - radius).hypot(w);
+        squares += err * err;
+        worst = worst.max(err);
+        let angle = y.atan2(x);
+        if let Some(start) = previous {
+            let raw: f64 = angle - start;
+            if raw.abs() > std::f64::consts::PI {
+                turn -= std::f64::consts::TAU.copysign(raw);
+            }
+            let step = (angle + turn - last).abs();
+            if step > 47_f64.to_radians() {
+                return Ok(None);
+            }
+            travel += step;
+            steps.push(step);
+        } else {
+            first = angle;
+        }
+        last = angle + turn;
+        previous = Some(angle);
+    }
+    let span = (last - first).abs().to_degrees();
+    let rms = (squares / local.len() as f64).sqrt();
+    let gap = steps.iter().copied().fold(0., f64::max);
+    if gap > 2.7 * pair_median(steps) || rms > 0.06 * radius || worst > 0.105 * radius
+        || !(85.0..=245.0).contains(&span) || travel > (span + 3.).to_radians()
+    {
+        return Ok(None);
+    }
+    let mm = |x: f64| (x * 1000. * 100.).round_ties_even() / 100.;
+    let center = |i: usize| mm(frame[0][i] + a * frame[1][i] + b * frame[2][i]);
+    let row = [mm(radius), mm(rms), span, center(0), center(1), center(2)];
+    if row.iter().any(|v| !v.is_finite()) {
+        return Err("Arch measurement overflow".into());
+    }
+    Ok(Some(row))
+}
+
+/// Classify directed measurements once for region and feature traversal:
+/// 0 unavailable, 1 smooth, 2 ordinary fold, 3 crease eligible for chains.
+pub fn feature_folds(
+    edges: &[[u32; 4]], measured: &[[f64; 2]], areas: &[f64], classes: &mut [u8],
+) -> Result<(), String> {
+    if edges.len() != measured.len() || edges.len() != classes.len()
+        || areas.iter().any(|&a| !a.is_finite() || a < 0.)
+    {
+        return Err("Invalid fold measurements".into());
+    }
+    for ((&[_, _, left, right], &[length, turn]), class) in edges.iter().zip(measured).zip(classes) {
+        if !length.is_finite() || length < 0. {
+            return Err("Invalid fold length".into());
+        }
+        *class = 0;
+        if left == u32::MAX && right == u32::MAX && turn.is_nan() {
+            continue;
+        }
+        let (i, j) = (left as usize, right as usize);
+        if i == j || i >= areas.len() || j >= areas.len() || !turn.is_finite() {
+            return Err("Invalid fold owners".into());
+        }
+        if length > 1e-10 && areas[i].min(areas[j]) >= 1e-15 {
+            *class = if turn.abs() < 12. { 1 } else if turn.abs() >= 22. { 3 } else { 2 };
+        }
+    }
+    Ok(())
+}
+
+/// Ordered chain measurements: unrounded length, reported mm, median
+/// signed fold in degrees, and whether the chain is a same-sign transition.
+pub fn chain_summary(
+    samples: &[[f64; 2]], ends: &[u32], out: &mut [[f64; 4]],
+) -> Result<(), String> {
+    if ends.len() != out.len() {
+        return Err("Invalid chain count".into());
+    }
+    let mut start = 0;
+    for (&end, row) in ends.iter().zip(out) {
+        let end = end as usize;
+        if end <= start || end > samples.len() {
+            return Err("Invalid chain range".into());
+        }
+        let mut length = 0.;
+        let mut turns = Vec::with_capacity(end - start);
+        let mut transition = end - start >= 2;
+        for &[span, turn] in &samples[start..end] {
+            if !span.is_finite() || span < 0. || !turn.is_finite() {
+                return Err("Invalid chain measurements".into());
+            }
+            length += span;
+            transition &= samples[start][1] * turn > 0.;
+            turns.push(turn);
+        }
+        let mm = (length * 1000. * 100.).round_ties_even() / 100.;
+        if !mm.is_finite() {
+            return Err("Unrepresentable chain length".into());
+        }
+        *row = [length, mm, pair_median(turns), u8::from(transition) as f64];
+        start = end;
+    }
+    if start != samples.len() {
+        return Err("Unused chain segments".into());
+    }
+    Ok(())
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -13127,7 +13353,7 @@ pub fn peer_points(
             axis = i
         }
     }
-    let size = b.size.len().max(1e-6);
+    let size = Envelope::span_scale(b.size, 1e-6)?;
     let small = (0.012 * size).powi(2);
     let large = (0.04 * size).powi(2);
     let span = a.size.to_array();
@@ -13896,6 +14122,43 @@ pub fn decimal_measurements(values: &[f64], places: usize) -> Result<Vec<f64>, S
     values.iter().map(|&v| MotionProfile::rounded(v, places)).collect()
 }
 
+/// A signed section sampled at equally spaced stations about its midpoint.
+/// Missing rays stay missing. A broken trace has no chord-relative relief.
+pub struct SectionReadout<const N: usize> {
+    pub offsets: [f64; N],
+    pub relief: Option<f64>,
+    pub amplitude: f64,
+    pub step: f64,
+}
+
+impl<const N: usize> SectionReadout<N> {
+    /// Distances share the caller's units. Precision applies separately to
+    /// offsets, midpoint relief and station spacing, never to the amplitude.
+    pub fn measure(
+        samples: [f64; N], span: f64, minimum: f64, precision: [usize; 3],
+    ) -> Result<Self, String> {
+        if N < 3 || N % 2 == 0 || !span.is_finite() || span <= 0.
+            || !minimum.is_finite() || minimum < 0. || !samples[N / 2].is_finite()
+        {
+            return Err("invalid section sampling".into());
+        }
+        let mut offsets = samples;
+        let mut amplitude = minimum;
+        let mut complete = true;
+        for value in &mut offsets {
+            if value.is_nan() {
+                complete = false;
+                continue;
+            }
+            amplitude = amplitude.max(value.abs());
+            *value = MotionProfile::rounded(*value, precision[0])?;
+        }
+        let relief = complete.then(|| MotionProfile::rounded(samples[N / 2], precision[1])).transpose()?;
+        let step = MotionProfile::rounded(span / (N - 1) as f64, precision[2])?;
+        Ok(Self { offsets, relief, amplitude, step })
+    }
+}
+
 /// Select a peak when each accepted score is stored at report precision.
 /// Only a strict improvement replaces the incumbent. Prefix a later batch
 /// with the previous reported score to continue the same ordered reduction.
@@ -14050,6 +14313,18 @@ impl CreaseEvidence {
 }
 
 impl Envelope {
+    /// Scale of a box for relative comparisons, in the same units as its extents.
+    /// A positive floor keeps flat and coincident samples comparable.
+    pub fn span_scale(size: Vec3, floor: f64) -> Result<f64, String> {
+        let length = size.len();
+        if !length.is_finite() || size.to_array().iter().any(|&v| v < 0.)
+            || !floor.is_finite() || floor <= 0.
+        {
+            return Err("invalid box scale".into());
+        }
+        Ok(length.max(floor))
+    }
+
     /// Largest absolute component discrepancy from a reference size,
     /// expressed as a fraction of that size's diagonal.
     pub fn relative_span_error(reference: Vec3, other: Vec3, floor: f64) -> Result<f64, String> {
@@ -15237,6 +15512,110 @@ impl ProfileGrid {
             return Err("Incomplete bevel grid binding".into());
         }
         Ok(plan)
+    }
+
+    /// Check the two ordered profiles at each welded endpoint. Optional
+    /// center IDs refer to the midpoint on an actual retained profile.
+    /// A capped profile can carry a center without sharing a weld.
+    pub fn check_rails(
+        &self,
+        profiles: &[(usize, Vec<usize>, bool, Option<usize>)],
+    ) -> Result<(), String> {
+        use std::collections::btree_map::Entry;
+        let mut pairs = std::collections::BTreeMap::new();
+        for (vertex, rail, welded, center) in profiles {
+            if rail.len() != self.segments + 1 {
+                return Err("Invalid bevel rail width".into());
+            }
+            if center.is_some_and(|id| id != rail[self.midpoint()]) {
+                return Err("Retained point outside rail midpoint".into());
+            }
+            if *welded {
+                match pairs.entry(vertex) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(Some(rail.as_slice()));
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let other = slot.get_mut().take().ok_or("Excess welded rail")?;
+                        if !other.iter().eq(rail.iter().rev()) {
+                            return Err("Unmatched welded bevel rails".into());
+                        }
+                    }
+                }
+            }
+        }
+        if pairs.values().any(Option::is_some) {
+            return Err("Missing welded bevel profile".into());
+        }
+        Ok(())
+    }
+
+    /// Read source neighbors in the order of the emitted junction sectors.
+    /// Each label is [junction ID, local rail number, opposite source ID].
+    /// Only complete, noncollapsed labelled fans can establish this order.
+    pub fn sector_neighbors(
+        &self,
+        rows: &[[usize; 3]],
+        fans: &[(usize, Vec<Vec<usize>>)],
+        cells: &[Vec<usize>],
+        labels: &[[usize; 3]],
+    ) -> Result<(
+        std::collections::BTreeMap<usize, (usize, usize)>,
+        std::collections::BTreeMap<usize, Vec<usize>>,
+    ), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let offsets = self.bind(rows, fans, cells)?;
+        let mut order = BTreeMap::new();
+        if labels.is_empty() {
+            return Ok((offsets, order));
+        }
+        let stride = self.sector();
+        if self.inward || stride == 0 {
+            return Err("Labels require separate sectors".into());
+        }
+        let mut pending = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for &[center, position, opposite] in labels {
+            if center == opposite || !seen.insert((center, opposite))
+                || pending.insert((center, position), opposite).is_some()
+            {
+                return Err("Invalid sector label".into());
+            }
+        }
+        let full: BTreeSet<_> = rows.iter()
+            .filter_map(|&[v, n, degree]| (n == degree).then_some(v)).collect();
+        for (center, paths) in fans {
+            let mut boundary = BTreeMap::new();
+            for (slot, path) in paths.iter().enumerate() {
+                if let Some(neighbor) = pending.remove(&(*center, slot)) {
+                    // bind proved the width of every rail.
+                    let end = path[self.segments];
+                    let prev = path[self.segments - 1];
+                    if boundary.insert((end, prev), neighbor).is_some() {
+                        return Err("Duplicate labelled arc".into());
+                    }
+                }
+            }
+            if boundary.is_empty() {
+                continue;
+            }
+            if !full.contains(center) || boundary.len() != paths.len() {
+                return Err("Incomplete sector labels".into());
+            }
+            let (base, _) = offsets[center];
+            let mut neighbors = Vec::with_capacity(paths.len());
+            for i in 0..paths.len() {
+                let [a, b, ..] = cells[base + stride * i].as_slice() else {
+                    return Err("Missing leading sector edge".into());
+                };
+                neighbors.push(boundary.remove(&(*a, *b)).ok_or("Unknown sector edge")?);
+            }
+            order.insert(*center, neighbors);
+        }
+        if !pending.is_empty() {
+            return Err("Unknown labelled rail".into());
+        }
+        Ok((offsets, order))
     }
 
 }

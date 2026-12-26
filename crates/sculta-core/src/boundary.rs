@@ -8059,6 +8059,66 @@ pub fn vertex_trim_donors(
     Ok(donors)
 }
 
+/// Resolve a proven trim rim in its original traversal order. Each record is
+/// (assignment origin, incident source faces, absolute output corners).
+pub fn vertex_trim_links(
+    caps: &[Vec<[usize; 3]>],
+    donors: &[Option<usize>],
+    charts: &[Option<usize>],
+    rows: &[usize],
+    starts: &[usize],
+    after: &[usize],
+    offsets: &[usize],
+    output: &[&[usize]],
+) -> Result<Vec<(usize, Vec<usize>, Vec<usize>)>, String> {
+    const INVALID: &str = "Invalid vertex trim corner layout";
+    let unique =
+        |ids: &[usize]| ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len();
+    if donors.len() != caps.len()
+        || charts.len() != caps.len()
+        || rows.len().checked_add(caps.len()) != Some(after.len())
+        || after.len() != output.len()
+        || !unique(rows)
+        || !unique(after)
+        || offsets.first() != Some(&0)
+        || offsets.windows(2).any(|p| p[0] >= p[1])
+        || after.iter().zip(output).any(|(&id, face)| {
+            id >= offsets.len() - 1 || offsets[id + 1] - offsets[id] != face.len()
+        })
+    {
+        return Err(INVALID.into());
+    }
+    let mut links = Vec::with_capacity(caps.len());
+    for (i, rim) in caps.iter().enumerate() {
+        let mut faces = Vec::with_capacity(rim.len());
+        let mut corners = Vec::with_capacity(rim.len());
+        let mut origin = None;
+        for &[row, local, slot] in rim {
+            let face = *rows.get(row).ok_or(INVALID)?;
+            let start = *starts.get(face).ok_or(INVALID)?;
+            let end = *starts.get(face + 1).ok_or(INVALID)?;
+            if local >= end.checked_sub(start).ok_or(INVALID)? || slot >= output[row].len() {
+                return Err(INVALID.into());
+            }
+            if charts[i] == Some(face) {
+                origin = Some(start + local);
+            }
+            faces.push(face);
+            corners.push(offsets[after[row]] + slot);
+        }
+        if !unique(&faces) || corners.len() != output[rows.len() + i].len() {
+            return Err(INVALID.into());
+        }
+        let source = if charts[i].is_some() {
+            origin.ok_or("Cap chart lies outside the inspected fan")?
+        } else {
+            donors[i].ok_or("Vertex bevel crosses a chart seam")?
+        };
+        links.push((source, faces, corners));
+    }
+    Ok(links)
+}
+
 impl TrimmedSides {
     pub fn inspect(
         old: &[&[usize]],
