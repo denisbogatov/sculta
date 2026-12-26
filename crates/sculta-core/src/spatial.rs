@@ -8060,6 +8060,103 @@ impl TerminalPatch<'_> {
         Ok(())
     }
 }
+impl Envelope {
+    /// Translation along one axis from an envelope center to an absolute target.
+    /// Both the displacement and the relative control refer to the unmodified bounds.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::Envelope,math::Vec3};
+    /// let a=[Vec3::ZERO, Vec3::X*2.+Vec3::Y];
+    /// let e=Envelope::measure(a).unwrap();
+    /// let (shift,offset)=e.center_placement(0,1.5).unwrap();
+    /// assert_eq!((shift,offset),(Vec3::X*0.5,Vec3::X*0.25));
+    /// assert!(e.center_placement(2,1.).is_err());
+    /// ```
+    pub fn center_placement(&self, axis: usize, target: f64) -> Result<(Vec3, Vec3), String> {
+        if axis >= 3 || !target.is_finite() {
+            return Err("invalid placement axis or target".into());
+        }
+        let span = self.size.to_array()[axis];
+        if span <= 0. || !span.is_finite() {
+            return Err("zero or invalid placement span".into());
+        }
+        let mut delta = [0.; 3];
+        delta[axis] = target - self.center.to_array()[axis];
+        let shift = Vec3::from_array(delta);
+        let offset = shift / span;
+        if !shift.is_finite() || !offset.is_finite() {
+            return Err("unrepresentable placement".into());
+        }
+        Ok((shift, offset))
+    }
+}
+
+/// Check a signed change of span along one axis while preserving every
+/// transverse coordinate. This does not imply uniform scaling along the axis.
+pub fn verify_span_change(
+    before: &[Vec3],
+    after: &[Vec3],
+    axis: usize,
+    sign: i8,
+    epsilon: f64,
+) -> Result<(), String> {
+    if axis >= 3
+        || !matches!(sign, -1 | 1)
+        || before.len() != after.len()
+        || !epsilon.is_finite()
+        || epsilon < 0.
+    {
+        return Err("invalid span comparison".into());
+    }
+    let a = Envelope::measure(before.iter().copied())?;
+    let b = Envelope::measure(after.iter().copied())?;
+    let change = (b.size - a.size).to_array()[axis];
+    if change * sign as f64 <= 0.
+        || before.iter().zip(after).any(|(&p, &q)| {
+            (q - p)
+                .to_array()
+                .iter()
+                .enumerate()
+                .any(|(i, x)| i != axis && x.abs() > epsilon)
+        })
+    {
+        return Err("inconsistent dimension edit".into());
+    }
+    Ok(())
+}
+
+/// Recheck the requested translation in point order, without fitting it to the result.
+/// Passing a prior center preserves the coordinates of a parametric primitive,
+/// whose sampled bounds need not be centered on its construction origin.
+pub fn verify_placement(
+    before: &[Vec3],
+    after: &[Vec3],
+    axis: usize,
+    target: f64,
+    prior: Option<f64>,
+    epsilon: f64,
+) -> Result<(), String> {
+    let delta = if let Some(origin) = prior {
+        if axis >= 3 || !origin.is_finite() || !target.is_finite() {
+            return Err("invalid axis translation".into());
+        }
+        let mut d = [0.; 3];
+        d[axis] = target - origin;
+        Vec3::from_array(d)
+    } else {
+        Envelope::measure(before.iter().copied())?
+            .center_placement(axis, target)?
+            .0
+    };
+    crate::quad_ring::verify_displacements(
+        before,
+        after,
+        &(0..before.len()).collect::<Vec<_>>(),
+        &[delta],
+        epsilon,
+    )
+}
+
 /// Orthogonal rulers from the unbounded line of an edge to four strip corners.
 /// The simple strip has no projected-sector exceptions.
 ///
