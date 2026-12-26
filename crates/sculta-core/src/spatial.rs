@@ -4592,6 +4592,92 @@ pub fn verify_patch_chart(
     Ok(())
 }
 
+/// Check an observed signed offset on every cap corner after decimal
+/// coordinate formatting and two independent single precision conversions.
+/// The ordered walls must link each retained base edge to its cap edge.
+///
+/// ```
+/// use sculta_core::{spatial::observed_depth,mesh::PolyMesh,math::Vec3};
+/// let base=[Vec3::ZERO,Vec3::X,Vec3::Y];
+/// let mut m=PolyMesh::new();
+/// m.verts.extend(base);
+/// m.verts.extend(base.map(|p|p-Vec3::Z*0.02));
+/// for q in [[0,1,4,3],[1,2,5,4],[2,0,3,5]]{m.add_face(q,0,None);}
+/// m.add_face([3,4,5],0,None);
+/// assert!(observed_depth(&base,&m,0,-0.02,1e-6));
+/// assert!(!observed_depth(&base,&m,0,0.02,1e-6));
+/// m.verts[5].z=0.;
+/// assert!(!observed_depth(&base,&m,0,-0.02,1e-6));
+/// ```
+pub fn observed_depth(
+    base: &[Vec3],
+    mesh: &crate::mesh::PolyMesh,
+    first: usize,
+    depth: f64,
+    precision: f64,
+) -> bool {
+    let n = base.len();
+    let Some(end) = first.checked_add(n) else {
+        return false;
+    };
+    if n < 3
+        || end >= mesh.faces.len()
+        || !precision.is_finite()
+        || precision < 0.
+        || !depth.is_finite()
+        || depth == 0.
+    {
+        return false;
+    }
+    let Ok(frame) = crate::boundary::PolygonFrame::measure(
+        &base.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+        true,
+        1e-12,
+    ) else {
+        return false;
+    };
+    if frame.magnitude <= 1e-12 {
+        return false;
+    }
+    let rows = &mesh.faces[first..end];
+    let ids = &mesh.faces[end].verts;
+    let Some(bottom) = rows
+        .iter()
+        .map(|f| f.verts.first().copied())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Some(order) =
+        crate::boundary::band_order(&bottom, ids, rows.iter().map(|f| f.verts.as_slice()))
+    else {
+        return false;
+    };
+    if !order.into_iter().eq(0..n) {
+        return false;
+    }
+    let abs = |v: Vec3| Vec3::from_array(v.to_array().map(f64::abs));
+    for (i, &id) in ids.iter().enumerate() {
+        let a = base[i];
+        let Some(&b) = mesh.verts.get(id) else {
+            return false;
+        };
+        if mesh.verts.get(bottom[i]) != Some(&a) || !b.is_finite() {
+            return false;
+        }
+        let error = (Vec3::splat(precision) + (abs(a) + abs(b)) * f64::from(f32::EPSILON))
+            .dot(abs(frame.normal));
+        let measured = (b - a).dot(frame.normal);
+        if !measured.is_finite()
+            || (measured - depth).abs() > error
+            || measured * depth.signum() <= error
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
