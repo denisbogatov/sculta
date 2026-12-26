@@ -7840,6 +7840,163 @@ fn same_corner_values(corners: &[usize], layers: &[Vec<Vec<f32>>]) -> bool {
     })
 }
 
+/// Map a local retiling proof back to the original, possibly disjoint
+/// corner ranges. Mixed face assignments cannot use a single region.
+pub fn retiled_donors<const N: usize>(
+    source: &[crate::math::Vec3],
+    target: &[crate::math::Vec3],
+    before: &[&[usize]],
+    after: &[&[usize]],
+    labels: &[(usize, usize)],
+    samples: &[[f32; N]],
+    spans: &[[usize; 2]],
+    assignments: &[Vec<u32>],
+) -> Result<Option<Vec<usize>>, String> {
+    if !(2..=64).contains(&before.len()) || !(1..=64).contains(&after.len()) {
+        return Ok(None);
+    }
+    if spans.len() != before.len()
+        || assignments.len() > 2
+        || assignments.iter().any(|row| row.len() != before.len())
+        || spans.windows(2).any(|p| p[0][1] > p[1][0])
+        || spans
+            .iter()
+            .zip(before)
+            .any(|(&[a, b], ring)| b.checked_sub(a) != Some(ring.len()))
+    {
+        return Err("Invalid retiled source ranges".into());
+    }
+    if assignments
+        .iter()
+        .any(|row| row.iter().any(|v| *v != row[0]))
+    {
+        return Ok(None);
+    }
+    let Some(mut offsets) =
+        crate::spatial::retiled_corners(source, target, before, after, labels, samples)?
+    else {
+        return Ok(None);
+    };
+    let absolute: Vec<_> = spans.iter().flat_map(|&[a, b]| a..b).collect();
+    for index in &mut offsets {
+        *index = *absolute.get(*index).ok_or("Unknown retiled donor")?;
+    }
+    Ok(Some(offsets))
+}
+
+/// Verify contiguous patch lineage and return [output face, source face,
+/// absolute source corner] in the grid's original traversal order.
+pub fn vertex_patch_sources(
+    faces: &[&[usize]],
+    selected: &[usize],
+    patches: &[(usize, usize, Vec<usize>)],
+    count: usize,
+) -> Result<Vec<[usize; 3]>, String> {
+    const INVALID: &str = "Invalid vertex patch ancestry";
+    if patches.len() != selected.len() || selected.is_empty() || count < faces.len() {
+        return Err(INVALID.into());
+    }
+    let mut incident = BTreeMap::new();
+    for &vertex in selected {
+        if incident.insert(vertex, BTreeMap::new()).is_some() {
+            return Err(INVALID.into());
+        }
+    }
+    let mut base = 0;
+    for (i, face) in faces.iter().enumerate() {
+        for (k, vertex) in face.iter().enumerate() {
+            if let Some(fan) = incident.get_mut(vertex) {
+                if fan.insert(i, base + k).is_some() {
+                    return Err(INVALID.into());
+                }
+            }
+        }
+        base += face.len();
+    }
+    let mut sources = Vec::new();
+    for ((vertex, first, donors), source) in patches.iter().zip(selected) {
+        if vertex != source
+            || *first != faces.len() + sources.len()
+            || donors.is_empty()
+            || *first > count
+            || donors.len() > count - *first
+        {
+            return Err(INVALID.into());
+        }
+        let fan = &incident[source];
+        for (k, &donor) in donors.iter().enumerate() {
+            let corner = *fan.get(&donor).ok_or(INVALID)?;
+            sources.push([first + k, donor, corner]);
+        }
+    }
+    if faces.len() + sources.len() != count {
+        return Err("Incomplete vertex patch coverage".into());
+    }
+    Ok(sources)
+}
+
+/// Validate saved grid positions against the replay's ordered corners.
+/// Output-to-parent links describe surviving input vertices only; the
+/// replay permutation also includes every newly sampled grid vertex.
+pub fn vertex_grid_proof(
+    original_count: usize,
+    faces: &[&[usize]],
+    selected: &[usize],
+    parents: &[[usize; 2]],
+    flags: Option<&[u32]>,
+    replay: &crate::mesh::PolyMesh,
+    output: &crate::mesh::PolyMesh,
+) -> Result<(), String> {
+    use crate::spatial::{ordered_sources, ContactScale, PointAgreement};
+    use std::collections::HashSet;
+    const ANCESTRY: &str = "Vertex grid lost part or point ancestry";
+    let chosen: HashSet<_> = selected.iter().copied().collect();
+    if chosen.is_empty()
+        || chosen.len() != selected.len()
+        || chosen.iter().any(|&v| v >= original_count)
+    {
+        return Err(ANCESTRY.into());
+    }
+    let mut covered = chosen.clone();
+    let mut linked = HashSet::new();
+    for &[j, i] in parents {
+        if i >= original_count || j >= output.verts.len() || !linked.insert(j) || !covered.insert(i)
+        {
+            return Err(ANCESTRY.into());
+        }
+    }
+    if covered.len() != original_count
+        || faces
+            .iter()
+            .any(|f| f.len() < 3 || f.iter().any(|&v| v >= original_count))
+    {
+        return Err(ANCESTRY.into());
+    }
+    if let Some(flags) = flags {
+        let mut incident = Vec::new();
+        let mut starts = vec![0];
+        for (row, face) in faces.iter().enumerate() {
+            starts.push(starts[row] + face.len());
+            for (k, &v) in face.iter().enumerate() {
+                if chosen.contains(&v) {
+                    incident.push([v, row, k]);
+                }
+            }
+        }
+        let rows: Vec<_> = (0..faces.len()).collect();
+        vertex_trim_donors(faces, selected, &incident, &rows, &starts, Some(flags), &[])?;
+    }
+    let order = ordered_sources(replay, output).ok_or("Vertex grid changed ordered topology")?;
+    let pairs: Vec<_> = order.into_iter().enumerate().map(|(j, i)| [i, j]).collect();
+    if ContactScale::point_agreement(&replay.verts, &output.verts, &pairs, 0.)?
+        .iter()
+        .any(|v| *v != PointAgreement::Exact)
+    {
+        return Err("Vertex grid differs from saved authoring geometry".into());
+    }
+    Ok(())
+}
+
 /// Absolute source corners for single-segment vertex trims, in selection order.
 /// A discontinuous fan needs a separately projected cap. Marked sides cannot
 /// be transferred by that projection, including the side entering the vertex.

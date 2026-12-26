@@ -985,3 +985,35 @@ pub fn covers_cycle(pairs: &[[u32; 2]], selected: &[u32], path: &[u32]) -> bool 
             .is_some_and(|pair| expected.remove(pair))
     })
 }
+
+/// Locate a triangle in a polygon buffer with one expanded sample per
+/// authored corner. The two streams must use the same corner indexing.
+/// Compare samples in order to verify that contract, never to look up IDs.
+/// Unlike triangulation validation, this is a single-hit query.
+pub fn indexed_triangle_owner<T: PartialEq>(
+    sizes: impl Iterator<Item = u32>,
+    indexed: impl ExactSizeIterator<Item = Option<T>>,
+    expanded: impl ExactSizeIterator<Item = T>,
+    triangle: [u32; 3],
+) -> Option<(usize, Range<usize>)> {
+    let [a, b, c] = triangle;
+    let count = expanded.len();
+    if a == b || b == c || a == c || indexed.len() != count {
+        return None;
+    }
+    let mut start = 0usize;
+    let mut owner = None;
+    for (face, size) in sizes.enumerate() {
+        let end = start.checked_add(size as usize)?;
+        if size < 3 || end > count {
+            return None;
+        }
+        let span = start..end;
+        if triangle.iter().all(|&id| span.contains(&(id as usize))) {
+            owner = Some((face, span));
+        }
+        start = end;
+    }
+    let hit = owner?;
+    (start == count && indexed.eq(expanded.map(Some))).then_some(hit)
+}

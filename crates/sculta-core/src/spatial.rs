@@ -665,6 +665,44 @@ pub fn point_bounds(points: impl IntoIterator<Item = Vec3>) -> Result<Aabb, Stri
     Ok(bb)
 }
 
+impl crate::mesh::PolyMesh {
+    /// Slide from the first endpoint toward its neighbor. Negative values
+    /// extrapolate away from the neighbor. The directed order is significant.
+    /// Reference: Blender Authors, GPL-2.0-or-later, fbe6228777e7,
+    /// transform_mode_vert_slide.cc, applyVertSlide (single edge).
+    pub fn directed_slide(&self, [a, b]: [usize; 2], factor: f64) -> Result<Vec3, String> {
+        if a == b || a >= self.verts.len() || b >= self.verts.len()
+            || !(-0.95..=0.95).contains(&factor)
+            || !self.build_adjacency().edge_faces.contains_key(&crate::mesh::edge_key(a, b))
+        {
+            return Err("Select a directed edge and a slide factor in [-0.95, 0.95]".into());
+        }
+        let p = self.verts[a].lerp(self.verts[b], factor);
+        if !p.is_finite() {
+            return Err("Invalid slide position".into());
+        }
+        Ok(p)
+    }
+
+    /// Convert a fraction of the narrowest bounding span to an absolute
+    /// symmetry tolerance. Preserve a zero span for exact planar matches.
+    pub fn pair_threshold(&self, selection: &[usize], fraction: f64) -> Result<f64, String> {
+        if let &[a, b] = selection {
+            if (1e-6..=0.05).contains(&fraction)
+                && a < self.verts.len() && b < self.verts.len()
+                && self.verts[a].x * self.verts[b].x < 0.
+            {
+                let d = point_bounds(self.verts.iter().copied())?.size();
+                let threshold = fraction * d.x.min(d.y).min(d.z);
+                if threshold.is_finite() {
+                    return Ok(threshold);
+                }
+            }
+        }
+        Err("Select one opposite X pair and a minimum-span threshold".into())
+    }
+}
+
 /// A common spatial subset of multiple point sets, with original sample order.
 pub struct CloudRegion {
     pub indices: Vec<usize>,
@@ -5999,6 +6037,80 @@ pub fn flow_paths(
         let at = &vertices[&v];
         if at.stop == 0 && at.degree != 4 { 5 + at.degree as u32 } else { at.stop }
     };
+    trace_edges(&ends, ids, rows, stop, |v, incoming| {
+        let at = &vertices[&v];
+        let i = at.edges.iter().position(|&id| id == incoming).ok_or("Invalid flow step")?;
+        let choices = 15 & !(at.adjacent[i] | (1 << i));
+        Ok((choices.count_ones() == 1).then(|| at.edges[choices.trailing_zeros() as usize]))
+    })
+}
+
+/// Trace sorted crease edges through mutually straightest junctions.
+/// When two directions tie, keep the first neighbor in the input order.
+pub fn feature_chains(
+    points: &[[f64; 3]], edges: &[[u32; 2]], ids: &mut [u32], rows: &mut [[u32; 3]],
+) -> Result<usize, String> {
+    if rows.len() < edges.len() || ids.len() / 2 < edges.len()
+        || edges.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err("Invalid ordered crease edges".into());
+    }
+    let mut at = std::collections::HashMap::<usize, Vec<usize>>::new();
+    let mut ends = Vec::with_capacity(edges.len());
+    for (i, &pair) in edges.iter().enumerate() {
+        let [a, b] = pair.map(|v| v as usize);
+        if a >= b || b >= points.len() || !Vec3::from_array(points[a]).is_finite()
+            || !Vec3::from_array(points[b]).is_finite()
+        {
+            return Err("Invalid crease endpoint".into());
+        }
+        at.entry(a).or_default().push(i);
+        at.entry(b).or_default().push(i);
+        ends.push([a, b]);
+    }
+    let mut links = vec![[None; 2]; edges.len()];
+    for (v, incident) in at {
+        let n = incident.len();
+        if !(2..=24).contains(&n) {
+            continue;
+        }
+        let mut unit = [Vec3::ZERO; 24];
+        let mut best = [0; 24];
+        for (i, &edge) in incident.iter().enumerate() {
+            let [a, b] = ends[edge];
+            let other = if a == v { b } else { a };
+            let gap = WitnessGap::measure(Vec3::from_array(points[v]), Vec3::from_array(points[other]), 0.)?;
+            unit[i] = gap.delta / gap.distance.max(1e-12);
+        }
+        for i in 0..n {
+            let mut least = f64::INFINITY;
+            for j in 0..n {
+                let dot = unit[i].dot(unit[j]);
+                if dot < least {
+                    least = dot;
+                    best[i] = j;
+                }
+            }
+        }
+        for i in 0..n {
+            let j = best[i];
+            if best[j] == i && unit[i].dot(unit[j]) < -0.68 {
+                let edge = incident[i];
+                let side = usize::from(ends[edge][1] == v);
+                links[edge][side] = Some(incident[j]);
+            }
+        }
+    }
+    trace_edges(&ends, ids, rows, |_| 0, |v, edge| {
+        Ok(links[edge][usize::from(ends[edge][1] == v)])
+    })
+}
+
+fn trace_edges(
+    ends: &[[usize; 2]], ids: &mut [u32], rows: &mut [[u32; 3]],
+    stop: impl Fn(usize) -> u32,
+    next: impl Fn(usize, usize) -> Result<Option<usize>, String>,
+) -> Result<usize, String> {
     let mut seen = vec![false; ends.len()];
     let (mut count, mut end) = (0, 0);
     for (seed, edge) in ends.iter().enumerate() {
@@ -6016,13 +6128,8 @@ pub fn flow_paths(
                 if stop(v) != 0 {
                     break;
                 }
-                let at = &vertices[&v];
-                let i = at.edges.iter().position(|&id| id == incoming).ok_or("Invalid flow step")?;
-                let choices = 15 & !(at.adjacent[i] | (1 << i));
-                if choices.count_ones() != 1 {
-                    break;
-                }
-                incoming = at.edges[choices.trailing_zeros() as usize];
+                let Some(edge) = next(v, incoming)? else { break };
+                incoming = edge;
                 if seen[incoming] {
                     break;
                 }
@@ -6313,6 +6420,106 @@ pub fn flow_support(
     Err("Missing flow median".into())
 }
 
+/// Compare the ordered saved and native corner streams before mesh exchange.
+/// A zero UV layer can be authored, so even sub-tolerance native UVs conflict.
+pub fn channel_agreement(saved: &[f64], native: &[f64], width: usize) -> bool {
+    if !matches!(width, 2 | 4) || saved.len() != native.len() || saved.len() % width != 0 {
+        return false;
+    }
+    let mut saved_nonzero = false;
+    let mut native_nonzero = false;
+    for (&a, &b) in saved.iter().zip(native) {
+        if !a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-6 {
+            return false;
+        }
+        saved_nonzero |= a != 0.;
+        native_nonzero |= b != 0.;
+    }
+    width != 2 || saved_nonzero || !native_nonzero
+}
+
+/// Slice against the same rounded millimetre bounds shown in the feature report.
+/// Axis 3 selects the full report. The last column marks membership before ranking.
+pub fn feature_bounds(
+    points: &[[f64; 3]], ends: &[u32], axis: usize, metres: f64, out: &mut [[f64; 7]],
+) -> Result<(), String> {
+    let pos = metres * 1000.;
+    if axis > 3 || !pos.is_finite() || ends.len() != out.len() {
+        return Err("Invalid feature section".into());
+    }
+    let mut start = 0;
+    for (&end, row) in ends.iter().zip(out) {
+        let end = end as usize;
+        if end <= start || end > points.len() {
+            return Err("Invalid feature point range".into());
+        }
+        let bounds = point_bounds(points[start..end].iter().copied().map(Vec3::from_array))?;
+        for (dst, x) in row[..6].iter_mut().zip(bounds.min.to_array().into_iter().chain(bounds.max.to_array())) {
+            *dst = (x * 1000. * 100.).round_ties_even() / 100.;
+            if !dst.is_finite() {
+                return Err("Feature bounds overflow".into());
+            }
+        }
+        let inside = axis == 3 || (row[axis] - 0.005 <= pos && pos <= row[axis + 3] + 0.005);
+        row[6] = u8::from(inside) as f64;
+        start = end;
+    }
+    if start != points.len() {
+        return Err("Unused feature points".into());
+    }
+    Ok(())
+}
+
+/// Match ranked features within one report category. Rows hold low/high mm,
+/// axis, optional normal and presence flag, turns, and a shared mode/closure label.
+/// Policy: plain, detail or unoriented axis.
+pub fn feature_matches(
+    rows: &[[f64; 16]], split: usize, policy: usize, out: &mut [[f64; 3]],
+) -> Result<usize, String> {
+    if split == 0 || split > 256 || rows.len() <= split || rows.len() - split > 256
+        || policy > 2 || out.len() < split || rows.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err("Invalid feature comparison".into());
+    }
+    let (source, target) = rows.split_at(split);
+    let limit = if policy == 1 { 0.4 } else { 0.26 };
+    let mut pairs = Vec::new();
+    for (i, a) in source.iter().enumerate() {
+        let scale = (0..3).map(|k| (a[k + 3] - a[k]).powi(2)).sum::<f64>().sqrt();
+        if scale <= 0. {
+            continue;
+        }
+        for (j, b) in target.iter().enumerate() {
+            if a[15] != b[15] || a[13] * b[13] < 0. || a[14] * b[14] < 0. {
+                continue;
+            }
+            let dot = a[6] * b[6] + a[7] * b[7] + a[8] * b[8];
+            let normal = a[9] * b[9] + a[10] * b[10] + a[11] * b[11];
+            if (policy == 2 && dot.abs() < 0.9) || (a[12] != 0. && normal < 0.8) {
+                continue;
+            }
+            let cost = (0..6).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() / scale;
+            if cost < limit {
+                pairs.push((cost, i, j));
+            }
+        }
+    }
+    // Preserve source then target order for identical costs.
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut found = [false; 256];
+    let mut used = [false; 256];
+    let mut count = 0;
+    for (cost, i, j) in pairs {
+        if !found[i] && !used[j] {
+            out[count] = [cost, i as f64, j as f64];
+            found[i] = true;
+            used[j] = true;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -6333,6 +6540,22 @@ impl BoxAlignment {
         self.relative_size_difference < size
             && self.relative_lateral < lateral
             && self.relative_axial > axial
+    }
+
+    /// Compare the original relative gap and absolute separation before
+    /// rounding the displayed gap and axial midpoint in the input units.
+    pub fn proximity_report(
+        &self, limit: f64, places: usize,
+    ) -> Result<(bool, bool, f64, f64), String> {
+        if !self.relative_gap.is_finite() || !limit.is_finite() || limit < 0. {
+            return Err("invalid proximity threshold or gap".into());
+        }
+        Ok((
+            self.relative_gap <= limit,
+            self.gap == 0.,
+            MotionProfile::rounded(self.gap, places)?,
+            MotionProfile::rounded(self.midpoint, places)?,
+        ))
     }
 
     /// Check for a slender member near a broad panel, in either order.
@@ -13671,6 +13894,33 @@ pub fn spans_directions(points: &[[f64; 3]]) -> Result<bool, String> {
 /// first scaling into integer ticks or passing through single precision.
 pub fn decimal_measurements(values: &[f64], places: usize) -> Result<Vec<f64>, String> {
     values.iter().map(|&v| MotionProfile::rounded(v, places)).collect()
+}
+
+/// Select a peak when each accepted score is stored at report precision.
+/// Only a strict improvement replaces the incumbent. Prefix a later batch
+/// with the previous reported score to continue the same ordered reduction.
+pub fn reported_peak(values: &[f64], places: usize) -> Result<(usize, f64), String> {
+    let first = *values.first().ok_or("missing score")?;
+    let mut best = (0, MotionProfile::rounded(first, places)?);
+    for (i, &value) in values.iter().enumerate().skip(1) {
+        if !value.is_finite() {
+            return Err("invalid score".into());
+        }
+        if value > best.1 {
+            best = (i, MotionProfile::rounded(value, places)?);
+        }
+    }
+    Ok(best)
+}
+
+/// Inclusive tolerance flags for nonnegative relative measurement errors.
+pub fn bounded_errors(errors: &[f64], tolerance: f64) -> Result<Vec<bool>, String> {
+    if !tolerance.is_finite() || tolerance < 0.
+        || errors.iter().any(|e| !e.is_finite() || *e < 0.)
+    {
+        return Err("invalid relative error or tolerance".into());
+    }
+    Ok(errors.iter().map(|&error| error <= tolerance).collect())
 }
 
 /// Express ordered samples on a fixed grid in the requested output units.
