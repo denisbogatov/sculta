@@ -6746,6 +6746,73 @@ pub fn chain_summary(
     Ok(())
 }
 
+/// Section the authored edges in metres, without adding tessellation diagonals.
+/// Count each on-plane point once and only strict crossings of each edge.
+pub fn feature_section(
+    points: &[[f64; 3]], edges: &[[u32; 2]], axis: usize, offset: f64,
+    bounds: &mut [[f64; 3]; 2],
+) -> Result<usize, String> {
+    if axis >= 3 || !offset.is_finite() || points.iter().flatten().any(|v| !v.is_finite())
+        || edges.iter().flatten().any(|&i| i as usize >= points.len())
+    {
+        return Err("Invalid section input".into());
+    }
+    let on_plane = points.iter().filter(|p| p[axis] == offset).copied();
+    let crossings = edges.iter().filter_map(|&[i, j]| {
+        let (a, b) = (points[i as usize], points[j as usize]);
+        let (x, y) = (a[axis] - offset, b[axis] - offset);
+        if (x < 0. && y > 0.) || (x > 0. && y < 0.) {
+            let t = x / (x - y);
+            Some(std::array::from_fn(|k| a[k] + t * (b[k] - a[k])))
+        } else {
+            None
+        }
+    });
+    let mut count = 0;
+    let hits = on_plane.chain(crossings).inspect(|_| count += 1);
+    let bb = point_bounds(hits.map(Vec3::from_array))?;
+    if count > 0 {
+        *bounds = [bb.min.to_array(), bb.max.to_array()];
+    }
+    Ok(count)
+}
+
+/// Edge lengths in input order and linearly interpolated component percentiles.
+/// Report the center, full extents and three lengths in model units.
+pub fn feature_lengths(
+    points: &[[f64; 3]], edges: &[[u32; 2]], lengths: &mut [f64],
+    summary: &mut [[f64; 3]; 3],
+) -> Result<(), String> {
+    if points.is_empty() || edges.is_empty() || edges.len() != lengths.len() {
+        return Err("Invalid component tables".into());
+    }
+    let bb = point_bounds(points.iter().copied().map(Vec3::from_array))?;
+    for (&[a, b], length) in edges.iter().zip(lengths.iter_mut()) {
+        if a as usize >= points.len() || b as usize >= points.len() {
+            return Err("Invalid component edge".into());
+        }
+        let d = Vec3::from_array(points[a as usize]) - Vec3::from_array(points[b as usize]);
+        *length = d.len();
+        if !length.is_finite() {
+            return Err("Invalid component length".into());
+        }
+    }
+    let mut ranked = lengths.to_vec();
+    ranked.sort_unstable_by(f64::total_cmp);
+    let percentiles = [0.1, 0.5, 0.9].map(|q| {
+        let rank = (ranked.len() - 1) as f64 * q;
+        let lo = ranked[rank.floor() as usize];
+        let hi = ranked[rank.ceil() as usize];
+        let t = rank.fract();
+        if t < 0.5 { lo + (hi - lo) * t } else { hi - (hi - lo) * (1. - t) }
+    });
+    *summary = [bb.center().to_array(), bb.size().to_array(), percentiles];
+    if summary.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("Invalid component bounds".into());
+    }
+    Ok(())
+}
+
 /// Collect soft-edge components in seed order. Member order records the
 /// first discovery of each face, before the next LIFO expansion.
 pub fn feature_patches(
@@ -14407,6 +14474,108 @@ impl<const N: usize> SectionReadout<N> {
         let step = MotionProfile::rounded(span / (N - 1) as f64, precision[2])?;
         Ok(Self { offsets, relief, amplitude, step })
     }
+}
+
+/// A bounded Cartesian grid for comparing two sets of samples.
+pub struct ComparisonGrid {
+    pub origin: [f64; 3],
+    pub step: [f64; 3],
+    pub shape: [usize; 3],
+    pub tolerance: f64,
+}
+
+impl ComparisonGrid {
+    /// Return row-major cell indices, or None when the directed candidate
+    /// count in the expanded cells exceeds the supplied pair budget.
+    pub fn classify(
+        &self,
+        points: &[[f64; 3]],
+        other: &[[f64; 3]],
+        budget: u64,
+    ) -> Result<Option<Vec<i64>>, String> {
+        if self.shape.iter().any(|&n| !(1..=64).contains(&n))
+            || self.step.iter().any(|&s| !s.is_finite() || s <= 0.0)
+            || self.origin.iter().any(|v| !v.is_finite())
+            || !self.tolerance.is_finite()
+            || self.tolerance < 0.0
+            || points.iter().chain(other).flatten().any(|v| !v.is_finite())
+        {
+            return Err("Invalid comparison grid or samples".into());
+        }
+        let index = |[x, y, z]: [usize; 3]| (x * self.shape[1] + y) * self.shape[2] + z;
+        let mut bins = Vec::with_capacity(points.len());
+        for point in points {
+            let cell = std::array::from_fn(|i| {
+                let t = (point[i] - self.origin[i]) / self.step[i];
+                (t.floor() as usize).min(self.shape[i] - 1)
+            });
+            bins.push(index(cell) as i64);
+        }
+        if (points.len() as u128) * (other.len() as u128) <= u128::from(budget) {
+            return Ok(Some(bins));
+        }
+        let mut counts = vec![0_u64; self.shape.iter().product()];
+        for &bin in &bins {
+            counts[bin as usize] += 1;
+        }
+        let bounds: [Vec<_>; 3] = std::array::from_fn(|i| {
+            (0..self.shape[i])
+                .map(|j| {
+                    let lo = self.origin[i] + self.step[i] * j as f64;
+                    (lo - self.tolerance, lo + self.step[i] + self.tolerance)
+                })
+                .collect()
+        });
+        let mut remaining = budget;
+        for point in other {
+            // A sample on a shared boundary contributes to both closed intervals.
+            let cells: [u64; 3] = std::array::from_fn(|i| {
+                let mut mask = 0;
+                for (j, &(lo, hi)) in bounds[i].iter().enumerate() {
+                    if lo <= point[i] && point[i] <= hi {
+                        mask |= 1_u64 << j;
+                    }
+                }
+                mask
+            });
+            let members = |mut mask: u64| {
+                std::iter::from_fn(move || {
+                    if mask == 0 {
+                        return None;
+                    }
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    Some(bit)
+                })
+            };
+            for x in members(cells[0]) {
+                for y in members(cells[1]) {
+                    for z in members(cells[2]) {
+                        let Some(left) = remaining.checked_sub(counts[index([x, y, z])]) else {
+                            return Ok(None);
+                        };
+                        remaining = left;
+                    }
+                }
+            }
+        }
+        Ok(Some(bins))
+    }
+}
+
+/// Preserve sample order and retain only the weight of unmatched samples.
+pub fn unmatched_weights(weights: &[f64], matched: &[u8]) -> Result<Vec<f64>, String> {
+    if weights.len() != matched.len()
+        || weights.iter().any(|&v| !v.is_finite() || v < 0.0)
+        || matched.iter().any(|&hit| hit > 1)
+    {
+        return Err("Invalid sample weights or match flags".into());
+    }
+    Ok(weights
+        .iter()
+        .zip(matched)
+        .map(|(&w, &hit)| if hit == 0 { w } else { 0.0 })
+        .collect())
 }
 
 /// Ordered samples of an edge network. Mass and residual are lengths,

@@ -151,6 +151,112 @@ pub fn box_panels(input: &PolyMesh) -> Result<Vec<(usize, usize)>, String> {
     Ok(result)
 }
 
+/// Preserve the support plane of a rectangular recess when its entire
+/// inner quad moves along the normal. All four walls must retain their
+/// directed edges and the inner quad must stay strictly inside the box.
+pub fn shifted_recess(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+) -> Option<PolyMesh> {
+    use crate::analytic::AnalyticSurface;
+    use crate::boundary::PackingError;
+
+    if packed.len() != 12 || source.verts.len() != 12 || source.faces.len() != 10
+        || source.placement_count != 1 || source.render_meta.is_some()
+        || source.faces.iter().any(|f| f.verts.len() != 4)
+    {
+        return None;
+    }
+    let ids = crate::spatial::ordered_sources(source, target)?;
+    let cap = source.faces.iter().position(|f| f.has_tag("inner"))?;
+    let first = cap.checked_sub(4)?;
+    let face = &source.faces[cap];
+    let key = face.surface?;
+    let plane = source.surfaces.get(key.id as usize)?;
+    if !plane.is_valid() || source.faces.iter().enumerate().any(|(i, f)| {
+        i != cap && (f.has_tag("inner") || f.surface.is_some_and(|s| s.id == key.id))
+    }) {
+        return None;
+    }
+    // Reconstruct just the outer shell to verify the box independently of
+    // vertex numbering, including the missing donor polygon and its winding.
+    let mut shell = PolyMesh::new();
+    let mut outer = [None; 12];
+    for (i, &v) in source.verts.iter().enumerate() {
+        if !face.verts.contains(&i) {
+            outer[i] = Some(shell.add_vert(v));
+        }
+    }
+    let mut donor = face.clone();
+    for i in 0..4 {
+        let wall = &source.faces[first + i];
+        let next = (i + 1) % 4;
+        if !wall.has_tag("rim") || wall.op_id != face.op_id || wall.surface.is_some()
+            || wall.verts[1] != source.faces[first + next].verts[0]
+            || wall.verts[2] != face.verts[next] || wall.verts[3] != face.verts[i]
+        {
+            return None;
+        }
+        donor.verts[i] = wall.verts[0];
+    }
+    shell.faces.clone_from(&source.faces);
+    shell.faces.splice(first..=cap, [donor]);
+    for f in &mut shell.faces {
+        for v in &mut f.verts {
+            *v = outer[*v]?;
+        }
+    }
+    let axis = box_panels(&shell).ok()?[first].0;
+    let bounds = shell.aabb();
+    let normal = shell.face_normal(first);
+    let aligned = |mesh: &PolyMesh| {
+        let depth = mesh.verts[face.verts[0]].to_array()[axis];
+        mesh.face_normal(cap).dot(normal) > 0.0
+            && (first..=cap).all(|i| crate::quad_ring::planar_convex_quad(mesh, i))
+            && face.verts.iter().all(|&id| {
+                let p = mesh.verts[id].to_array();
+                p[axis] == depth && (0..3).all(|k| {
+                    bounds.min.to_array()[k] < p[k] && p[k] < bounds.max.to_array()[k]
+                })
+            })
+    };
+    if !aligned(source) || !plane.same_oriented_plane(
+        key.same_sense, &AnalyticSurface::plane(source.verts[face.verts[0]], normal), true, 1e-6,
+    ) {
+        return None;
+    }
+    let mut result = source.clone();
+    let mut depth = None;
+    for (&id, &p) in ids.iter().zip(&target.verts) {
+        let old = packed[id];
+        let new = p.to_f32_array();
+        if !p.is_finite() || crate::quad_ring::obj_position(source.verts[id]).map(|x| x as f32) != old
+            || packed.iter().filter(|&&v| v == old).count() != 1
+        {
+            return None;
+        }
+        if face.verts.contains(&id) {
+            if new[axis] == old[axis] || (0..3).any(|k| k != axis && new[k] != old[k])
+                || *depth.get_or_insert(new[axis]) != new[axis]
+            {
+                return None;
+            }
+            result.verts[id] = p;
+        } else if new != old {
+            return None;
+        }
+    }
+    if !aligned(&result) {
+        return None;
+    }
+    let corners = |mesh: &PolyMesh| face.verts.iter().map(|&i| mesh.verts[i]).collect::<Vec<_>>();
+    result.surfaces[key.id as usize] = PackingError::support(
+        plane, normal, &corners(source), &corners(&result), None, 1e-6,
+    )?;
+    Some(result)
+}
+
 /// Carry six distinct plane keys through a uniform displacement of one
 /// complete box panel. Ordered corner correspondence is mandatory. The
 /// untouched opposite panel pins the permutation and the outward half-spaces
