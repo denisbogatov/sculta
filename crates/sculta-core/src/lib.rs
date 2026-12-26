@@ -38,6 +38,8 @@ pub mod influence;
 pub mod mesh;
 pub mod ops;
 pub mod primitives;
+pub mod packed_placement;
+pub mod packed_transform;
 pub mod quad_refine;
 pub mod quad_ring;
 pub mod unsubdivide;
