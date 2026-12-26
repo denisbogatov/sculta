@@ -90,6 +90,28 @@ fn taper_point(v: Vec3, axis: char, c: Vec3, sc: f64) -> Vec3 {
 /// No subdivision or attribute changes. The caller must validate the resulting
 /// faces before applying these positions to a mesh.
 pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<Vec3>, String> {
+    taper_with_limits(mesh, axis, factor, (0., f64::MAX))
+}
+
+/// Apply an inclusive section scale interval in addition to the positive
+/// scale requirement. Reject the operation rather than clamping a section.
+///
+/// ```
+/// use sculta_core::{deform::taper_with_limits, mesh::PolyMesh, math::Vec3};
+/// let mut m = PolyMesh::new();
+/// m.verts = vec![Vec3::new(0., 1., 0.), Vec3::new(1., 1., 0.)];
+/// assert_eq!(taper_with_limits(&m, 'X', 0.2, (0.8, 1.2)).unwrap()[1].y, 1.2);
+/// assert!(taper_with_limits(&m, 'X', 0.21, (0.8, 1.2)).is_err());
+/// ```
+pub fn taper_with_limits(
+    mesh: &PolyMesh,
+    axis: char,
+    factor: f64,
+    (low, high): (f64, f64),
+) -> Result<Vec<Vec3>, String> {
+    if !low.is_finite() || !high.is_finite() || low < 0. || high < low {
+        return Err("invalid taper scale limits".into());
+    }
     check_axis(axis)?;
     let along = |p: Vec3| match axis {
         'x' | 'X' => p.x,
@@ -104,6 +126,9 @@ pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<V
         .iter()
         .map(|&v| {
             let scale = 1.0 + factor * along(v) / span;
+            if scale < low || scale > high {
+                return Err("section outside taper scale limits".into());
+            }
             let position = taper_point(v, axis, Vec3::ZERO, scale);
             if scale <= 0.0 || !position.is_finite() {
                 return Err("invalid or collapsed taper section".into());

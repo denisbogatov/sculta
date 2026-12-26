@@ -8620,6 +8620,90 @@ pub fn flat_quad_samples(
     Ok((owners, before, after))
 }
 
+/// Choose a strict interior reference point in a measured bounding box.
+pub fn interior_center(points: &[Vec3], candidate: Option<Vec3>) -> Result<Vec3, String> {
+    let bounds = Envelope::measure(points.iter().copied())?;
+    let p = candidate.unwrap_or(bounds.center);
+    if !(0..3).all(|i| {
+        bounds.bounds.min.to_array()[i] < p.to_array()[i]
+            && p.to_array()[i] < bounds.bounds.max.to_array()[i]
+    }) {
+        return Err("reference point must be strictly inside the bounds".into());
+    }
+    Ok(p)
+}
+
+/// Match ordered landmarks to a rigid component. An initial whole-mesh
+/// translation is constrained to an X displacement within a fraction of its span.
+/// Require multiple vertex-connected components in either case.
+pub fn component_landmarks(
+    mesh: &crate::mesh::PolyMesh,
+    landmarks: &[Vec3],
+    delta: Vec3,
+    whole: bool,
+) -> Result<Vec<usize>, String> {
+    let groups = crate::boundary::vertex_face_groups(
+        mesh.verts.len(),
+        mesh.faces.iter().map(|f| f.verts.as_slice()),
+    )?;
+    if groups.len() < 2 || !delta.is_finite() || landmarks.is_empty() {
+        return Err("invalid component selection".into());
+    }
+    let matches = |ids: &[usize]| {
+        ids.iter()
+            .map(|&i| mesh.verts[i])
+            .eq(landmarks.iter().copied())
+    };
+    if whole {
+        let width = Envelope::measure(mesh.verts.iter().copied())?.size.x;
+        let ids: Vec<_> = (0..mesh.verts.len()).collect();
+        if delta.y != 0.
+            || delta.z != 0.
+            || delta.x == 0.
+            || delta.x.abs() > 0.05 * width
+            || !matches(&ids)
+        {
+            return Err("invalid initial translation".into());
+        }
+        return Ok(ids);
+    }
+    if delta.len() < 1e-5 || delta.to_array().iter().any(|d| d.abs() > 10.) {
+        return Err("invalid component offset".into());
+    }
+    let mut matched = None;
+    for group in groups {
+        let mut ids: Vec<usize> = group
+            .iter()
+            .flat_map(|&f| mesh.faces[f].verts.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if matches(&ids) && matched.replace(ids).is_some() {
+            return Err("ambiguous component landmarks".into());
+        }
+    }
+    matched.ok_or_else(|| "expected a complete ordered component".into())
+}
+
+/// Check a stored component translation, including untouched points.
+pub fn check_component_shift(
+    points: &[Vec3],
+    stored: &[Vec3],
+    ids: &[usize],
+    delta: Vec3,
+    tolerance: f64,
+) -> Result<(), String> {
+    crate::quad_ring::verify_displacements(points, stored, ids, &[delta], tolerance)?;
+    let mut keys = std::collections::BTreeSet::new();
+    if stored
+        .iter()
+        .any(|p| !keys.insert(p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() })))
+    {
+        return Err("translation merged two point positions".into());
+    }
+    Ok(())
+}
+
 /// Orthogonal rulers from the unbounded line of an edge to four strip corners.
 /// The simple strip has no projected-sector exceptions.
 ///
