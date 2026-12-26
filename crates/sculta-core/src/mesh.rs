@@ -1671,15 +1671,9 @@ impl PolyMesh {
             let e2 = self.verts[fv[2]] - origin;
             return e1.cross(e2).normalized();
         }
-        let mut norm = Vec3::ZERO;
-        for i in 0..n {
-            let a = self.verts[fv[i]] - origin;
-            let b = self.verts[fv[(i + 1) % n]] - origin;
-            norm.x += (a.y - b.y) * (a.z + b.z);
-            norm.y += (a.z - b.z) * (a.x + b.x);
-            norm.z += (a.x - b.x) * (a.y + b.y);
-        }
-        norm.normalized()
+        Vec3::from_array(crate::boundary::newell_vector(
+            fv.iter().map(|&v| (self.verts[v] - origin).to_array()),
+        )).normalized()
     }
 
     pub fn face_area(&self, fi: usize) -> f64 {

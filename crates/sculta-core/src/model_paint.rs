@@ -144,7 +144,10 @@ pub fn project(input: Request) -> Result<Vec<Projection>, String> {
     if !(1..=65536).contains(&input.faces.len()) || !(1..=128).contains(&input.spans.len()) {
         return Err("Expected 1..65536 faces and 1..128 spans".into());
     }
-    if !unit(input.width) || input.width == 0. {
+    if !unit(input.width)
+        || input.width == 0.
+        || input.spans.iter().any(|span| span.weights.is_empty())
+    {
         return Err("Invalid brush width".into());
     }
     let faces = index_faces(&input.faces)?;
@@ -206,7 +209,7 @@ fn project_spans(
         {
             return Err("Locked face or stale corner order".into());
         }
-        if !(2..=128).contains(&span.weights.len()) {
+        if !span.weights.is_empty() && !(2..=128).contains(&span.weights.len()) {
             return Err("Expected 2..128 knots".into());
         }
         let mut samples = span.samples.clone();
@@ -254,6 +257,17 @@ fn project_spans(
                     }
                 }
             }
+        }
+        // A whole-face pass owns the same isolated outline as a mark.
+        if span.weights.is_empty() {
+            result.push(Projection {
+                width,
+                face: face.id.clone(),
+                edges,
+                samples: None,
+                path: Vec::new(),
+            });
+            continue;
         }
         let mut path = span
             .weights
@@ -318,13 +332,107 @@ fn project_spans(
 pub struct Layer {
     pub id: String,
     pub spans: Vec<Span>,
+    #[serde(default)]
     pub width: f64,
+    pub fill: Option<Fill>,
+    /// Target coverage for the entire filled region, independent of RGB opacity.
+    pub alpha: Option<f64>,
     pub pigment: String,
+    pub mirror: Option<Mirror>,
+    #[serde(default = "full")]
     pub pressure: f64,
+    #[serde(default = "full")]
     pub flow: f64,
     pub opacity: f64,
+    #[serde(default)]
     pub seed: u16,
     pub brush: Option<Brush>,
+}
+
+/// A linked gesture emits both sides. A detached gesture emits only its
+/// reflected side, with its own immutable input knots and brush settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    pub axis: usize,
+    pub plane: f64,
+    pub targets: Vec<String>,
+    pub linked: bool,
+}
+
+fn reflected_spans(
+    mirror: &Mirror,
+    points: &[[f64; 3]],
+    faces: &Atlas<'_>,
+    spans: &[Span],
+) -> Result<Vec<Span>, String> {
+    if mirror.targets.len() != spans.len() {
+        return Err("Supply one reflected face per span".into());
+    }
+    let position = |v: &u32| {
+        points
+            .get(*v as usize)
+            .copied()
+            .map(Vec3::from_array)
+            .ok_or("Missing mirror point")
+    };
+    let mut result = Vec::new();
+    for (span, id) in spans.iter().zip(&mirror.targets) {
+        let target = faces.get(id).ok_or("Missing reflected face")?.0;
+        let n = span.vertices.len();
+        if !target.writable || target.vertices.len() != n {
+            return Err("Choose a writable reflected face with matching corners".into());
+        }
+        let source = span
+            .vertices
+            .iter()
+            .map(position)
+            .collect::<Result<Vec<_>, _>>()?;
+        let reflected = crate::spatial::reflected_points(&source, mirror.axis, mirror.plane)?;
+        let dest = target
+            .vertices
+            .iter()
+            .map(position)
+            .collect::<Result<Vec<_>, _>>()?;
+        // Reflection reverses winding. Require exactly one directed match.
+        let mut offsets = (0..n).filter(|&k| (0..n).all(|i| reflected[(k + n - i) % n] == dest[i]));
+        let k = offsets
+            .next()
+            .ok_or("Face is not an exact directed reflection")?;
+        if offsets.next().is_some() {
+            return Err("Ambiguous reflected corners".into());
+        }
+        let weights = span
+            .weights
+            .iter()
+            .map(|w| (0..n).map(|i| w[(k + n - i) % n]).collect())
+            .collect();
+        result.push(Span {
+            face: id.clone(),
+            vertices: target.vertices.clone(),
+            weights,
+            samples: span.samples.clone(),
+        });
+    }
+    Ok(result)
+}
+
+fn full() -> f64 {
+    1.
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Fill {
+    Solid,
+    AtlasRamp { to: String, angle: f64 },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Field {
+    Solid,
+    AtlasRamp { end: [f64; 3], angle: f64 },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -347,6 +455,7 @@ pub struct Finish {
     pub faces: Vec<Face>,
     pub palette: HashMap<String, [f64; 3]>,
     pub layers: Vec<Layer>,
+    pub points: Option<Vec<[f64; 3]>>,
     pub transfer: Option<Transfer>,
 }
 
@@ -413,6 +522,10 @@ fn require_ancestry(old: &Transfer, current: &[Face]) -> Result<(), String> {
 
 #[derive(Serialize)]
 pub struct Pass {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Field>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
     pub id: String,
     pub ink: [f64; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,26 +542,30 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
     if finish.binding.is_empty() || finish.binding != finish.expected {
         return Err("Stale paint binding".into());
     }
+    let mut total_spans = 0;
+    let mut total_samples = 0;
+    for layer in &finish.layers {
+        let copies = if layer.mirror.as_ref().is_some_and(|m| m.linked) {
+            2
+        } else {
+            1
+        };
+        total_spans += copies * layer.spans.len();
+        total_samples += copies
+            * layer
+                .spans
+                .iter()
+                .filter_map(|s| s.samples.as_ref())
+                .map(Vec::len)
+                .sum::<usize>();
+    }
     if !(1..=65536).contains(&finish.faces.len())
         || !(1..=128).contains(&finish.layers.len())
-        || finish
-            .layers
-            .iter()
-            .map(|layer| layer.spans.len())
-            .sum::<usize>()
-            > 128
+        || total_spans > 128
     {
         return Err("Expected 1..65536 faces and up to 128 total spans".into());
     }
-    if finish
-        .layers
-        .iter()
-        .flat_map(|l| &l.spans)
-        .filter_map(|s| s.samples.as_ref())
-        .map(Vec::len)
-        .sum::<usize>()
-        > 4096
-    {
+    if total_samples > 4096 {
         return Err("At most 4096 pressure samples per finish".into());
     }
     if let Some(old) = &finish.transfer {
@@ -472,8 +589,41 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             .palette
             .get(&layer.pigment)
             .ok_or("Unknown paint pigment")?;
+        let fill = match layer.fill {
+            Some(Fill::Solid) => Some(Field::Solid),
+            Some(Fill::AtlasRamp { to, angle }) => {
+                let end = *finish.palette.get(&to).ok_or("Unknown ramp pigment")?;
+                if !end.into_iter().all(unit) || !(-180.0..=180.0).contains(&angle) {
+                    return Err("Invalid atlas ramp".into());
+                }
+                Some(Field::AtlasRamp { end, angle })
+            }
+            None => None,
+        };
+        if layer.alpha.is_some_and(|a| fill.is_none() || !unit(a)) {
+            return Err("Alpha requires a complete face fill and a value in 0..1".into());
+        }
+        if fill.is_some() {
+            let mut selected = HashSet::new();
+            if layer.brush.is_some()
+                || layer.width != 0.
+                || layer.pressure != 1.
+                || layer.flow != 1.
+                || layer.seed != 0
+                || layer.spans.iter().any(|s| {
+                    !selected.insert(&s.face) || !s.weights.is_empty() || s.samples.is_some()
+                })
+            {
+                return Err(
+                    "Select distinct complete faces without brush controls for a fill".into(),
+                );
+            }
+        } else if !(0.0001..=1.).contains(&layer.width)
+            || layer.spans.iter().any(|s| s.weights.is_empty())
+        {
+            return Err("A brush requires a positive width and directed samples".into());
+        }
         if layer.spans.is_empty()
-            || !(0.0001..=1.).contains(&layer.width)
             || !ink
                 .into_iter()
                 .chain([layer.flow, layer.opacity, layer.pressure])
@@ -489,13 +639,37 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         // Erase uses the same tip coverage as painting. Its scalar coverage
         // selects the immutable canvas beneath every earlier pass.
         let erase = layer.brush.as_ref().is_some_and(|b| b.erase);
+        let project = |spans: &[Span]| {
+            project_spans(&faces, spans, layer.width, clearance(finish.resolution)?)
+        };
+        let mut spans = project(&layer.spans)?;
+        if let Some(mirror) = &layer.mirror {
+            if fill.is_some() {
+                return Err("Select whole faces directly for a fill".into());
+            }
+            let points = finish
+                .points
+                .as_deref()
+                .ok_or("Supply model points for reflection")?;
+            let copy = reflected_spans(mirror, points, &faces, &layer.spans)?;
+            let other = project(&copy)?;
+            if mirror.linked {
+                if spans
+                    .iter()
+                    .zip(&other)
+                    .all(|(a, b)| a.face == b.face && a.path == b.path)
+                {
+                    return Err("A mark on the mirror plane needs only one pass".into());
+                }
+                spans.extend(other);
+            } else {
+                spans = other;
+            }
+        }
         passes.push(Pass {
-            spans: project_spans(
-                &faces,
-                &layer.spans,
-                layer.width,
-                clearance(finish.resolution)?,
-            )?,
+            fill,
+            alpha: layer.alpha,
+            spans,
             id: layer.id,
             ink: if erase { [1.; 3] } else { ink },
             brush: layer.brush,
@@ -576,16 +750,76 @@ fn crossing(mesh: &crate::PolyMesh, a: &Pick, b: &Pick) -> Result<(Vec<f64>, Vec
 /// Cast against all panels before checking authorization. Back-facing and
 /// protected first hits block the entire gesture, including panels behind them.
 /// Return only directed polygon data so replay never needs the camera.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtlasTrace {
+    pub binding: String,
+    pub expected: String,
+    pub points: Vec<[f64; 3]>,
+    pub faces: Vec<Face>,
+    pub face: String,
+    pub atlas: Vec<Point>,
+}
+
+/// Convert bottom-left UV samples to durable directed corners. Use the actual
+/// panel triangulation so an atlas correction agrees with a 3D surface pick.
+pub fn atlas_picks(input: AtlasTrace) -> Result<Vec<Span>, String> {
+    if !(1..=128).contains(&input.atlas.len()) || !input.atlas.iter().flatten().copied().all(unit) {
+        return Err("Supply 1..128 normalized UV samples".into());
+    }
+    let rays = input
+        .atlas
+        .into_iter()
+        .map(|[u, v]| Ray {
+            origin: [u, v, 1.],
+            direction: [0., 0., -1.],
+            far: 2.,
+        })
+        .collect();
+    trace_surface(
+        Trace {
+            binding: input.binding,
+            expected: input.expected,
+            points: input.points,
+            faces: input.faces,
+            rays,
+        },
+        Some(&input.face),
+    )
+}
+
+pub fn atlas_trace(input: AtlasTrace) -> Result<Vec<Span>, String> {
+    if input.atlas.len() < 2 {
+        return Err("Supply at least two UV samples for a mark".into());
+    }
+    atlas_picks(input)
+}
+
 pub fn trace(input: Trace) -> Result<Vec<Span>, String> {
+    trace_surface(input, None)
+}
+
+fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, String> {
     use crate::features::{RayRange, SurfaceRays};
     use crate::spatial::closest_barycentric_on_tri;
     if input.binding.is_empty() || input.binding != input.expected {
         return Err("Stale paint binding".into());
     }
-    if !(2..=128).contains(&input.rays.len()) || !(1..=65536).contains(&input.faces.len()) {
-        return Err("Expected 2..128 ray samples on a bounded surface".into());
+    let minimum = if atlas_face.is_some() { 1 } else { 2 };
+    if !(minimum..=128).contains(&input.rays.len()) || !(1..=65536).contains(&input.faces.len()) {
+        return Err(format!(
+            "Expected {minimum}..128 ray samples on a bounded surface"
+        ));
     }
     index_faces(&input.faces)?;
+    if let Some(id) = atlas_face {
+        let target = input
+            .faces
+            .iter()
+            .find(|f| f.id == id && f.writable)
+            .ok_or("Select one writable atlas face")?;
+        outline(target)?;
+    }
     let mut mesh = crate::PolyMesh::new();
     mesh.verts = input.points.into_iter().map(Vec3::from_array).collect();
     let mut corners = Vec::new();
@@ -598,12 +832,22 @@ pub fn trace(input: Trace) -> Result<Vec<Span>, String> {
         }
         let verts: Vec<_> = f.vertices.iter().map(|&v| v as usize).collect();
         mesh.faces.push(crate::Face::new(verts, fi as u64, 0));
+        if atlas_face.is_some_and(|id| id != f.id) {
+            continue;
+        }
         let cuts = mesh.triangulate_face_corners(fi);
         if cuts.len() + 2 != f.vertices.len() {
             return Err("Incomplete panel triangulation".into());
         }
         for indices in cuts {
-            triangles.push(indices.map(|c| mesh.verts[mesh.faces[fi].verts[c]]));
+            triangles.push(indices.map(|c| {
+                if atlas_face.is_some() {
+                    let [u, v] = f.uv[c];
+                    Vec3::from_array([u, v, 0.])
+                } else {
+                    mesh.verts[mesh.faces[fi].verts[c]]
+                }
+            }));
             corners.push((fi, indices));
         }
     }
@@ -617,10 +861,15 @@ pub fn trace(input: Trace) -> Result<Vec<Span>, String> {
                 dir,
                 RayRange::Inclusive { far: ray.far },
             )?
-            .ok_or("Ray missed the model")?;
+            .ok_or(if atlas_face.is_some() {
+                "Keep the stroke inside the selected UV face"
+            } else {
+                "Ray missed the model"
+            })?;
         let (polygon, indices) = corners[hit.triangle];
         let tri = triangles[hit.triangle];
-        if !input.faces[polygon].writable || (tri[1] - tri[0]).cross(tri[2] - tri[0]).dot(dir) >= 0.
+        if !input.faces[polygon].writable
+            || atlas_face.is_none() && (tri[1] - tri[0]).cross(tri[2] - tri[0]).dot(dir) >= 0.
         {
             return Err("First surface is protected or back-facing".into());
         }

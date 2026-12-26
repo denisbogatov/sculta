@@ -1927,6 +1927,72 @@ impl MetricConversion {
     }
 }
 
+/// Compare circular boundaries using centre and diameter in millimetres.
+pub struct CircularWitness {
+    pub center: Vec3,
+    pub diameter: f64,
+}
+
+impl CircularWitness {
+    pub fn from_radius(center: Vec3, radius: f64) -> Result<Self, String> {
+        Self::new(center, radius * 2.)
+    }
+
+    pub fn new(center: Vec3, diameter: f64) -> Result<Self, String> {
+        if !center.is_finite() || !diameter.is_finite() || diameter < 0. {
+            return Err("invalid circular measurement".into());
+        }
+        Ok(Self { center, diameter })
+    }
+
+    /// The reference controls both tolerances. Touching a tolerance boundary
+    /// does not establish a match.
+    pub fn matches_mm(&self, candidate: &Self) -> Result<bool, String> {
+        let limit = (self.diameter * 0.05).max(0.5);
+        let gap = WitnessGap::measure(self.center, candidate.center, limit)?;
+        Ok((candidate.diameter - self.diameter).abs() < limit && gap.distance < limit)
+    }
+
+    /// Local inspection includes a full diameter of context around the crop.
+    pub fn in_range(&self, target: Vec3, span: f64) -> Result<bool, String> {
+        if !span.is_finite() || span < 0. { return Err("invalid inspection span".into()); }
+        Ok(WitnessGap::measure(target, self.center, self.diameter + 0.6 * span)?.within)
+    }
+}
+
+/// Shared comparison framing for world-space points and marked regions.
+/// Region centres and full widths are supplied in mm. The returned diagonal
+/// endpoints also serve as view-selection witnesses, in metres.
+pub struct ComparisonFrame {
+    pub diagonals: Vec<[[f64; 3]; 2]>,
+    pub center: Vec3,
+    pub span: f64,
+}
+
+impl ComparisonFrame {
+    pub fn measure(
+        bounds_m: Option<[[f64; 3]; 2]>,
+        regions_mm: &[([f64; 3], f64)],
+    ) -> Result<Self, String> {
+        let mut diagonals = Vec::with_capacity(regions_mm.len());
+        for &(center, width) in regions_mm {
+            if !width.is_finite() || width <= 0. {
+                return Err("invalid region width".into());
+            }
+            let mid = Vec3::from_array(center.map(|x| x / 1000.));
+            let half = Vec3::from_array([width / 1000. / 2.; 3]);
+            diagonals.push([(mid - half).to_array(), (mid + half).to_array()]);
+        }
+        let limits = bounds_m.iter().chain(&diagonals).flatten().copied();
+        let envelope = Envelope::measure(limits.map(Vec3::from_array))?;
+        let span = (envelope.longest * 1.5).max(1e-4);
+        if !span.is_finite() || !envelope.center.is_finite() {
+            return Err("invalid comparison bounds".into());
+        }
+        Ok(Self { diagonals, center: envelope.center, span })
+    }
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -2748,6 +2814,104 @@ pub fn radial_samples(
             Ok((distance, t * t * (3. - 2. * t)))
         })
         .collect()
+}
+
+/// Dimensionless evidence from two corresponding point sets.
+/// Preserve orientation and repeated samples, but ignore enumeration order.
+pub struct MotionProfile {
+    pub region: Vec<[f64; 3]>,
+    pub translation: Option<(usize, f64)>,
+    pub scale: [f64; 3],
+}
+
+impl MotionProfile {
+    fn rounded(value: f64, places: usize) -> Result<f64, String> {
+        if places > 16 || !value.is_finite() {
+            return Err("Invalid component precision or value".into());
+        }
+        format!("{value:.places$}")
+            .parse()
+            .map_err(|_| "Invalid measurement".into())
+    }
+
+    /// Normalize extents by the longest side without permuting the axes.
+    pub fn proportions(size: Vec3, places: usize) -> Option<[f64; 3]> {
+        let mut sides = size.to_array();
+        if sides.iter().any(|&v| !v.is_finite() || v <= 0.) {
+            return None;
+        }
+        let largest = sides.into_iter().fold(0., f64::max);
+        for side in &mut sides {
+            *side = Self::rounded(*side / largest, places).ok()?;
+        }
+        Some(sides)
+    }
+
+    /// Accept growth or shrinkage only along the chosen axis. The threshold
+    /// itself counts as stationary on all three axes.
+    pub fn axis_change(scale: [f64; 3], axis: usize, sign: i8, threshold: f64) -> bool {
+        axis < 3
+            && matches!(sign, -1 | 1)
+            && threshold.is_finite()
+            && threshold >= 0.
+            && scale.into_iter().enumerate().all(|(i, v)| {
+                v.is_finite()
+                    && v > 0.
+                    && if i == axis {
+                        f64::from(sign) * (v - 1.) > threshold
+                    } else {
+                        (v - 1.).abs() <= threshold
+                    }
+            })
+    }
+
+    /// Compare normalized displacements at reporting precision. A zero,
+    /// multi-axis or nonuniform displacement has no single directed result.
+    pub fn measure(
+        size: Vec3,
+        center: Vec3,
+        points: &[Vec3],
+        offsets: &[Vec3],
+        mut scale: [f64; 3],
+        places: usize,
+    ) -> Result<Self, String> {
+        let sides = size.to_array();
+        if points.len() != offsets.len()
+            || !center.is_finite()
+            || sides.iter().any(|&v| !v.is_finite() || v <= 0.)
+        {
+            return Err("Invalid component extents or correspondence".into());
+        }
+        let normalize = |v: Vec3| -> Result<[f64; 3], String> {
+            let mut row = v.to_array();
+            for (x, span) in row.iter_mut().zip(sides) {
+                *x = Self::rounded(*x / span, places)?;
+            }
+            Ok(row)
+        };
+        let mut region = Vec::with_capacity(points.len());
+        let mut first = None;
+        let mut uniform = true;
+        for (&point, &offset) in points.iter().zip(offsets) {
+            region.push(normalize(point - center)?);
+            let d = normalize(offset)?;
+            uniform &= *first.get_or_insert(d) == d;
+        }
+        region.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let translation = first.filter(|_| uniform).and_then(|d| {
+            let mut axes = d.into_iter().enumerate().filter(|(_, v)| *v != 0.);
+            let one = axes.next()?;
+            axes.next().is_none().then_some(one)
+        });
+        for v in &mut scale {
+            *v = Self::rounded(*v, places)?;
+        }
+        Ok(Self {
+            region,
+            translation,
+            scale,
+        })
+    }
 }
 
 /// Compare a recorded set of unit weights with the current measurements.
@@ -8712,6 +8876,40 @@ pub fn spaced_samples(
         kept.push(id);
     }
     Ok(kept)
+}
+
+/// A spatial descriptor with an optional orientation and extent. Missing
+/// channels can be represented by zero on both sides of the comparison.
+#[derive(Clone, Copy)]
+pub struct SpatialDescriptor {
+    pub center: Vec3,
+    pub direction: Vec3,
+    pub extent: f64,
+}
+
+impl SpatialDescriptor {
+    /// Rank by squared residual. The position window is closed and the
+    /// direction window is open. Weights apply only after both gates pass.
+    pub fn residual(
+        self,
+        sample: Self,
+        radius: f64,
+        direction_limit_sq: f64,
+        weights: [f64; 2],
+    ) -> Result<Option<f64>, String> {
+        let p = sample.center - self.center;
+        let d = sample.direction - self.direction;
+        let h = sample.extent - self.extent;
+        let (r2, d2) = (p.dot(p), d.dot(d));
+        let cost = r2 + d2 * weights[0] + (h * h) * weights[1];
+        if ![cost, radius, direction_limit_sq, weights[0], weights[1]]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+        {
+            return Err("Invalid spatial metric".into());
+        }
+        Ok((r2 <= radius * radius && d2 < direction_limit_sq).then_some(cost))
+    }
 }
 
 /// Count coordinate matches without welding coincident source vertices.

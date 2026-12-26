@@ -537,14 +537,9 @@ fn ear_clip_hole_3d(
     }
 
     // Compute Newell normal of the loop.
-    let mut normal = Vec3::ZERO;
-    for i in 0..n {
-        let a = verts[loop_vs[i]];
-        let b = verts[loop_vs[(i + 1) % n]];
-        normal.x += (a.y - b.y) * (a.z + b.z);
-        normal.y += (a.z - b.z) * (a.x + b.x);
-        normal.z += (a.x - b.x) * (a.y + b.y);
-    }
+    let normal = Vec3::from_array(crate::boundary::newell_vector(
+        loop_vs.iter().map(|&v| verts[v].to_array()),
+    ));
     if normal.len_sq() < 1e-18 {
         // Fallback fan
         return (1..(n - 1))

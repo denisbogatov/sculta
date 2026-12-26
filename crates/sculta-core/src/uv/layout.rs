@@ -9,6 +9,14 @@ use std::ops::Range;
 
 pub type Rect = ([f64; 2], [f64; 2]);
 
+/// A point footprint can occur in a palette atlas, including off-tile.
+/// A line has distinct coordinates even though it also has zero area.
+pub enum SampleAddress {
+    Extended,
+    Point,
+    Center([u32; 2]),
+}
+
 fn enclose(rect: &mut Rect, [x, y]: [f32; 2]) {
     for (axis, value) in [f64::from(x), f64::from(y)].into_iter().enumerate() {
         rect.0[axis] = value.min(rect.0[axis]);
@@ -108,6 +116,40 @@ impl Atlas {
 
     pub fn in_unit_square(&self) -> bool {
         self.extent.0.iter().all(|&x| x >= 0.) && self.extent.1.iter().all(|&x| x <= 1.)
+    }
+
+    pub fn sample_address(
+        &self,
+        coordinates: &[[f32; 2]],
+        polygon: usize,
+        size: u32,
+    ) -> Result<SampleAddress, String> {
+        let ring = self
+            .rings
+            .get(polygon)
+            .and_then(|r| coordinates.get(r.clone()))
+            .ok_or("missing polygon coordinates")?;
+        if size == 0 || ring.is_empty() || !ring.iter().flatten().all(|v| v.is_finite()) {
+            return Err("invalid sample address".into());
+        }
+        let point = ring[0];
+        if ring.iter().any(|&uv| uv != point) {
+            return Ok(SampleAddress::Extended);
+        }
+        let mut texel = [0; 2];
+        let span = f64::from(size);
+        for (i, value) in point.into_iter().enumerate() {
+            let scaled = f64::from(value) * span;
+            if !(0.0..span).contains(&scaled) {
+                return Ok(SampleAddress::Point);
+            }
+            let index = scaled.floor();
+            if ((index + 0.5) / span) as f32 != value {
+                return Ok(SampleAddress::Point);
+            }
+            texel[i] = index as u32;
+        }
+        Ok(SampleAddress::Center(texel))
     }
 
     pub fn corner_charts(&self) -> Vec<usize> {
@@ -557,10 +599,28 @@ impl Atlas {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub enum Axis {
+    U,
+    V,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Arrangement {
+    AlignMin(Axis),
+    AlignCenter(Axis),
+    AlignMax(Axis),
+    Distribute(Axis),
+    MatchDensity(u64),
+}
+
 /// Similarity transform about the combined bounds of complete islands.
 /// Translation and clearance are in pixels of the final square texture.
 pub struct ChartTransform<'a> {
     pub targets: &'a [u64],
+    pub point_ids: &'a [Vec<u64>],
+    pub arrangement: Option<Arrangement>,
     pub translate: [f64; 2],
     pub degrees: f64,
     pub scale: f64,
@@ -622,24 +682,93 @@ impl Atlas {
             0.,
         );
         let offset = Vec3::new(edit.translate[0], edit.translate[1], 0.) / f64::from(pixels);
+        let mut moves = vec![(center, offset, edit.scale); self.groups.len()];
+        if let Some(mode) = edit.arrangement {
+            if edit.translate != [0., 0.] || edit.degrees != 0. || edit.scale != 1. {
+                return Err("arrangement requires an identity transform".into());
+            }
+            use Arrangement::*;
+            match mode {
+                MatchDensity(key) => {
+                    let reference = keys
+                        .iter()
+                        .position(|&id| id == key)
+                        .ok_or("missing reference polygon")?;
+                    let density = self.texels_per_unit[reference];
+                    for &c in &active {
+                        let scale = density / self.texels_per_unit[self.groups[c][0]];
+                        if !scale.is_finite() || scale <= 0. {
+                            return Err("invalid density ratio".into());
+                        }
+                        let (lo, hi) = self.boxes[c];
+                        moves[c].0 = Vec3::new((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.);
+                        moves[c].2 = scale;
+                    }
+                }
+                AlignMin(ref a) | AlignCenter(ref a) | AlignMax(ref a) | Distribute(ref a) => {
+                    let axis = usize::from(matches!(a, Axis::V));
+                    let distribute = matches!(mode, Distribute(_));
+                    if active.len() < if distribute { 3 } else { 2 } {
+                        return Err("too few islands for arrangement".into());
+                    }
+                    let width = |c: usize| self.boxes[c].1[axis] - self.boxes[c].0[axis];
+                    let span = bounds.1[axis] - bounds.0[axis];
+                    let mut cursor = bounds.0[axis];
+                    let mut gap = 0.;
+                    if distribute {
+                        active.sort_by(|&i, &j| {
+                            self.boxes[i].0[axis].total_cmp(&self.boxes[j].0[axis])
+                        });
+                        gap = (span - active.iter().map(|&c| width(c)).sum::<f64>())
+                            / (active.len() - 1) as f64;
+                        if gap < 0. {
+                            return Err("not enough span for non-overlapping islands".into());
+                        }
+                    }
+                    for &c in &active {
+                        let target = match mode {
+                            AlignCenter(_) => cursor + (span - width(c)) * 0.5,
+                            AlignMax(_) => bounds.1[axis] - width(c),
+                            _ => cursor,
+                        };
+                        let d = target - self.boxes[c].0[axis];
+                        if axis == 0 {
+                            moves[c].1.x = d;
+                        } else {
+                            moves[c].1.y = d;
+                        }
+                        if distribute {
+                            cursor += width(c) + gap;
+                        }
+                    }
+                }
+            }
+        }
         let mut out = uv.to_vec();
         let angle = (edit.degrees % 360.).to_radians();
         for &c in &active {
+            let (center, offset, scale) = moves[c];
+            if angle == 0. && scale == 1. && offset.x == 0. && offset.y == 0. {
+                continue;
+            }
             for &i in &self.groups[c] {
                 for p in &mut out[self.rings[i].clone()] {
                     let [u, v] = p.map(f64::from);
                     let local = Vec3::new(u, v, 0.) - center;
-                    let moved = center + local.rotate_z(angle) * edit.scale + offset;
+                    let moved = center + local.rotate_z(angle) * scale + offset;
                     *p = [moved.x as f32, moved.y as f32];
                 }
             }
         }
         let after = Self::analyze(mesh, &out, seams, pixels)?;
-        if after.labels != self.labels {
+        if after.labels != self.labels
+            || cut_signature(uv, seams, keys, edit.point_ids)?
+                != cut_signature(&out, seams, keys, edit.point_ids)?
+        {
             return Err("chart connectivity changed".into());
         }
         for c in active {
-            let expected = self.area[c] * edit.scale * edit.scale;
+            let expected = self.area[c] * moves[c].2.powi(2);
             if !expected.is_finite()
                 || expected <= 0.
                 || (after.area[c] - expected).abs() > 1e-5 * expected
@@ -905,4 +1034,198 @@ impl Atlas {
         after.validate_edit(mesh, &out, keys, pixels, join.clearance)?;
         Ok((out, after))
     }
+}
+
+/// A local edit fixes two existing UV addresses to remove the free
+/// translation, rotation and uniform scale of an island parameterization.
+pub struct Unfold<'a> {
+    pub targets: &'a [u64],
+    pub anchors: [[u64; 2]; 2],
+    pub relax: bool,
+    pub clearance: f64,
+}
+
+impl Atlas {
+    pub fn unfold(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        ids: &[Vec<u64>],
+        pixels: u32,
+        edit: Unfold<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use crate::math::Vec3;
+        let target: HashSet<_> = edit.targets.iter().copied().collect();
+        let indices: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| target.contains(id).then_some(i))
+            .collect();
+        if indices.is_empty()
+            || indices.len() != edit.targets.len()
+            || target.len() != indices.len()
+        {
+            return Err("select distinct polygons of one UV island".into());
+        }
+        let facets = self.inspect(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
+        let chart = self.labels[indices[0]];
+        if indices.len() != self.groups[chart].len()
+            || indices.iter().any(|&i| self.labels[i] != chart)
+        {
+            return Err("select exactly one complete UV island".into());
+        }
+        // The public chart solver identifies its vertices by mesh indices.
+        // A slit within one component needs a cut mesh before it can be solved.
+        for f in &facets {
+            if f.cuts
+                .iter()
+                .zip(&f.neighbors)
+                .any(|(&cut, neighbor)| cut && neighbor.is_some_and(|id| target.contains(&id)))
+            {
+                return Err(format!("internal cut at polygon {}", f.polygon));
+            }
+        }
+        let mut original = HashMap::new();
+        let mut addresses = HashMap::new();
+        for &i in &indices {
+            for (j, &v) in mesh.faces[i].verts.iter().enumerate() {
+                let k = self.rings[i].start + j;
+                if original.insert(v, uv[k]).is_some_and(|p| p != uv[k]) {
+                    return Err(format!("split point inside polygon {}", keys[i]));
+                }
+                addresses.insert([keys[i], ids[i][j]], k);
+            }
+        }
+        let [Some(&a), Some(&b)] = edit.anchors.map(|key| addresses.get(&key)) else {
+            return Err("anchor is not a selected polygon corner".into());
+        };
+        let mut solved = vec![[0.; 2]; uv.len()];
+        if edit.relax {
+            let mut verts = Vec::new();
+            let mut map = HashMap::new();
+            let mut tris = Vec::new();
+            let mut surface = 0.;
+            for &i in &indices {
+                let ring = &mesh.faces[i].verts;
+                for &v in ring {
+                    map.entry(v).or_insert_with(|| {
+                        verts.push(v);
+                        verts.len() - 1
+                    });
+                }
+                surface += mesh.face_area(i);
+                for tri in mesh.triangulate_face_corners(i) {
+                    tris.push(tri.map(|j| map[&ring[j]]));
+                }
+            }
+            let mut values: Vec<_> = verts.iter().map(|v| original[v].map(f64::from)).collect();
+            if !super::relax_chart_arap(mesh, &verts, &tris, &mut values, surface, 5) {
+                return Err("no fold-safe relaxation step".into());
+            }
+            for &i in &indices {
+                for (j, &v) in mesh.faces[i].verts.iter().enumerate() {
+                    solved[self.rings[i].start + j] = values[map[&v]];
+                }
+            }
+        } else {
+            let result = super::solve_chart_lscm(mesh, &indices);
+            if result.bad_tris != 0 {
+                return Err("unfold produced inverted or collapsed triangles".into());
+            }
+            for (&i, local) in result.faces.iter().zip(&result.face_local_verts) {
+                for (j, &v) in local.iter().enumerate() {
+                    solved[self.rings[i].start + j] = result.uvs[v];
+                }
+            }
+        }
+        let point = |[x, y]: [f64; 2]| Vec3::new(x, y, 0.);
+        let first = point(uv[a].map(f64::from));
+        let axis = point(uv[b].map(f64::from)) - first;
+        let origin = point(solved[a]);
+        let base = point(solved[b]) - origin;
+        if axis.len() == 0. || base.len() == 0. {
+            return Err("coincident anchors".into());
+        }
+        let angle = base.cross(axis).z.atan2(base.dot(axis));
+        let ratio = axis.len() / base.len();
+        let mut result = uv.to_vec();
+        for &i in &indices {
+            for k in self.rings[i].clone() {
+                let p = first + (point(solved[k]) - origin).rotate_z(angle) * ratio;
+                result[k] = if solved[k] == solved[a] {
+                    uv[a]
+                } else if solved[k] == solved[b] {
+                    uv[b]
+                } else {
+                    [p.x as f32, p.y as f32]
+                };
+            }
+        }
+        let after = Self::analyze(mesh, &result, seams, pixels)?;
+        if cut_signature(uv, seams, keys, ids)? != cut_signature(&result, seams, keys, ids)? {
+            return Err("unfold changed the directed cuts".into());
+        }
+        for f in after.inspect(mesh, &result, seams, keys, ids, &indices, usize::MAX)? {
+            if f.signed_area <= 0. || f.folded || f.degenerate {
+                return Err(format!("invalid unfolding of polygon {}", f.polygon));
+            }
+        }
+        after.validate_edit(mesh, &result, keys, pixels, edit.clearance)?;
+        Ok((result, after))
+    }
+}
+
+/// Build a first atlas without changing the source mesh. Reserve the tile
+/// border before fitting the inner atlas, then check actual f32 footprints:
+/// the packer can reduce an infeasible padding request internally.
+pub fn auto_layout(
+    mesh: &PolyMesh,
+    seams: &[bool],
+    keys: &[u64],
+    pixels: u32,
+    angle: f64,
+    gap: f64,
+) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    if seams.iter().any(|&s| s) {
+        return Err("automatic segmentation would override marked seams".into());
+    }
+    if pixels == 0
+        || !gap.is_finite()
+        || gap < 0.
+        || gap * 2. >= f64::from(pixels)
+        || !(0.0..=180.).contains(&angle)
+        || keys.len() != mesh.faces.len()
+    {
+        return Err("invalid automatic layout angle, resolution or padding".into());
+    }
+    let guard = 2. * f64::from(f32::EPSILON);
+    let border = gap / f64::from(pixels) + guard;
+    let inner = 1. - 2. * border;
+    if inner <= 0. {
+        return Err("no usable tile after padding".into());
+    }
+    let mut work = mesh.clone();
+    let stats = super::unwrap_lscm(&mut work, angle, (border / inner) as f32)?;
+    if stats.inverted_tris != 0 {
+        return Err("automatic layout inverted triangles".into());
+    }
+    let mut out = Vec::with_capacity(seams.len());
+    for face in &work.faces {
+        if face.uvs.len() != face.verts.len() {
+            return Err("incomplete automatic UVs".into());
+        }
+        out.extend(
+            face.uvs
+                .iter()
+                .map(|p| p.map(|x| (border + inner * f64::from(x)) as f32)),
+        );
+    }
+    let atlas = Atlas::analyze(mesh, &out, seams, pixels)?;
+    if atlas.groups.len() != stats.charts {
+        return Err("automatic charts split after storage".into());
+    }
+    atlas.validate_edit(mesh, &out, keys, pixels, gap)?;
+    Ok((out, atlas))
 }

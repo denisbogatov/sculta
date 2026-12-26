@@ -4417,3 +4417,230 @@ pub fn verify_panel_tiles(ring: &[usize], tiles: &[Vec<usize>]) -> Result<(), St
     }
     Ok(())
 }
+
+/// Newell vector before normalization. The repair path uses world positions,
+/// while a local face normal can shift the origin before calling this routine.
+/// The sum/difference form keeps the same arithmetic for single precision.
+pub fn newell_vector<T>(vertices: impl IntoIterator<Item = [T; 3]>) -> [T; 3]
+where
+    T: Copy
+        + Default
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::AddAssign,
+{
+    let mut it = vertices.into_iter();
+    let mut total = [T::default(); 3];
+    let Some(first) = it.next() else { return total };
+    let mut prev = first;
+    for next in it.chain([first]) {
+        for (sum, (j, k)) in total.iter_mut().zip([(1, 2), (2, 0), (0, 1)]) {
+            *sum += (prev[j] - next[j]) * (prev[k] + next[k]);
+        }
+        prev = next;
+    }
+    total
+}
+
+/// Projection of a packed ring. Keep world coordinates for coverage
+/// and a second chart relative to the arithmetic vertex center for sampling.
+pub struct RingProjection {
+    pub normal: [f32; 3],
+    pub area: f32,
+    pub world: Vec<[f32; 2]>,
+    pub local: Vec<[f32; 2]>,
+}
+impl RingProjection {
+    fn inner([x, y, z]: [f32; 3], rhs: [f32; 3]) -> f32 {
+        x * rhs[0] + y * rhs[1] + z * rhs[2]
+    }
+    fn normalized(v: [f32; 3]) -> Result<[f32; 3], String> {
+        let q = Self::inner(v, v);
+        if !q.is_finite() || q < 1e-20 {
+            return Err("unstable ring direction".into());
+        }
+        Ok(v.map(|c| c / q.sqrt()))
+    }
+    fn outer(lhs: [f32; 3], rhs: [f32; 3]) -> [f32; 3] {
+        [(1, 2), (2, 0), (0, 1)].map(|(i, j)| (-lhs[j]).mul_add(rhs[i], lhs[i] * rhs[j]))
+    }
+    pub fn from_ring(ring: &[[f32; 3]]) -> Result<Self, String> {
+        if ring.len() < 3 || ring.iter().flatten().any(|c| !c.is_finite()) {
+            return Err("invalid ring".into());
+        }
+        let vector = newell_vector(ring.iter().copied());
+        let normal = Self::normalized(vector)?;
+        let axis = Self::normalized(if normal[2].abs() >= 0.9 {
+            Self::outer(normal, [1., 0., 0.])
+        } else {
+            Self::outer([0., 0., 1.], normal)
+        })?;
+        let other = Self::outer(normal, axis);
+        let map = |v| [Self::inner(v, axis), Self::inner(v, other)];
+        let mean =
+            std::array::from_fn(|k| ring.iter().map(|p| p[k]).sum::<f32>() / ring.len() as f32);
+        let world: Vec<_> = ring.iter().copied().map(map).collect();
+        let local: Vec<_> = ring.iter().map(|&v| map(difference(v, mean))).collect();
+        if world.iter().chain(&local).flatten().any(|c| !c.is_finite()) {
+            return Err("projection overflow".into());
+        }
+        Ok(Self {
+            normal,
+            area: Self::inner(vector, normal) * 0.5,
+            world,
+            local,
+        })
+    }
+    pub fn signed_area(&self, points: impl IntoIterator<Item = [f32; 3]>) -> f32 {
+        0.5 * Self::inner(newell_vector(points), self.normal)
+    }
+}
+
+/// Conditions for a sparse polygon partition which introduces no vertices.
+pub struct SparseLimits {
+    pub max_edge: f32,
+    pub min_opening_radians: f32,
+    pub min_sine: f32,
+    pub min_separation: f32,
+    pub half_plane_fraction: f32,
+    pub area_tolerance: f32,
+}
+impl RingProjection {
+    fn accepts_corner(
+        &self,
+        at: [f32; 3],
+        next: [f32; 3],
+        prev: [f32; 3],
+        strict: bool,
+        limits: &SparseLimits,
+    ) -> Result<bool, String> {
+        let forward = difference(next, at);
+        let u = Self::normalized(forward)?;
+        let v = Self::normalized(difference(prev, at))?;
+        let limit = limits.min_opening_radians.cos();
+        let oriented = Self::inner(Self::outer(u, v), self.normal);
+        Ok(Self::inner(forward, forward).sqrt() <= limits.max_edge
+            && Self::inner(u, v) < limit
+            && (!strict || oriented > limits.min_sine))
+    }
+
+    /// Check a convex tile in directed order against the original normal.
+    pub fn tile_area(&self, row: &[[f32; 3]], limits: &SparseLimits) -> Result<f32, String> {
+        if row.len() < 3 {
+            return Err("missing tile corners".into());
+        }
+        for (i, &v) in row.iter().enumerate() {
+            if !self.accepts_corner(
+                v,
+                row[(i + 1) % row.len()],
+                row[(i + row.len() - 1) % row.len()],
+                true,
+                limits,
+            )? {
+                return Err("unsupported tile corner".into());
+            }
+        }
+        let area = self.signed_area(row.iter().copied());
+        if !area.is_finite() || area <= 0. {
+            return Err("inverted tile".into());
+        }
+        Ok(area)
+    }
+
+    /// Project and check the input prior to searching for tiles. A five
+    /// station rectangle may have one extra sample along a straight side.
+    pub fn sparse(ring: &[[f32; 3]], limits: &SparseLimits) -> Result<Self, String> {
+        let n = ring.len();
+        if panel_tile_count(n).is_none()
+            || ![
+                limits.max_edge,
+                limits.min_opening_radians,
+                limits.min_sine,
+                limits.min_separation,
+                limits.half_plane_fraction,
+                limits.area_tolerance,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+            || limits.min_opening_radians >= std::f32::consts::PI
+            || limits.min_sine >= 1.
+        {
+            return Err("invalid sparse profile or limits".into());
+        }
+        let view = Self::from_ring(ring)?;
+        let sheet = n == 5;
+        let convex = !sheet && n < 10;
+        if n >= 10 && (view.normal[0].abs() != 1. || ring.iter().any(|a| a[0] != ring[0][0])) {
+            return Err("profile must lie in a constant X plane".into());
+        }
+        let radius2 = view
+            .local
+            .iter()
+            .map(|&q| {
+                let [x, y] = [q[0] - view.local[0][0], q[1] - view.local[0][1]];
+                x * x + y * y
+            })
+            .fold(0., f32::max);
+        let min_turn = limits.half_plane_fraction * radius2;
+        let mut bends = 0;
+        let mut twice = 0.;
+        for (i, &point) in ring.iter().enumerate() {
+            let j = (i + 1) % n;
+            if !view.accepts_corner(point, ring[j], ring[(i + n - 1) % n], convex, limits)? {
+                return Err("unsupported profile corner".into());
+            }
+            if sheet {
+                let step = difference(ring[j], point);
+                let onward = difference(ring[(j + 1) % n], ring[j]);
+                if view.normal[2] < 0.99999
+                    || step[2].abs() > 1e-6
+                    || (step[0] == 0.) == (step[1] == 0.)
+                {
+                    return Err("expected an axis aligned sheet".into());
+                }
+                if Self::outer(step, onward)[2] > 0. {
+                    bends += 1
+                } else if step[0] * onward[0] + step[1] * onward[1] <= 0. {
+                    return Err("sheet turns backward".into());
+                }
+            }
+            let [x, y] = view.local[i];
+            let [qx, qy] = view.local[j];
+            for (k, &[u, v]) in view.local.iter().enumerate() {
+                if k < i && (x - u).hypot(y - v) <= limits.min_separation {
+                    return Err("indistinct stations".into());
+                }
+                if convex && k != i && k != j && (qx - x) * (v - y) - (qy - y) * (u - x) <= min_turn
+                {
+                    return Err("non-convex profile".into());
+                }
+            }
+            let [a, b] = view.world[i];
+            let [c, d] = view.world[j];
+            twice += a * d - b * c;
+        }
+        if sheet && bends != 4 {
+            return Err("expected four turns".into());
+        }
+        let local = chart_area(&view.local) as f32;
+        let global = twice * 0.5;
+        if !global.is_finite()
+            || !local.is_finite()
+            || local <= 0.
+            || (global - local).abs() > limits.area_tolerance * local
+            || 2. * (global.max(local) / std::f32::consts::PI).sqrt() > limits.max_edge
+        {
+            return Err("unstable or oversized chart".into());
+        }
+        Ok(view)
+    }
+}
+
+/// Signed area in chart space, accumulated about the first sample.
+pub fn chart_area(points: &[[f32; 2]]) -> f64 {
+    let vectors = points
+        .iter()
+        .map(|&[u, v]| [f64::from(u), f64::from(v), 0.]);
+    polygon_vector(vectors, true)[2] * 0.5
+}
