@@ -3600,6 +3600,351 @@ impl CentroidTurn {
     }
 }
 
+/// Normalized replacement region with a fixed seam and adjustable depth.
+/// Lengths are in metres. Polygon order is cyclic, with directed winding.
+pub struct ReliefPatch {
+    pub anchors: Vec<[f64; 3]>,
+    pub remove: Vec<Vec<usize>>,
+    pub pins: Vec<[usize; 2]>,
+    pub base: Vec<[f64; 3]>,
+    pub relief: Vec<[f64; 3]>,
+    pub faces: Vec<Vec<usize>>,
+}
+
+pub struct PatchReplay {
+    pub points: Vec<[f64; 3]>,
+    pub faces: Vec<Vec<usize>>,
+    /// Source face for each retained polygon, in output order.
+    pub retained: Vec<usize>,
+}
+
+fn patch_key<T: Copy + Ord>(row: &[usize], values: &[T]) -> Result<Vec<T>, String> {
+    let mut key = row
+        .iter()
+        .map(|&v| values.get(v).copied().ok_or("invalid patch vertex"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if key.len() < 3 || key.iter().collect::<std::collections::BTreeSet<_>>().len() != key.len() {
+        return Err("ambiguous patch polygon".into());
+    }
+    let first = key.iter().enumerate().min_by_key(|(_, p)| **p).unwrap().0;
+    key.rotate_left(first);
+    Ok(key)
+}
+
+fn patch_cell(q: [f64; 3]) -> Result<[i64; 3], String> {
+    if q.iter().any(|x| !x.is_finite() || x.abs() > 9e13) {
+        return Err("invalid patch coordinate".into());
+    }
+    Ok(q.map(|x| (x * 1e5).round_ties_even() as i64))
+}
+
+impl ReliefPatch {
+    /// Infer changed polygons. No shared support is distinct from invalid geometry.
+    /// Returned indices refer to the changed output faces in their original order.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::ReliefPatch,mesh::PolyMesh,math::Vec3};
+    /// let mut a=PolyMesh::new();
+    /// a.verts=vec![Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::Z];
+    /// for f in [[0,2,1],[0,1,3],[1,2,3],[2,0,3]] { a.add_face(f.to_vec(),0,None); }
+    /// let mut b=a.clone();
+    /// b.faces.remove(0);
+    /// b.verts.push(Vec3::new(0.25,0.25,-0.5));
+    /// for f in [[0,2,4],[2,1,4],[1,0,4]] { b.add_face(f.to_vec(),0,None); }
+    /// let (patch,added)=ReliefPatch::fit(&a,&b,false).unwrap().unwrap();
+    /// assert_eq!(added,vec![3,4,5]);
+    /// let out=patch.replay(&a,0.5).unwrap();
+    /// assert_eq!(out.points[4][2],-0.25);
+    /// assert!(out.points[4][..2].iter().all(|x|(x-0.25).abs()<=5e-10)); // nine decimals
+    /// assert_eq!(out.retained,vec![1,2,3]);
+    /// a.verts.push(Vec3::ZERO);
+    /// assert!(patch.replay(&a,1.).is_err()); // ambiguous seam
+    /// ```
+    pub fn fit(
+        a: &crate::mesh::PolyMesh,
+        b: &crate::mesh::PolyMesh,
+        reroute: bool,
+    ) -> Result<Option<(Self, Vec<usize>)>, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let keys = |m: &crate::mesh::PolyMesh| -> Result<_, String> {
+            let cells = m
+                .verts
+                .iter()
+                .map(|v| patch_cell(v.to_array()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let faces = m
+                .faces
+                .iter()
+                .map(|q| patch_key(&q.verts, &cells))
+                .collect::<Result<Vec<_>, _>>()?;
+            let set = faces.iter().cloned().collect::<BTreeSet<_>>();
+            if set.len() != faces.len() {
+                return Err("ambiguous coincident patch faces".into());
+            }
+            Ok((cells, faces, set))
+        };
+        let (va, fa, old) = keys(a)?;
+        let (vb, fb, new) = keys(b)?;
+        let removed = fa
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| !new.contains(*key))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let added = fb
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| !old.contains(*key))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        if removed.is_empty() || added.is_empty() || added.iter().any(|&i| fb[i].len() > 4) {
+            return Err("Expected replaced triangles or quads".into());
+        }
+        let keep = old
+            .intersection(&new)
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if keep.is_empty() {
+            return Ok(None);
+        }
+        let region = |m: &crate::mesh::PolyMesh, ids: &[usize]| {
+            let vertices = ids
+                .iter()
+                .flat_map(|&i| m.faces[i].verts.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let loops = ids
+                .iter()
+                .map(|&i| {
+                    m.faces[i]
+                        .verts
+                        .iter()
+                        .map(|v| vertices.binary_search(v).unwrap())
+                        .collect()
+                })
+                .collect::<Vec<_>>();
+            (vertices, loops)
+        };
+        let (src, remove) = region(a, &removed);
+        let (dst, faces) = region(b, &added);
+        let lookup = src
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| (va[i], j))
+            .collect::<BTreeMap<_, _>>();
+        if lookup.len() != src.len() {
+            return Err("ambiguous patch anchors".into());
+        }
+        let pins = dst
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &i)| {
+                let key = vb[i];
+                keep.contains(&key).then_some(())?;
+                Some([j, *lookup.get(&key)?])
+            })
+            .collect::<Vec<_>>();
+        if pins.len() < 3 || (!reroute && pins.len() == dst.len()) {
+            return Ok(None);
+        }
+        let support = pins
+            .iter()
+            .map(|&[i, _]| b.verts[dst[i]].to_array())
+            .collect::<Vec<_>>();
+        let center = centroid(&support);
+        let mut rows = support
+            .iter()
+            .map(|&v| (Vec3::from_array(v) - center).to_array())
+            .collect::<Vec<_>>();
+        let (axes, s) = orthogonal_columns(&mut rows)?;
+        let mut order = [0, 1, 2];
+        order.sort_by(|&i, &j| s[i].total_cmp(&s[j]));
+        if s[order[1]] <= s[order[2]] * 1e-12 {
+            return Err("collinear patch support".into());
+        }
+        let axis = Vec3::from_array(axes.map(|r| r[order[0]]));
+        let env = Envelope::measure(a.verts.iter().copied())?;
+        let unit = env.volume_points(&a.verts, 1e-6)?;
+        let anchors = src
+            .iter()
+            .map(|&i| {
+                unit[i]
+                    .to_array()
+                    .map(|x| (x * 1e8).round_ties_even() / 1e8)
+            })
+            .collect();
+        let delta = dst.iter().map(|&i| b.verts[i] - center).collect::<Vec<_>>();
+        let mut offsets = delta
+            .iter()
+            .map(|&p| axis * p.dot(axis))
+            .collect::<Vec<_>>();
+        for &[i, _] in &pins {
+            offsets[i] = Vec3::ZERO
+        }
+        if offsets
+            .iter()
+            .all(|v| v.to_array().iter().all(|x| x.abs() < 1e-6))
+        {
+            offsets.clone_from(&delta);
+            for &[i, _] in &pins {
+                offsets[i] = Vec3::ZERO
+            }
+        }
+        let norm = |p: Vec3| {
+            std::array::from_fn(|i| {
+                (p.to_array()[i] / env.size.to_array()[i] * 1e9).round_ties_even() / 1e9
+            })
+        };
+        let base = delta
+            .iter()
+            .zip(&offsets)
+            .map(|(&p, &v)| norm(p - v))
+            .collect();
+        let relief = offsets.into_iter().map(norm).collect();
+        Ok(Some((
+            Self {
+                anchors,
+                remove,
+                pins,
+                base,
+                relief,
+                faces,
+            },
+            added,
+        )))
+    }
+
+    /// Resolve unique anchors in the target frame and stitch only declared pins.
+    /// The caller still needs to validate the resulting surface and transfer channels.
+    pub fn replay(&self, m: &crate::mesh::PolyMesh, factor: f64) -> Result<PatchReplay, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        if !factor.is_finite()
+            || self.base.len() != self.relief.len()
+            || self.pins.len() < 3
+            || self.remove.is_empty()
+            || self.faces.is_empty()
+        {
+            return Err("invalid patch controls".into());
+        }
+        let env = Envelope::measure(m.verts.iter().copied())?;
+        let unit = env.volume_points(&m.verts, 1e-6)?;
+        let mut cells = BTreeMap::new();
+        for (i, u) in unit.iter().enumerate() {
+            cells
+                .entry(patch_cell(u.to_array())?)
+                .or_insert_with(Vec::new)
+                .push(i)
+        }
+        let mut anchors = Vec::new();
+        for &p in &self.anchors {
+            let matches = match cells.get(&patch_cell(p)?) {
+                Some(v) => v.clone(),
+                None => unit
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| {
+                        q.to_array()
+                            .iter()
+                            .zip(p)
+                            .all(|(&x, y)| (x - y).abs() < 2e-5)
+                    })
+                    .map(|(i, _)| i)
+                    .take(2)
+                    .collect(),
+            };
+            let [id] = matches.as_slice() else {
+                return Err("Target lacks matching patch anchors".into());
+            };
+            anchors.push(*id)
+        }
+        if anchors.iter().collect::<BTreeSet<_>>().len() != anchors.len() {
+            return Err("duplicate patch anchor".into());
+        }
+        let mut remove = self
+            .remove
+            .iter()
+            .map(|q| patch_key(q, &anchors))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if remove.len() != self.remove.len() {
+            return Err("duplicate removal".into());
+        }
+        let ids = (0..m.verts.len()).collect::<Vec<_>>();
+        let mut retained = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (i, q) in m.faces.iter().enumerate() {
+            let key = patch_key(&q.verts, &ids)?;
+            if !remove.remove(&key) {
+                retained.push(i)
+            }
+            if !seen.insert(key) {
+                return Err("duplicate target polygon".into());
+            }
+        }
+        if !remove.is_empty() || retained.is_empty() {
+            return Err("Target patch has different edge flow".into());
+        }
+        let used = retained
+            .iter()
+            .flat_map(|&i| m.faces[i].verts.iter().copied())
+            .collect::<BTreeSet<_>>();
+        let mut points = Vec::new();
+        let mut remap = BTreeMap::new();
+        for v in used {
+            remap.insert(v, points.len());
+            points.push(m.verts[v].to_array())
+        }
+        let mut faces = retained
+            .iter()
+            .map(|&i| m.faces[i].verts.iter().map(|v| remap[v]).collect())
+            .collect::<Vec<Vec<usize>>>();
+        let mut local = vec![None; self.base.len()];
+        let mut support = Vec::new();
+        let mut pinned = BTreeSet::new();
+        for &[i, j] in &self.pins {
+            let v = anchors.get(j).ok_or("invalid pin anchor")?;
+            let k = *remap.get(v).ok_or("detached pin")?;
+            if !pinned.insert(k)
+                || local
+                    .get_mut(i)
+                    .ok_or("invalid patch index")?
+                    .replace(k)
+                    .is_some()
+            {
+                return Err("duplicate patch pin".into());
+            }
+            support.push(points[k])
+        }
+        let center = centroid(&support).to_array();
+        let span = env.size.to_array();
+        let mut map = Vec::new();
+        for (i, id) in local.into_iter().enumerate() {
+            if let Some(k) = id {
+                map.push(k);
+                continue;
+            }
+            let point: [f64; 3] = std::array::from_fn(|j| {
+                center[j] + span[j] * self.base[i][j] + factor * (span[j] * self.relief[i][j])
+            });
+            if !point.iter().all(|x| x.is_finite()) {
+                return Err("invalid patch position".into());
+            }
+            map.push(points.len());
+            points.push(point)
+        }
+        for q in &self.faces {
+            patch_key(q, &map)?;
+            faces.push(q.iter().map(|&i| map[i]).collect())
+        }
+        Ok(PatchReplay {
+            points,
+            faces,
+            retained,
+        })
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
