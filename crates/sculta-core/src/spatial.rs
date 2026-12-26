@@ -7695,6 +7695,235 @@ pub fn rail_donors(rail: &[usize], supports: [(usize, &[usize]); 2]) -> Result<[
     Ok(ids)
 }
 
+/// Correspondence from a reduced box surface to a quadrangulated source.
+/// All coincident samples are reported so the caller can check opaque data.
+pub struct ReductionCharts {
+    pub sides: [Vec<usize>; 6],
+    pub vertices: Vec<usize>,
+    pub regions: Vec<Vec<usize>>,
+    pub samples: Vec<Vec<usize>>,
+}
+
+fn check_planar_texture(data: &[[f64; 3]], uv: &[[f64; 3]]) -> Result<(), String> {
+    let mut columns = data.to_vec();
+    let (axes, lengths) = orthogonal_columns(&mut columns)?;
+    let relative = f64::EPSILON * data.len() as f64;
+    let cutoff = lengths.into_iter().fold(0., f64::max) * relative;
+    if !full_rank(lengths, 0., relative) {
+        return Err("singular chart coordinates".into());
+    }
+    let fit = column_fit(axes, lengths, cutoff, &columns, uv);
+    let jacobian = Vec3::from_array(fit[0]).cross(Vec3::from_array(fit[1])).z;
+    if !jacobian.is_finite() || jacobian.abs() < 1e-10 {
+        return Err("collapsed texture chart".into());
+    }
+    for (p, q) in data.iter().zip(uv) {
+        for component in 0..2 {
+            let prediction = (0..3).map(|k| p[k] * fit[k][component]).sum::<f64>();
+            if !prediction.is_finite() || (prediction - q[component]).abs() > 1e-6 {
+                return Err("texture map is not affine".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ReductionCharts {
+    /// Round a fractional budget to the nearest complete triangle pair.
+    pub fn paired_budget(pairs: usize, fraction: f64) -> Result<usize, String> {
+        if pairs == 0 || pairs > u32::MAX as usize || !(0. < fraction && fraction < 1.) {
+            return Err("invalid pair budget".into());
+        }
+        let count = (pairs as f64 * fraction + 0.5).floor() as usize;
+        count.checked_mul(2).ok_or_else(|| "triangle budget overflow".into())
+    }
+
+    /// Preserve the source vertex set by exact lookup, allowing a subset.
+    /// A regular lattice can reduce to one quad per side or to four quads
+    /// per side, each spanning the one-ring of an eliminated center.
+    pub fn recover(
+        source: &[[f64; 3]],
+        quads: &[Vec<usize>],
+        texels: &[[f64; 2]],
+        reduced: &[[f64; 3]],
+        loops: &[Vec<usize>],
+        directions: &[[f64; 3]],
+        lattice: Option<usize>,
+        patches: bool,
+    ) -> Result<Self, String> {
+        use crate::import::exact_position_key;
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        if source.len() > 10000
+            || quads.len() > 10000
+            || texels.len() != 4 * quads.len()
+            || texels.iter().flatten().any(|v| !v.is_finite())
+            || reduced.len() > source.len()
+            || loops.len() > 2 * quads.len()
+            || lattice.is_some_and(|n| !(2..=100).contains(&n))
+            || (patches && lattice.is_none())
+        {
+            return Err("incompatible reduction domains".into());
+        }
+        let bounds = Envelope::measure(source.iter().copied().map(Vec3::from_array))?;
+        let mut keys = HashMap::new();
+        for (i, &p) in source.iter().enumerate() {
+            if keys
+                .insert(exact_position_key(Vec3::from_array(p)), i)
+                .is_some()
+            {
+                return Err("ambiguous source position".into());
+            }
+        }
+        if let Some(n) = lattice {
+            for axis in 0..3 {
+                let stations = keys
+                    .keys()
+                    .map(|&(x, y, z)| [x, y, z][axis])
+                    .collect::<HashSet<_>>();
+                if stations.len() != n {
+                    return Err("incomplete lattice".into());
+                }
+            }
+        }
+        let mut selected = HashSet::new();
+        let mut vertices = Vec::new();
+        for &p in reduced {
+            let &id = keys
+                .get(&exact_position_key(Vec3::from_array(p)))
+                .ok_or("new reduction point")?;
+            if !selected.insert(id) {
+                return Err("repeated reduction point".into());
+            }
+            vertices.push(id);
+        }
+        let planes = [bounds.bounds.min.to_array(), bounds.bounds.max.to_array()];
+        let side = |ring: &[usize]| -> Result<usize, String> {
+            let mut candidates = (0..6).filter(|&k| {
+                ring.iter()
+                    .all(|&v| v < source.len() && source[v][k % 3] == planes[k / 3][k % 3])
+            });
+            let id = candidates.next().ok_or("face left support plane")?;
+            if candidates.next().is_some() {
+                return Err("ambiguous support plane".into());
+            }
+            Ok(id)
+        };
+        let mut sides: [Vec<usize>; 6] = Default::default();
+        for (f, ring) in quads.iter().enumerate() {
+            if ring.len() != 4 {
+                return Err("expected quad chart".into());
+            }
+            sides[side(ring)?].push(f);
+        }
+        for (index, rows) in sides.iter().enumerate() {
+            let mut labels = BTreeMap::new();
+            for &f in rows {
+                for (j, &v) in quads[f].iter().enumerate() {
+                    let sample = texels[4 * f + j];
+                    if labels.insert(v, sample).is_some_and(|old| old != sample) {
+                        return Err("discontinuous texture samples".into());
+                    }
+                }
+            }
+            if rows.is_empty()
+                || lattice.is_some_and(|n| labels.len() != n * n || rows.len() != (n - 1).pow(2))
+            {
+                return Err("missing support chart".into());
+            }
+            let mut design = Vec::new();
+            let mut texture = Vec::new();
+            for (v, [u, w]) in labels {
+                design.push([source[v][(index + 1) % 3], source[v][(index + 2) % 3], 1.]);
+                texture.push([u, w, 0.]);
+            }
+            check_planar_texture(&design, &texture)?;
+        }
+        let width = if lattice.is_some() { 4 } else { 3 };
+        if directions.len() != width * loops.len() {
+            return Err("incomplete directions".into());
+        }
+        let mut samples = Vec::new();
+        let mut regions = Vec::new();
+        let mut coverage = vec![0usize; quads.len()];
+        for (face, row) in loops.iter().enumerate() {
+            if row.len() != width || row.iter().any(|&v| v >= vertices.len()) {
+                return Err("invalid reduced cycle".into());
+            }
+            let boundary: Vec<_> = row.iter().map(|&v| vertices[v]).collect();
+            let candidates = &sides[side(&boundary)?];
+            let area = crate::boundary::polygon_vector(row.iter().map(|&i| reduced[i]), true);
+            let axis = area
+                .iter()
+                .position(|&x| x != 0.)
+                .ok_or("zero projected area")?;
+            let mut expected = [0.; 3];
+            expected[axis] = area[axis].signum();
+            if !area[axis].is_finite()
+                || directions[face * width..][..width]
+                    .iter()
+                    .any(|&n| n != expected)
+            {
+                return Err("inconsistent flat direction".into());
+            }
+            let mut region = candidates.clone();
+            if patches {
+                // In the bipartite point/face graph the center is the only
+                // vertex sharing a source cell with every retained corner.
+                let mut adjacent = HashMap::<usize, usize>::new();
+                for &f in candidates {
+                    let mask = boundary.iter().enumerate().fold(0, |bits, (k, v)| {
+                        bits | ((quads[f].contains(v) as usize) << k)
+                    });
+                    for &v in &quads[f] {
+                        *adjacent.entry(v).or_default() |= mask;
+                    }
+                }
+                let mut centers = adjacent.into_iter().filter(|(_, bits)| *bits == 15);
+                let (center, _) = centers.next().ok_or("missing patch center")?;
+                region.retain(|&f| quads[f].contains(&center));
+                if centers.next().is_some()
+                    || region.len() != 4
+                    || region
+                        .iter()
+                        .any(|&f| quads[f].iter().filter(|v| boundary.contains(v)).count() != 1)
+                {
+                    return Err("invalid patch footprint".into());
+                }
+            }
+            for &f in &region {
+                coverage[f] += 1;
+            }
+            for v in boundary {
+                let mut occurrences = Vec::new();
+                for &f in &region {
+                    for (j, &id) in quads[f].iter().enumerate() {
+                        if v == id {
+                            occurrences.push(4 * f + j);
+                        }
+                    }
+                }
+                if occurrences.is_empty() {
+                    return Err("no source sample".into());
+                }
+                samples.push(occurrences);
+            }
+            regions.push(region);
+        }
+        if coverage
+            .iter()
+            .any(|&n| n == 0 || lattice.is_some() && n != 1)
+        {
+            return Err("incomplete chart coverage".into());
+        }
+        Ok(Self {
+            sides,
+            vertices,
+            regions,
+            samples,
+        })
+    }
+}
+
 /// Apply one affine combination in a stable donor order. The first
 /// sample is the old corner. The others are trimmed support corners.
 pub fn affine_channels<const N: usize>(
