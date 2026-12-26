@@ -1368,6 +1368,19 @@ pub struct WitnessGap {
     pub within: bool,
 }
 impl WitnessGap {
+    /// Classify ordered edge lengths against a fraction of a reference span.
+    pub fn above_fraction(
+        reference: f64,
+        lengths: &[f64],
+        fraction: f64,
+    ) -> Result<Vec<bool>, String> {
+        if [reference, fraction].iter().chain(lengths).any(|&v| !v.is_finite() || v < 0.) {
+            return Err("invalid length or fraction".into());
+        }
+        let threshold = reference * fraction;
+        Ok(lengths.iter().map(|&v| v > threshold).collect())
+    }
+
     pub fn measure(a: Vec3, b: Vec3, tolerance: f64) -> Result<Self, String> {
         let delta = b - a;
         let distance = delta.len();
@@ -8435,6 +8448,30 @@ pub struct SupportRemoval {
 }
 
 impl SupportRemoval {
+    /// Compare the displayed deviation in the requested units. Keep the
+    /// full-precision value available for subsequent geometry operations.
+    pub fn deviation_report(
+        &self,
+        units: f64,
+        places: usize,
+        limit: f64,
+        relative: Option<(f64, f64)>,
+    ) -> Result<(f64, f64, bool), String> {
+        if !units.is_finite() || units <= 0. || !limit.is_finite() || limit < 0. {
+            return Err("invalid deviation scale or limit".into());
+        }
+        let raw = self.error * units;
+        let display = MotionProfile::rounded(raw, places)?;
+        let bound = match relative {
+            Some((span, scale)) if span.is_finite() && span >= 0. && scale.is_finite() && scale >= 0. => {
+                limit.min(span * scale)
+            }
+            Some(_) => return Err("invalid relative deviation limit".into()),
+            None => limit,
+        };
+        Ok((raw, display, display <= bound))
+    }
+
     /// Seed order determines the strip order. An explicit edge selection
     /// must describe exactly that cycle, with no extras or repetitions.
     pub fn inspect(
@@ -9672,6 +9709,41 @@ pub struct SelectionFrame {
     pub diagonal: f64,
     pub direction: Vec3,
 }
+/// Rank orthogonal views by visible motion relative to the projected crop.
+/// A tied score prefers the larger caller-supplied direction key.
+pub fn projected_views(
+    scene: [[f64; 3]; 2],
+    focus: [[f64; 3]; 2],
+    motion: [f64; 3],
+    direction_keys: [[usize; 2]; 3],
+    limits: [f64; 3],
+) -> Result<[(usize, f64); 2], String> {
+    let [minimum, padding, context] = limits;
+    let [origin, size] = scene;
+    let [center, extent] = focus;
+    if limits.iter().any(|v| !v.is_finite() || *v <= 0.)
+        || origin.iter().chain(&center).any(|v| !v.is_finite())
+        || size.iter().chain(&extent).chain(&motion).any(|v| !v.is_finite() || *v < 0.)
+    {
+        return Err("invalid projected view bounds".into());
+    }
+    let mut options = [(0., 0, 0.); 3];
+    for (axis, [i, j]) in [[1, 2], [0, 2], [0, 1]].into_iter().enumerate() {
+        let span = minimum
+            .max(extent[i].max(extent[j]) * padding)
+            .max(size[i].max(size[j]) * context);
+        let distance = (motion[i] * motion[i] + motion[j] * motion[j]).sqrt();
+        let score = distance / span;
+        if !score.is_finite() || !span.is_finite() {
+            return Err("invalid projected view span".into());
+        }
+        let side = usize::from(center[axis] > origin[axis]);
+        options[axis] = (score, direction_keys[axis][side], span);
+    }
+    options.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+    Ok([options[0], options[1]].map(|(_, key, span)| (key, span)))
+}
+
 impl SelectionFrame {
     pub fn measure(
         points: &[[f64; 3]],
@@ -10799,6 +10871,32 @@ pub struct SurfaceBends {
     pub folds: Vec<(usize, f64)>,
     pub edges: Vec<([usize; 2], f64, f64)>,
 }
+/// Rounded inspection angles and eligibility in the original measurement order.
+pub struct BendCandidates {
+    pub folds: Vec<(usize, f64, bool)>,
+    pub edges: Vec<([usize; 2], f64, bool)>,
+}
+
+impl SurfaceBends {
+    /// Apply the review thresholds to the reported angle, retaining the
+    /// original edge length in model units for the span test.
+    pub fn candidates(&self, span: f64) -> Result<BendCandidates, String> {
+        if !span.is_finite() || span <= 0. {
+            return Err("Invalid surface span".into());
+        }
+        let degrees = |angle: f64| format!("{:.2}", angle.to_degrees()).parse::<f64>().unwrap();
+        let folds = self.folds.iter().map(|&(i, angle)| {
+            let deg = degrees(angle);
+            (i, deg, (8.0..90.0).contains(&deg))
+        }).collect();
+        let edges = self.edges.iter().map(|&(edge, length, angle)| {
+            let deg = degrees(angle);
+            (edge, deg, length >= span * 0.035 && (8.0..=48.0).contains(&deg))
+        }).collect();
+        Ok(BendCandidates { folds, edges })
+    }
+}
+
 impl SurfaceBends {
     /// ```
     /// use sculta_core::{spatial::SurfaceBends,primitives::make_box};
@@ -11258,6 +11356,23 @@ pub struct NormalOffsets {
 }
 
 impl NormalOffsets {
+    /// Round displayed landmarks on their coordinate grids. Compute the
+    /// framing span from the unrounded radius before decimal rounding.
+    pub fn report(&self, framing_factor: f64) -> Result<(Self, f64), String> {
+        if !framing_factor.is_finite() || framing_factor <= 0. {
+            return Err("invalid offset framing factor".into());
+        }
+        let center = quantized_landmarks(&[self.center.to_array()], 1., 10_000.)?;
+        let steps = quantized_landmarks(&self.offsets.map(Vec3::to_array), 1., 100_000.)?;
+        let frame = Self {
+            center: Vec3::from_array(center[0]),
+            radius: MotionProfile::rounded(self.radius, 4)?,
+            offsets: [Vec3::from_array(steps[0]), Vec3::from_array(steps[1])],
+        };
+        let span = MotionProfile::rounded(self.radius * framing_factor, 4)?;
+        Ok((frame, span))
+    }
+
     pub fn measure(
         ring: &[[f64; 3]],
         scale: f64,
@@ -11506,6 +11621,42 @@ pub struct CreaseEvidence {
     pub location: Vec3,
     pub first: Option<usize>,
     pub weight: f64,
+}
+
+impl CreaseEvidence {
+    /// Compare a bend (degrees) with its reciprocal peer. Landmark order
+    /// matters: the first compatible sample inside the open radius wins.
+    pub fn compare(
+        face: &[[f64; 3]], peer: &[[f64; 3]], samples: &[([f64; 3], f64)],
+        [angle, other]: [f64; 2], [source_span, peer_span]: [f64; 2],
+    ) -> Result<Option<(Option<usize>, f64)>, String> {
+        if [angle, other, source_span, peer_span].iter().any(|&v| !v.is_finite() || v < 0.)
+            || samples.iter().any(|(_, deg)| !deg.is_finite())
+        {
+            return Err("Invalid crease comparison".into());
+        }
+        let distinct = other <= 4. && angle - other >= 8.;
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        for (i, &(p, deg)) in samples.iter().enumerate() {
+            if (angle - deg).abs() <= 4_f64.max(angle * 0.25) {
+                positions.push(Vec3::from_array(p));
+                indices.push(i);
+            }
+        }
+        if !distinct && positions.is_empty() {
+            return Ok(None);
+        }
+        let evidence = Self::read(face, peer, &positions, peer_span * 0.025, angle.min(30.))?;
+        let first = evidence.first.map(|i| indices[i]);
+        if !(distinct || (first.is_some() && (angle - other).abs() < 4.))
+            || evidence.projected_area < 0.00015 * (source_span * source_span)
+        {
+            return Ok(None);
+        }
+        let weight = if first.is_some() { evidence.weight * 4. } else { evidence.weight };
+        Ok(Some((first, weight)))
+    }
 }
 
 impl CreaseEvidence {
@@ -14159,7 +14310,7 @@ impl Envelope {
     /// assert!(e.corner_displacement(-1.,0.).is_err());
     /// ```
     pub fn corner_displacement(&self, strength: f64, mid: f64) -> Result<Vec3, String> {
-        let distance = (1. - mid) * strength;
+        let distance = normal_offset(strength, mid)?;
         let span = 2. * distance / 3f64.sqrt();
         let scale = Vec3::from_array(self.size.to_array().map(|s| 1. + span / s));
         if self.shortest <= 0. || !scale.is_finite() || scale.x.min(scale.y).min(scale.z) <= 0. {
@@ -15073,6 +15224,24 @@ impl RecessChange {
         }
         Ok(result)
     }
+}
+
+/// Signed travel along a unit normal at full intensity.
+pub fn normal_offset(strength: f64, mid: f64) -> Result<f64, String> {
+    let distance = (1. - mid) * strength;
+    if !distance.is_finite() {
+        return Err("invalid normal displacement".into());
+    }
+    Ok(distance)
+}
+
+/// Invert full-intensity travel. At a neutral sample the strength is indeterminate.
+pub fn normal_strength(distance: f64, mid: f64) -> Result<f64, String> {
+    let gain = normal_offset(1., mid)?;
+    if gain == 0. || !(distance / gain).is_finite() {
+        return Err("invalid normal displacement gain".into());
+    }
+    Ok(distance / gain)
 }
 
 /// A checked cap of an axis-aligned rectangular solid.

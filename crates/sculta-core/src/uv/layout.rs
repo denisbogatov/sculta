@@ -1098,6 +1098,8 @@ pub struct BoundaryHit {
     pub distance_pixels: f64,
     pub outgoing_edge: [u64; 3],
     pub outgoing_cut: bool,
+    pub marked_seam: bool,
+    pub opposite_marked_seam: Option<bool>,
     pub physical_cut: bool,
     pub opposite_face_id: Option<u64>,
     pub opposite_edge: Option<[u64; 3]>,
@@ -1112,6 +1114,8 @@ pub struct BoundaryHit {
 pub struct BoundarySide {
     pub edge: [u64; 3],
     pub cut: bool,
+    pub marked_seam: bool,
+    pub opposite_marked_seam: Option<bool>,
     pub physical_cut: bool,
     pub opposite_edge: Option<[u64; 3]>,
     pub opposite_coordinates: Option<[[f64; 2]; 2]>,
@@ -1241,7 +1245,7 @@ impl Atlas {
                 || n != f.neighbors.len()
                 || n != f.cuts.len()
                 || n != f.physical_cuts.len()
-                || n != f.opposite_coordinates.len()
+                || n != f.sides.len()
             {
                 return Err("stale UV pick selection".into());
             }
@@ -1287,7 +1291,10 @@ impl Atlas {
                 cut: f.cuts[start],
                 physical_cut: f.physical_cuts[start],
                 opposite_edge: f.neighbors[start].map(|id| [id, to, from]),
-                opposite_coordinates: f.opposite_coordinates[start]
+                marked_seam: f.sides[start].marked,
+                opposite_marked_seam: f.sides[start].opposite_marked,
+                opposite_coordinates: f.sides[start]
+                    .opposite_coordinates
                     .map(|pair| pair.map(|p| p.map(f64::from))),
             }
         };
@@ -1310,6 +1317,8 @@ impl Atlas {
             distance_pixels,
             outgoing_edge: outgoing.edge,
             outgoing_cut: outgoing.cut,
+            marked_seam: outgoing.marked_seam,
+            opposite_marked_seam: outgoing.opposite_marked_seam,
             physical_cut: outgoing.physical_cut,
             opposite_face_id: f.neighbors[j],
             opposite_edge: outgoing.opposite_edge,
@@ -1432,13 +1441,19 @@ pub enum TriangleWitness {
     OppositeWindings([[u64; 3]; 2]),
 }
 
+struct FacetSide {
+    marked: bool,
+    opposite_marked: Option<bool>,
+    opposite_coordinates: Option<[[f32; 2]; 2]>,
+}
+
 /// Local measurements keyed by caller-provided immutable component IDs.
 /// Each edge starts at the corresponding vertex and follows polygon winding.
 pub struct Facet {
     pub polygon: u64,
     pub vertices: Vec<u64>,
     pub neighbors: Vec<Option<u64>>,
-    opposite_coordinates: Vec<Option<[[f32; 2]; 2]>>,
+    sides: Vec<FacetSide>,
     pub cuts: Vec<bool>,
     pub physical_cuts: Vec<bool>,
     pub signed_area: f64,
@@ -1535,7 +1550,7 @@ impl Atlas {
             let ring = &mesh.faces[i].verts;
             let start = self.rings[i].start;
             let mut opposite_face_ids = Vec::new();
-            let mut opposite_coordinates = Vec::new();
+            let mut sides = Vec::new();
             let mut cuts = Vec::new();
             let mut physical_cuts = Vec::new();
             let mut bounds = EMPTY;
@@ -1548,7 +1563,11 @@ impl Atlas {
                 );
                 let mate = lookup.get(&(key.1, key.0));
                 opposite_face_ids.push(mate.map(|m| m.owner));
-                opposite_coordinates.push(mate.map(|m| [uv[m.from], uv[m.to]]));
+                sides.push(FacetSide {
+                    marked: seams[start + j],
+                    opposite_marked: mate.map(|m| seams[m.from]),
+                    opposite_coordinates: mate.map(|m| [uv[m.from], uv[m.to]]),
+                });
                 cuts.push(lookup[&key].cut(mate, uv, seams));
                 physical_cuts.push(lookup[&key].separated(mate, uv));
                 enclose(&mut bounds, uv[start + j]);
@@ -1614,7 +1633,7 @@ impl Atlas {
                 polygon: polygons[i],
                 vertices: vertices_by_face[i].clone(),
                 neighbors: opposite_face_ids,
-                opposite_coordinates,
+                sides,
                 cuts,
                 physical_cuts,
                 signed_area,
@@ -2461,7 +2480,18 @@ fn verify_placement(
                 };
                 let old = winding(before);
                 let new = winding(after);
-                if old != 0. && old * new <= 0. {
+                // Rounding can also give a collapsed source triangle a sign.
+                // Moving a chart must not implicitly repair its mapping.
+                let [x, y, z] = tri.map(|j| mesh.verts[mesh.faces[i].verts[j]]);
+                let area2 = (y - x).cross(z - x).len();
+                if !measurable_triangle(old, area2) || !measurable_triangle(new, area2) {
+                    return Err(format!(
+                        "degenerate UV placement at polygon {} points {:?}",
+                        keys[i],
+                        tri.map(|j| ring[j])
+                    ));
+                }
+                if old * new <= 0. {
                     return Err(format!(
                         "UV winding lost at polygon {} points {:?}",
                         keys[i],

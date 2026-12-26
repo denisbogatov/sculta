@@ -909,6 +909,19 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         if layer.hidden {
             continue;
         }
+        // Match the native brush's minimum arc length for straight knots.
+        // Only emitted paths reach the brush, after seam extension and reflection.
+        for span in &spans {
+            for pair in span.path.windows(2) {
+                let [[x, y], [u, v]] = [pair[0], pair[1]];
+                if (u - x).hypot(v - y) < 1e-6 {
+                    return Err(format!(
+                        "Layer {} on face {} has adjacent knots closer than 0.000001 UV. Move them apart or remove one",
+                        layer.id, span.face
+                    ));
+                }
+            }
+        }
         passes.push(Pass {
             fill,
             alpha: layer.alpha,

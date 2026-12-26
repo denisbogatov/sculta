@@ -1232,6 +1232,53 @@ pub fn unfold_uvs(
         .collect()
 }
 
+/// Oriented incidence of a triangular closure on a four-face vertex fan.
+pub struct RetainedTerminal {
+    pub corner: usize,
+    pub rail: [usize; 2],
+    pub supports: [usize; 2],
+}
+
+/// Match the cap to a directed strip edge. The two remaining edges must
+/// come from the complementary pair of faces in the same source fan.
+pub fn retained_terminal(
+    vertex: usize,
+    triangle: [usize; 3],
+    quad: [usize; 4],
+    flanks: [usize; 2],
+    fan: [usize; 4],
+    owner: impl Fn((usize, usize)) -> Option<usize>,
+) -> Result<RetainedTerminal, String> {
+    let mut cycle = triangle;
+    let corner = cycle
+        .iter()
+        .position(|&v| v == vertex)
+        .ok_or("Missing retained endpoint")?;
+    cycle.rotate_left(corner);
+    let rail = [cycle[2], cycle[1]];
+    let mut edges = quad
+        .iter()
+        .copied()
+        .zip(quad.iter().copied().cycle().skip(1));
+    if quad.contains(&vertex) || !edges.any(|(a, b)| [a, b] == rail) {
+        return Err("Unpaired bevel terminal".into());
+    }
+    let (_, border) = crate::spatial::terminal_border(4, &rail, &[&cycle], owner)?;
+    let supports: [usize; 2] = border.try_into().map_err(|_| "Missing terminal support")?;
+    let mut parents = [flanks[0], flanks[1], supports[0], supports[1]];
+    parents.sort_unstable();
+    let mut source = fan;
+    source.sort_unstable();
+    if parents != source || parents.windows(2).any(|p| p[0] == p[1]) {
+        return Err("Terminal faces disagree with the inspected fan".into());
+    }
+    Ok(RetainedTerminal {
+        corner,
+        rail,
+        supports,
+    })
+}
+
 /// Extend a strip across its triangular end without welding a split UV fan.
 /// Source and output indices are independent. Compare the two original
 /// corners of each uncut spoke in storage precision, never by position.
@@ -7217,5 +7264,136 @@ impl PerimeterScope {
             origins,
             seam,
         })
+    }
+}
+
+/// One result of a bevel on a fixed polygon operand. Pass selected edges only
+/// for single-segment strips. Other modes keep just the original face prefix.
+pub struct StripResult<'a> {
+    pub points: &'a [[f64; 3]],
+    pub faces: &'a [Vec<usize>],
+    pub edges: &'a [[usize; 2]],
+}
+/// Correspondence from the newer result to the earlier one.
+pub struct StripOrigins {
+    pub points: Vec<[usize; 2]>,
+    pub faces: Vec<[usize; 2]>,
+}
+impl StripOrigins {
+    pub fn between(
+        base: &[Vec<usize>],
+        old: StripResult<'_>,
+        new: StripResult<'_>,
+    ) -> Result<Self, String> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        let prefix = base.len();
+        if prefix == 0
+            || [&old, &new].iter().any(|r| {
+                r.faces.len() < prefix
+                    || r.faces
+                        .iter()
+                        .any(|f| f.len() < 3 || f.iter().any(|&v| v >= r.points.len()))
+            })
+        {
+            return Err("Invalid result topology".into());
+        }
+        let coords: Vec<_> = old.points.iter().chain(new.points).copied().collect();
+        let labels = crate::spatial::exact_labels(&coords)?;
+        let (a, b) = labels.split_at(old.points.len());
+        let unique = |ids: &[usize]| ids.iter().collect::<HashSet<_>>().len() == ids.len();
+        if !unique(a) || !unique(b) {
+            return Err("Ambiguous coincident modifier points".into());
+        }
+        let points = b
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &j)| (j < a.len()).then_some([i, j]))
+            .collect();
+        let base_rows = base.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let owners = directed_edges(&base_rows)?
+            .0
+            .into_iter()
+            .map(|edge| (edge.ends, edge.uses))
+            .collect::<HashMap<_, _>>();
+        let generated =
+            |result: &StripResult<'_>| -> Result<BTreeMap<Vec<[usize; 2]>, usize>, String> {
+                let mut ids = BTreeMap::new();
+                if result.edges.is_empty() {
+                    return Ok(ids);
+                }
+                let mut rails = HashMap::new();
+                for &edge in result.edges {
+                    let mut key = edge;
+                    key.sort_unstable();
+                    let Some(&[(l, u), (r, v)]) = owners.get(&key).map(Vec::as_slice) else {
+                        return Err("Expected two strip supports".into());
+                    };
+                    if u == v || l == r || rails.insert(crate::mesh::edge_key(l, r), edge).is_some()
+                    {
+                        return Err("Ambiguous modifier strip donors".into());
+                    }
+                }
+                let rows = result.faces.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let (edges, indices) = directed_edges(&rows)?;
+                let mut corners = indices
+                    .into_iter()
+                    .skip(rows[..prefix].iter().map(|r| r.len()).sum());
+                let mut strips = HashMap::new();
+                let mut ends = Vec::new();
+                for (i, row) in rows.iter().enumerate().skip(prefix) {
+                    let mut around = Vec::with_capacity(row.len());
+                    for index in corners.by_ref().take(row.len()) {
+                        let [(a, u), (b, v)] = edges[index].uses[..] else {
+                            return Err("Incomplete strip adjacency".into());
+                        };
+                        if u == v || a == b {
+                            return Err("Invalid strip winding".into());
+                        }
+                        around.push(if a == i { b } else { a });
+                    }
+                    if let [a, b, c, d] = around[..] {
+                        let pair = |a, b| rails.get(&crate::mesh::edge_key(a, b)).copied();
+                        if let (Some(key), None) | (None, Some(key)) = (pair(a, c), pair(b, d)) {
+                            if ids.insert(vec![key], i).is_some() {
+                                return Err("Repeated modifier strip".into());
+                            }
+                            strips.insert(i, key);
+                            continue;
+                        }
+                    }
+                    ends.push((i, around));
+                }
+                if strips.len() != rails.len() {
+                    return Err("Cannot prove modifier strip correspondence".into());
+                }
+                for (i, around) in ends {
+                    let mut legs = around
+                        .iter()
+                        .map(|id| strips.get(id).copied().ok_or("Missing strip at corner"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    legs.sort_unstable();
+                    if legs.windows(2).any(|p| p[0] == p[1])
+                        || legs[0]
+                            .iter()
+                            .filter(|v| legs.iter().all(|edge| edge.contains(v)))
+                            .count()
+                            != 1
+                    {
+                        return Err("Cannot prove modifier corner correspondence".into());
+                    }
+                    if ids.insert(legs, i).is_some() {
+                        return Err("Repeated modifier corner".into());
+                    }
+                }
+                Ok(ids)
+            };
+        let prior = generated(&old)?;
+        let mut faces = (0..prefix).map(|i| [i, i]).collect::<Vec<_>>();
+        faces.extend(
+            generated(&new)?
+                .into_iter()
+                .filter_map(|(key, j)| prior.get(&key).map(|&i| [j, i])),
+        );
+        Ok(Self { points, faces })
     }
 }

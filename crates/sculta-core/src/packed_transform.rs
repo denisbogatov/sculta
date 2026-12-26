@@ -169,6 +169,41 @@ pub fn scale_channels(bits: u32, ratio: f32) -> Triple {
     result
 }
 
+/// Lift a planar vector into the cyclic right-handed coordinates of a basis.
+pub fn plane_vector(normal: usize, [u, v]: [f32; 2]) -> Option<Triple> {
+    match normal {
+        0 => Some([0., u, v]),
+        1 => Some([v, 0., u]),
+        2 => Some([u, v, 0.]),
+        _ => None,
+    }
+}
+
+/// Sample a circle in a local plane. The caller chooses its tessellation.
+pub fn circle_vector(normal: usize, index: usize, segments: usize) -> Option<Triple> {
+    if segments < 3 {
+        return None;
+    }
+    let radians = std::f32::consts::TAU * index as f32 / segments as f32;
+    let (sin, cos) = radians.sin_cos();
+    plane_vector(normal, [cos, sin])
+}
+
+/// Keep the last angle where either radial sample is too close to the origin.
+pub fn ring_motion(
+    start: [f32; 2],
+    end: [f32; 2],
+    minimum_radius: f32,
+    reference: f32,
+    increment: Option<f64>,
+) -> f32 {
+    if [start, end].iter().any(|[x, y]| x.hypot(*y) < minimum_radius) {
+        reference
+    } else {
+        ring_angle(start, end, reference, increment)
+    }
+}
+
 pub fn ring_angle(start: [f32; 2], end: [f32; 2], reference: f32, increment: Option<f64>) -> f32 {
     let a = V([start[0], start[1], 0.]);
     let b = V([end[0], end[1], 0.]);
@@ -839,6 +874,11 @@ pub fn projection(a: Triple, b: Triple) -> f32 {
     V(a).inner(V(b))
 }
 
+/// Oriented area vector in the same coordinate system as the inputs.
+pub fn cross(a: Triple, b: Triple) -> Triple {
+    V(a).perpendicular(V(b)).0
+}
+
 pub fn angle_threshold(degrees: f64) -> f32 {
     degrees.to_radians().cos() as f32
 }
@@ -857,9 +897,14 @@ pub fn normalized(vector: Triple) -> Triple {
 }
 
 pub fn extents(cloud: &[Triple]) -> Option<[Triple; 2]> {
-    let (&seed, rest) = cloud.split_first()?;
-    let mut limits = [finite(seed)?; 2];
-    for &p in rest {
+    streamed_extents(cloud.iter().copied())
+}
+
+/// Evaluate bounds without collecting selected or disjoint buffers.
+pub fn streamed_extents(points: impl IntoIterator<Item = Triple>) -> Option<[Triple; 2]> {
+    let mut rows = points.into_iter();
+    let mut limits = [finite(rows.next()?)?; 2];
+    for p in rows {
         finite(p)?;
         for (k, v) in p.into_iter().enumerate() {
             limits[0][k] = limits[0][k].min(v);
@@ -867,6 +912,13 @@ pub fn extents(cloud: &[Triple]) -> Option<[Triple; 2]> {
         }
     }
     Some(limits)
+}
+
+/// Sphere through the corners of a box. Keep the midpoint relative to
+/// the lower corner to preserve rounding for off-origin coordinates.
+pub fn box_sphere([low, high]: [Triple; 2]) -> (Triple, f32) {
+    let diagonal = V(high) - V(low);
+    ((V(low) + diagonal * 0.5).0, diagonal.squared().sqrt() * 0.5)
 }
 
 pub fn extent_center(cloud: &[Triple]) -> Option<Triple> {
