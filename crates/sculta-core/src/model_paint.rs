@@ -969,6 +969,9 @@ pub struct Ray {
     pub origin: [f64; 3],
     pub direction: [f64; 3],
     pub far: f64,
+    /// Face in the bound operand. Never narrow the visibility query to this face.
+    #[serde(default, deserialize_with = "supplied")]
+    pub expected_face: Option<String>,
     #[serde(default, deserialize_with = "supplied")]
     pub sample: Option<Sample>,
 }
@@ -1069,6 +1072,7 @@ pub fn atlas_picks(input: AtlasTrace) -> Result<Vec<Span>, String> {
             origin: [u, v, 1.],
             direction: [0., 0., -1.],
             far: 2.,
+            expected_face: None,
             sample: None,
         })
         .collect();
@@ -1114,7 +1118,15 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     if input.binding.is_empty() || input.binding != input.expected {
         return Err("Stale paint binding".into());
     }
-    let minimum = if atlas_face.is_some() { 1 } else { 2 };
+    let qualified = input
+        .rays
+        .first()
+        .is_some_and(|r| r.expected_face.is_some());
+    let minimum = if atlas_face.is_some() || qualified {
+        1
+    } else {
+        2
+    };
     if !(minimum..=128).contains(&input.rays.len()) || !(1..=65536).contains(&input.faces.len()) {
         return Err(format!(
             "Expected {minimum}..128 ray samples on a bounded surface"
@@ -1122,6 +1134,9 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     }
     let sampled = input.rays[0].sample.is_some();
     for ray in &input.rays {
+        if ray.expected_face.is_some() != qualified {
+            return Err("Supply the expected face on every ray or omit it on all rays".into());
+        }
         if ray.sample.is_some() != sampled
             || ray
                 .sample
@@ -1200,6 +1215,13 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             || atlas_face.is_none() && (tri[1] - tri[0]).cross(tri[2] - tri[0]).dot(dir) >= 0.
         {
             return Err("First surface is protected or back-facing".into());
+        }
+        if ray
+            .expected_face
+            .as_ref()
+            .is_some_and(|id| id != &input.faces[polygon].id)
+        {
+            return Err("Nearest surface differs from the selected face. Pick again".into());
         }
         let (_, bary) =
             closest_barycentric_on_tri(hit.point, &tri).ok_or("Unstable surface pick")?;

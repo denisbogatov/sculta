@@ -15919,6 +15919,30 @@ impl RegionComparison {
 }
 
 impl WitnessMap {
+    /// Match a leaf to reference envelopes already sampled in millimetres.
+    /// Keep the editor's Number(toFixed(4)) after computing each target.
+    pub fn leaf_alignment(
+        leaf: [[f64; 3]; 2],
+        reference: [[f64; 3]; 2],
+    ) -> Result<[[f64; 3]; 5], String> {
+        use crate::packed_decimal::{decimal_value, DecimalTie};
+        let mut targets = [[0.; 3]; 5];
+        for i in 0..3 {
+            let (min, max) = (leaf[0][i], leaf[1][i]);
+            let (lo, hi) = (reference[0][i], reference[1][i]);
+            if min > max || lo > hi {
+                return Err("reversed alignment bounds".into());
+            }
+            let half = (max - min) / 2.;
+            let values = [(lo + hi) / 2., lo + half, hi - half, lo - half, hi + half];
+            for (target, value) in targets.iter_mut().zip(values) {
+                target[i] = decimal_value(value, 4, DecimalTie::Away)
+                    .ok_or("invalid alignment coordinate")?;
+            }
+        }
+        Ok(targets)
+    }
+
     /// Keep a full 70-pixel gap between region labels. Round only the
     /// accepted world sample, which is already in millimetres.
     pub fn region_mark(
