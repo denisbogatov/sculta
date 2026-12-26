@@ -8091,6 +8091,254 @@ impl Envelope {
     }
 }
 
+/// Numeric primitive inputs. Dimensions and center use the caller's Y-up frame.
+pub enum PrimitiveSize {
+    Box(Vec3),
+    Sheet(f64, f64),
+    Revolution(f64, f64),
+    Sphere(f64),
+    Torus(f64, f64),
+}
+
+impl PrimitiveSize {
+    pub fn span(&self) -> Result<Vec3, String> {
+        let v = match *self {
+            Self::Box(v) => v,
+            Self::Sheet(w, d) => Vec3::new(w, 0., d),
+            Self::Revolution(r, h) => Vec3::new(2. * r, h, 2. * r),
+            Self::Sphere(r) => Vec3::new(2. * r, 2. * r, 2. * r),
+            Self::Torus(r, t) if r > t => Vec3::new(2. * (r + t), 2. * t, 2. * (r + t)),
+            Self::Torus(..) => return Err("invalid torus radii".into()),
+        };
+        if !v.is_finite()
+            || v.x <= 0.
+            || v.z <= 0.
+            || (v.y <= 0. && !matches!(self, Self::Sheet(..)))
+        {
+            return Err("invalid primitive dimensions".into());
+        }
+        Ok(v)
+    }
+
+    /// Keep the original addition order before converting millimetres to metres.
+    pub fn sheet_mm(&self, center: Vec3) -> Result<[Vec3; 4], String> {
+        let Self::Sheet(w, d) = *self else {
+            return Err("expected a sheet".into());
+        };
+        self.span()?;
+        if !center.is_finite() {
+            return Err("invalid sheet center".into());
+        }
+        Ok([(-1., 1.), (1., 1.), (1., -1.), (-1., -1.)].map(|(i, j)| {
+            Vec3::new(
+                (center.x + i * w / 2.) / 1000.,
+                center.y / 1000.,
+                (center.z + j * d / 2.) / 1000.,
+            )
+        }))
+    }
+
+    pub fn check_mm(&self, center: Vec3, points: &[Vec3]) -> Result<(), String> {
+        let bounds = Envelope::measure(points.iter().copied())?;
+        let near = |v: Vec3| v.to_array().iter().all(|x| x.abs() <= 0.02);
+        if !near(bounds.center * 1000. - center) || !near(bounds.size * 1000. - self.span()?) {
+            return Err("unexpected primitive bounds".into());
+        }
+        if matches!(self, Self::Sheet(..))
+            && (points.len() != 4 || (points[1] - points[0]).cross(points[2] - points[0]).y <= 0.)
+        {
+            return Err("expected an upward sheet".into());
+        }
+        Ok(())
+    }
+
+    /// Check ordered single-precision cap coordinates after a direct replay.
+    pub fn check_sheet_mm(
+        &self,
+        center: Vec3,
+        depth_mm: f64,
+        points: &[Vec3],
+    ) -> Result<(), String> {
+        let top = self.sheet_mm(center)?;
+        if !depth_mm.is_finite()
+            || depth_mm < 0.
+            || points.len() != if depth_mm == 0. { 4 } else { 8 }
+        {
+            return Err("invalid sheet replay".into());
+        }
+        for (i, p) in top.iter().enumerate() {
+            let mut stored = p.to_array().map(|x| x as f32);
+            if points[i].to_array() != stored.map(f64::from) {
+                return Err("changed sheet cap".into());
+            }
+            if depth_mm > 0. {
+                stored[1] -= (depth_mm / 1000.) as f32;
+                let bottom = points[7 - i];
+                let delta = bottom - Vec3::from_array(stored.map(f64::from));
+                if !bottom.is_finite()
+                    || bottom.y >= points[0].y
+                    || delta.to_array().iter().any(|x| x.abs() > 8e-6)
+                {
+                    return Err("changed sheet extrusion".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Convert the destination and optional linked source to native Z-up metres.
+pub fn primitive_move_mm(center: Vec3, source: Option<Vec3>) -> Vec3 {
+    let native = |p: Vec3| Vec3::new(p.x / 1000., -p.z / 1000., p.y / 1000.);
+    source.map_or(native(center), |p| native(center) - native(p))
+}
+
+/// Face and corner streams follow the assembly order. Point IDs follow first
+/// use in the selected faces, including disconnected islands of the same part.
+pub struct PartMembership {
+    pub faces: Vec<usize>,
+    pub points: Vec<usize>,
+    pub corners: Vec<bool>,
+}
+
+impl PartMembership {
+    /// Owners are interned with requested names first. Use a single
+    /// requested name when verifying that its point set is independent.
+    pub fn collect(
+        point_count: usize,
+        sizes: &[u32],
+        labels: &[u32],
+        owners: &[u32],
+        selected_count: u32,
+        independent: bool,
+    ) -> Result<Self, String> {
+        if sizes.len() != owners.len() || point_count == 0 || (independent && selected_count != 1) {
+            return Err("invalid assembly ownership".into());
+        }
+        let mut result = Self {
+            faces: vec![],
+            points: vec![],
+            corners: Vec::with_capacity(labels.len()),
+        };
+        let mut used = vec![0u8; point_count];
+        for (face, (&size, &owner)) in sizes.iter().zip(owners).enumerate() {
+            let start = result.corners.len();
+            let size = size as usize;
+            if size < 3 || size > labels.len() - start {
+                return Err("invalid assembly face".into());
+            }
+            let active = owner < selected_count;
+            if active {
+                result.faces.push(face);
+            }
+            for &id in &labels[start..start + size] {
+                let id = id as usize;
+                let state = used.get_mut(id).ok_or("invalid assembly point")?;
+                if active && *state & 1 == 0 {
+                    result.points.push(id);
+                }
+                *state |= if active { 1 } else { 2 };
+                if independent && *state == 3 {
+                    return Err("shared assembly point".into());
+                }
+                result.corners.push(active);
+            }
+        }
+        if result.corners.len() != labels.len() || result.faces.is_empty() {
+            return Err("missing assembly faces".into());
+        }
+        Ok(result)
+    }
+}
+
+/// Compare complete ordered streams before reporting only the requested
+/// changes. Repeated edits can return a selected point to its initial position.
+pub fn owned_changes(
+    before: &[Vec3],
+    after: &[Vec3],
+    permitted: &[usize],
+) -> Result<Vec<usize>, String> {
+    if before.len() != after.len() || permitted.is_empty() {
+        return Err("invalid assembly stream".into());
+    }
+    let mut allowed = vec![false; before.len()];
+    let mut changed = Vec::new();
+    for &id in permitted {
+        if id >= allowed.len() || allowed[id] {
+            return Err("invalid assembly selection".into());
+        }
+        allowed[id] = true;
+        if before[id] != after[id] {
+            changed.push(id);
+        }
+    }
+    for ((a, b), active) in before.iter().zip(after).zip(allowed) {
+        if !a.is_finite() || !b.is_finite() || (!active && a != b) {
+            return Err("invalid or unowned point change".into());
+        }
+    }
+    Ok(changed)
+}
+
+/// Ordered observations for a manual change. A zero initial span has no ratio.
+pub fn movement_observations_mm(
+    before: &[Vec3],
+    after: &[Vec3],
+    changes: &[usize],
+) -> Result<Vec<Vec3>, String> {
+    if before.len() != after.len() || changes.is_empty() {
+        return Err("invalid movement observations".into());
+    }
+    let a = Envelope::measure(before.iter().copied())?.size * 1000.;
+    let b = Envelope::measure(after.iter().copied())?.size * 1000.;
+    let ratio = |x: f64, y: f64| if x == 0. { -1. } else { y / x };
+    let mut rows = vec![
+        a,
+        b,
+        Vec3::new(ratio(a.x, b.x), ratio(a.y, b.y), ratio(a.z, b.z)),
+    ];
+    for &id in changes {
+        if id >= before.len() {
+            return Err("unknown changed point".into());
+        }
+        rows.push((after[id] - before[id]) * 1000.);
+    }
+    Ok(rows)
+}
+
+/// Component-wise tolerances preserve the acceptance cube of the stored
+/// channels. A radial cutoff would reject diagonal offsets near its corners.
+pub fn within_components(a: &[Vec3], b: &[Vec3], tolerance: f64) -> Result<bool, String> {
+    if a.len() != b.len()
+        || a.is_empty()
+        || tolerance < 0.
+        || !tolerance.is_finite()
+        || a.iter().chain(b).any(|p| !p.is_finite())
+    {
+        return Err("invalid coordinate comparison".into());
+    }
+    Ok(a.iter()
+        .zip(b)
+        .all(|(&x, &y)| (x - y).to_array().iter().all(|v| v.abs() <= tolerance)))
+}
+
+/// Match the decimal replacement and packed positions used by point edits.
+pub fn stored_targets_mm(start: &[Vec3], delta_mm: &[Vec3]) -> Result<Vec<[f64; 3]>, String> {
+    if start.is_empty() || start.len() != delta_mm.len() {
+        return Err("invalid displacement count".into());
+    }
+    start
+        .iter()
+        .zip(delta_mm)
+        .map(|(&p, &d)| {
+            crate::quad_ring::decimal_position(
+                p + Vec3::new(d.x / 1000., d.y / 1000., d.z / 1000.),
+                6,
+            )
+        })
+        .collect()
+}
+
 /// Check a signed change of span along one axis while preserving every
 /// transverse coordinate. This does not imply uniform scaling along the axis.
 pub fn verify_span_change(
