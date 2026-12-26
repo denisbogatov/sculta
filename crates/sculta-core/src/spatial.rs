@@ -1381,6 +1381,47 @@ impl WitnessGap {
         })
     }
 
+    /// Compare a pair of finite sample centres using the smaller footprint.
+    /// Keep a residual for the squared lengths and refine the square root
+    /// once so a rounded distance on the inclusive boundary stays inside.
+    pub fn within_footprint(
+        a: Vec3,
+        b: Vec3,
+        spans: [f64; 2],
+        fraction: f64,
+    ) -> Result<bool, String> {
+        if spans.iter().any(|v| !v.is_finite() || *v < 0.)
+            || !fraction.is_finite()
+            || fraction < 0.
+        {
+            return Err("invalid sample footprint".into());
+        }
+        let radius = fraction * spans[0].min(spans[1]);
+        let mut terms = (b - a).to_array().map(f64::abs);
+        if !radius.is_finite() || terms.iter().any(|v| !v.is_finite()) {
+            return Err("invalid sample separation".into());
+        }
+        terms.sort_by(|x, y| y.total_cmp(x));
+        if terms[0] == 0. {
+            return Ok(true);
+        }
+        // A power-of-two scale preserves all significant bits before squaring.
+        let exponent = ((terms[0].to_bits() >> 52) as i32 - 1023).max(-1022);
+        let scale = 2f64.powi(-exponent);
+        let [first, second, third] = terms.map(|x| x * scale);
+        let mut sum = first * first;
+        let mut residual = first.mul_add(first, -sum);
+        for x in [second, third] {
+            let square = x * x;
+            let next = sum + square;
+            residual += x.mul_add(x, -square) + ((sum - next) + square);
+            sum = next;
+        }
+        let root = sum.sqrt();
+        let correction = (-root).mul_add(root, sum) + residual;
+        Ok((root + correction / (2. * root)) / scale <= radius)
+    }
+
     /// Signed displacement in fixed-point units. Round halfway values to even.
     /// This representation is for interchange, not distance comparisons.
     pub fn ticks(&self, units_per_length: f64) -> Result<[i64; 3], String> {
@@ -1960,6 +2001,94 @@ pub struct FaceSamples<'a> {
 }
 
 impl FaceSamples<'_> {
+    /// Return the common foreground label of [top left, top right,
+    /// bottom left, bottom right]. A single background sample excludes it.
+    #[inline]
+    pub fn unanimous_block(labels: [i32; 4]) -> Option<i32> {
+        let first = labels[0];
+        (first >= 0 && labels == [first; 4]).then_some(first)
+    }
+
+    /// Resolve a two-by-two sample grid without assigning mixed footprints.
+    pub fn unanimous(&self) -> Result<Vec<i32>, String> {
+        if self.samples_per_pixel != 2
+            || self.width == 0
+            || self.height == 0
+            || self.width % 2 != 0
+            || self.height % 2 != 0
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+        {
+            return Err("invalid multisample grid".into());
+        }
+        let mut pixels = Vec::with_capacity(self.labels.len() / 4);
+        for rows in self.labels.chunks_exact(2 * self.width) {
+            let (top, bottom) = rows.split_at(self.width);
+            for (a, b) in top.chunks_exact(2).zip(bottom.chunks_exact(2)) {
+                pixels.push(Self::unanimous_block([a[0], a[1], b[0], b[1]]).unwrap_or(-1));
+            }
+        }
+        Ok(pixels)
+    }
+
+    /// Prefer four-direction neighbour hits, measuring distance to the centre
+    /// of all visible samples of this face. Break exact ties in raster order.
+    pub fn target_sample(
+        &self,
+        face: i32,
+        adjacent: &[i32],
+        offset: usize,
+        require_neighbor: bool,
+    ) -> Result<Option<[usize; 2]>, String> {
+        if self.samples_per_pixel != 1
+            || self.labels.is_empty()
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || face < 0
+        {
+            return Err("invalid target grid".into());
+        }
+        let hits = || self.labels.iter().enumerate().filter(|(_, id)| **id == face);
+        let mut sum = [0.; 2];
+        let mut count = 0usize;
+        for (i, _) in hits() {
+            sum[0] += (i % self.width) as f64;
+            sum[1] += (i / self.width) as f64;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let [cx, cy] = sum.map(|v| v / count as f64);
+        let neighbors: std::collections::HashSet<_> = adjacent.iter().copied().collect();
+        let mut best = None;
+        let mut minimum = f64::INFINITY;
+        let mut preferred = require_neighbor;
+        for (i, _) in hits() {
+            let x = i % self.width;
+            let y = i / self.width;
+            let near = !neighbors.is_empty()
+                && [
+                    (x.saturating_sub(offset), y),
+                    (x.saturating_add(offset).min(self.width - 1), y),
+                    (x, y.saturating_sub(offset)),
+                    (x, y.saturating_add(offset).min(self.height - 1)),
+                ]
+                .iter()
+                .any(|&(u, v)| neighbors.contains(&self.labels[v * self.width + u]));
+            if preferred && !near {
+                continue;
+            }
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let distance = dx * dx + dy * dy;
+            if (near && !preferred) || distance < minimum {
+                preferred = near;
+                minimum = distance;
+                best = Some([x, y]);
+            }
+        }
+        Ok(best)
+    }
+
     /// Return each owner and vertex once if that vertex has an incident face
     /// winning within one pixel of its projection. Keep shared vertices for
     /// every visible owner. Positions are millimetres rounded to nanometres.
@@ -3646,21 +3775,44 @@ pub struct PhotoWindow {
 impl PhotoWindow {
     pub const CLOSE: &'static str = "Geometry too close to the camera";
 
-    fn project(&self, point: [f64; 3]) -> Result<[f64; 2], String> {
+    fn screen(&self, point: [f64; 3], min_w: f64) -> Result<[f64; 3], String> {
         let q = Vec3::from_array(point) - self.center;
         let [x, y, z] = self.axes.map(|axis| q.dot(Vec3::from_array(axis)));
         let w = 1. + self.inverse * z;
-        if w < 0.12 {
+        if w < min_w {
             return Err(Self::CLOSE.into());
         }
-        let xy = [
+        let xyz = [
             x / w * self.scale + self.principal[0],
             y / w * -self.scale + self.principal[1],
+            z / w * self.scale,
         ];
-        if !w.is_finite() || xy.iter().any(|v| !v.is_finite()) {
-            return Err("Invalid photo projection".into());
+        if !w.is_finite() || xyz.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid camera projection".into());
         }
-        Ok(xy)
+        Ok(xyz)
+    }
+
+    fn project(&self, point: [f64; 3]) -> Result<[f64; 2], String> {
+        let [x, y, _] = self.screen(point, 0.12)?;
+        Ok([x, y])
+    }
+
+    /// Continuous preview pixels and screen-linear depth. An explicit
+    /// inspection near plane is independent of the fixed photo crop.
+    pub fn preview(
+        &self, points: &[[f64; 3]], near: Option<f64>, output: &mut [[f64; 3]],
+    ) -> Result<(), String> {
+        if points.len() != output.len()
+            || near.is_some_and(|v| !v.is_finite() || v <= 0. || self.inverse <= 0.)
+        {
+            return Err("Invalid preview parameters".into());
+        }
+        let min_w = near.map_or(0.12, |v| v * self.inverse * (1. - 1e-8));
+        for (&point, out) in points.iter().zip(output) {
+            *out = self.screen(point, min_w)?;
+        }
+        Ok(())
     }
 
     /// The square window may extend beyond the shorter photo dimension.
@@ -3802,6 +3954,175 @@ impl PhotoWindow {
             result[10 + i] = first(image[i] - 3.);
         }
         Ok(result)
+    }
+}
+
+/// Stable partition of an ordered polygon stream. Face and corner labels
+/// always refer to the unpartitioned source, including interleaved owners.
+pub struct AssemblyOrder;
+
+impl AssemblyOrder {
+    /// Write cumulative face/corner ends for each dense owner. Each face
+    /// entry pairs its source index with the corner end local to its owner.
+    pub fn write(
+        sizes: &[u32],
+        owners: &[u32],
+        ends: &mut [[u32; 2]],
+        faces: &mut [[u32; 2]],
+        corners: &mut [u32],
+    ) -> Result<(), String> {
+        if ends.is_empty() || ends.len() > sizes.len() || sizes.len() != owners.len()
+            || faces.len() != sizes.len() || corners.len() > u32::MAX as usize
+        {
+            return Err("Invalid assembly dimensions".into());
+        }
+        let mut counts = vec![[0u32; 2]; ends.len()];
+        let mut total = 0usize;
+        for (&size, &owner) in sizes.iter().zip(owners) {
+            if size < 3 || size as usize > corners.len() - total {
+                return Err("Invalid assembly corner count".into());
+            }
+            total += size as usize;
+            let count = counts.get_mut(owner as usize).ok_or("Unknown face owner")?;
+            count[0] += 1;
+            count[1] += size;
+        }
+        if total != corners.len() {
+            return Err("Unclaimed assembly corners".into());
+        }
+        let mut offset = [0, 0];
+        for (start, count) in ends.iter_mut().zip(&mut counts) {
+            if count[0] == 0 {
+                return Err("Missing assembly owner".into());
+            }
+            *start = offset;
+            offset[0] += count[0];
+            offset[1] += count[1];
+            count[1] = start[1];
+        }
+        let mut first = 0u32;
+        for (face, (&size, &owner)) in sizes.iter().zip(owners).enumerate() {
+            let [f, c] = &mut ends[owner as usize];
+            let end = first + size;
+            for (dst, src) in corners[*c as usize..(*c + size) as usize].iter_mut().zip(first..end) {
+                *dst = src;
+            }
+            *c += size;
+            faces[*f as usize] = [face as u32, *c - counts[owner as usize][1]];
+            *f += 1;
+            first = end;
+        }
+        Ok(())
+    }
+}
+
+impl WitnessSampling {
+    /// Nearest fully owned 2x2 pixel, in top-left strip coordinates. When
+    /// checking exposure, prefer occluded samples only once sixteen survive.
+    pub fn pick_anchor(
+        ids: &[i32], width: usize, height: usize, at: [usize; 2], hidden: Option<&[u8]>,
+    ) -> Result<Option<([usize; 2], bool)>, String> {
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0
+            || width.checked_mul(height) != Some(ids.len())
+            || hidden.is_some_and(|mask| mask.len() != ids.len())
+            || (hidden.is_none() && (at[0] >= width / 2 || at[1] >= height / 2))
+        {
+            return Err("Invalid anchor samples".into());
+        }
+        let [cx, cy] = if hidden.is_some() {
+            [width as f64 / 4., height as f64 / 4.]
+        } else {
+            at.map(|v| v as f64)
+        };
+        let mut nearest = [None; 2];
+        let mut distances = [f64::INFINITY; 2];
+        let mut count = 0;
+        for y in 0..height / 2 {
+            for x in 0..width / 2 {
+                let i = 2 * (y * width + x);
+                let block = [ids[i], ids[i + 1], ids[i + width], ids[i + width + 1]];
+                if FaceSamples::unanimous_block(block).is_none() {
+                    continue;
+                }
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let distance = dx * dx + dy * dy;
+                let covered = hidden.is_some_and(|mask| mask[i] != 0);
+                count += usize::from(covered);
+                // Strict improvement preserves row-major order on ties.
+                for k in 0..=usize::from(covered) {
+                    if distance < distances[k] {
+                        distances[k] = distance;
+                        nearest[k] = Some([x, y]);
+                    }
+                }
+            }
+        }
+        let occluded = count >= 16;
+        Ok(nearest[usize::from(occluded)].map(|point| (point, occluded)))
+    }
+}
+
+impl WitnessSampling {
+    /// Resolve orthographic witnesses against their own incident faces.
+    /// Edit cameras share one support set and count five-sample cells.
+    /// Locator probes rank distinct rounded rays relative to the frame centre.
+    pub fn review_hits(
+        width: usize,
+        ids: &[i32],
+        xy: &[[f64; 2]],
+        counts: &[u32],
+        support: &[i32],
+        edit: bool,
+        output: &mut [[i32; 3]],
+    ) -> Result<usize, String> {
+        if width == 0 || width % 2 != 0 || width.checked_mul(width) != Some(ids.len())
+            || output.len() != xy.len() || counts.len() != if edit { 1 } else { xy.len() }
+            || counts.iter().try_fold(0usize, |n, &v| n.checked_add(v as usize)) != Some(support.len())
+            || support.iter().any(|&v| v < 0)
+        {
+            return Err("Invalid review support".into());
+        }
+        let mut bins = std::collections::HashSet::new();
+        let mut start = 0;
+        let half = width as f64 / 2.;
+        let shared_sorted = edit && support.is_sorted();
+        for (k, (&[u, v], hit)) in xy.iter().zip(output).enumerate() {
+            if !u.is_finite() || !v.is_finite() {
+                return Err("Invalid review projection".into());
+            }
+            let faces = if edit {
+                support
+            } else {
+                let end = start + counts[k] as usize;
+                let faces = &support[start..end];
+                start = end;
+                faces
+            };
+            *hit = [0; 3];
+            let [x, y] = [u as isize, v as isize];
+            if edit && (x < 0 || y < 0 || x >= width as isize || y >= width as isize) {
+                continue;
+            }
+            let range = |c: isize| {
+                c.saturating_sub(3).max(0) as usize..(c.saturating_add(4).max(0) as usize).min(width)
+            };
+            let visible = range(y).any(|row| range(x).any(|col| {
+                let id = ids[row * width + col];
+                id >= 0 && if shared_sorted { faces.binary_search(&id).is_ok() } else { faces.contains(&id) }
+            }));
+            if !visible {
+                continue;
+            }
+            *hit = [1, (u / 2.).floor() as i32, (v / 2.).floor() as i32];
+            if edit {
+                bins.insert((x / 5, y / 5));
+            } else {
+                let cell = |p: f64| ((p - half) / 6.).round_ties_even() as isize;
+                bins.insert((cell(u), cell(v)));
+            }
+        }
+        Ok(bins.len())
     }
 }
 
@@ -11026,6 +11347,29 @@ pub fn spans_directions(points: &[[f64; 3]]) -> Result<bool, String> {
     Ok(values.into_iter().filter(|&v| v > limit).count() >= 2)
 }
 
+/// Express ordered samples on a fixed grid in the requested output units.
+/// Keep conversion and grid scaling separate to preserve half-step ties.
+pub fn quantized_landmarks(
+    points: &[[f64; 3]],
+    units: f64,
+    ticks: f64,
+) -> Result<Vec<[f64; 3]>, String> {
+    if !units.is_finite() || units <= 0. || !ticks.is_finite() || ticks <= 0. {
+        return Err("invalid landmark scale".into());
+    }
+    points
+        .iter()
+        .map(|p| {
+            let row = p.map(|x| (x * units * ticks).round_ties_even() / ticks);
+            if row.iter().all(|v| v.is_finite()) {
+                Ok(row)
+            } else {
+                Err("invalid landmark sample".into())
+            }
+        })
+        .collect()
+}
+
 /// Centroid of an ordered set of landmark samples, in input units.
 /// The coordinate mean deliberately gives each sample the same weight.
 pub fn landmark_center(points: &[[f64; 3]]) -> Result<Vec3, String> {
@@ -18012,6 +18356,19 @@ pub fn volume_terms(
             Ok(terms)
         })
         .collect()
+}
+
+/// Require a directed change between two positive solid volumes, strictly
+/// beyond the specified fraction of the original volume.
+pub fn volume_changed(before: f64, after: f64, growth: bool, fraction: f64) -> bool {
+    let delta = if growth { after - before } else { before - after };
+    before.is_finite()
+        && after.is_finite()
+        && fraction.is_finite()
+        && before > 0.0
+        && after > 0.0
+        && fraction >= 0.0
+        && delta > before * fraction
 }
 
 /// Match the single precision display reduction, including near-cancelling

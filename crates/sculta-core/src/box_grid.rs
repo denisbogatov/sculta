@@ -1451,3 +1451,78 @@ impl QuadOpening {
         })
     }
 }
+
+/// Provenance for refilling a detached quad. The two cap orders may
+/// start at different corners but must have the same directed edges.
+/// Wall corners refer to the open mesh, before reinserting the face.
+pub struct QuadRefill {
+    pub border: [[usize; 2]; 4],
+    pub corners: [[usize; 2]; 4],
+    pub inspected: [usize; 4],
+    pub generated: [usize; 4],
+    pub donor: [usize; 4],
+}
+
+impl QuadRefill {
+    /// Recover the donor order and the wall corners in the original face
+    /// numbering. Only plain outgoing edges can receive an unmarked new cap.
+    pub fn recover(
+        &self,
+        walls: &[[usize; 4]],
+        slot: usize,
+        selected: &[[usize; 2]],
+        rails: bool,
+        marks: Option<(&[[u32; 4]], [u32; 4], [u32; 4])>,
+    ) -> Result<[[usize; 2]; 4], String> {
+        let ring = self.donor;
+        if slot > walls.len() || (0..4).any(|i| ring[..i].contains(&ring[i])) {
+            return Err("Invalid detached quad".into());
+        }
+        let sides: [[usize; 2]; 4] = std::array::from_fn(|i| [ring[i], ring[(i + 1) % 4]]);
+        let ordered = if rails {
+            selected == [sides[0], sides[2]] || selected == [sides[1], sides[3]]
+        } else {
+            selected == sides
+        };
+        if !ordered {
+            return Err(
+                "Select ordered rails or the directed perimeter on the inspected side".into(),
+            );
+        }
+        for cap in [self.inspected, self.generated] {
+            if !(0..4).any(|k| (0..4).all(|i| cap[(i + k) % 4] == ring[i])) {
+                return Err("Generated cap cannot inherit the detached chart".into());
+            }
+        }
+        if let Some((flags, old, new)) = marks {
+            if flags.len() != walls.len() || old != [0; 4] || old != new {
+                return Err("Expected an unmarked cap and matching wall data".into());
+            }
+        }
+        let mut lifted = self.corners;
+        for (i, pair) in lifted.iter_mut().enumerate() {
+            let [a, b] = *pair;
+            let f = a / 4;
+            let j = a % 4;
+            let Some(row) = walls.get(f) else {
+                return Err("Missing wall".into());
+            };
+            let edge = [row[j], row[(j + 1) % 4]];
+            if b != 4 * f + (j + 1) % 4
+                || edge != self.border[i]
+                || edge[1] != self.border[(i + 1) % 4][0]
+                || self.border[..i].contains(&edge)
+                || !sides.contains(&[edge[1], edge[0]])
+            {
+                return Err("Wall corner does not oppose the cap".into());
+            }
+            if marks.is_some_and(|(flags, _, _)| flags[f][j] != 0) {
+                return Err("The cap and outgoing wall edge flags disagree".into());
+            }
+            if f >= slot {
+                *pair = [a + 4, b + 4];
+            }
+        }
+        Ok(lifted)
+    }
+}

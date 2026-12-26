@@ -592,7 +592,16 @@ impl Atlas {
                 Some(rate)
             }
         };
+        let keys: Vec<_> = (0..mesh.faces.len() as u64).collect();
+        let rings = indexed_rings(mesh);
         let check = |atlas: &Self, data: &[[f32; 2]]| -> Result<(), String> {
+            // A nonempty island can still contain a collapsed triangle.
+            // Existing mirrored faces are valid if their winding is preserved.
+            for face in atlas.inspect(mesh, data, seams, &keys, &rings, faces, usize::MAX)? {
+                if let Some(reason) = face.mapping_error() {
+                    return Err(format!("cannot pack polygon {}: {reason}", face.polygon));
+                }
+            }
             if let Some(Outlines(_) | Panels(_)) = restore {
                 let panels = matches!(restore, Some(Panels(_)));
                 for &id in &selected {
@@ -612,7 +621,7 @@ impl Atlas {
         };
         let result = input.fit(mesh, uv, seams, &selected, padding, quarter_turns, density)?;
         check(&result.measurement, &result.coordinates)?;
-        verify_indexed_borders(mesh, uv, &result.coordinates)?;
+        verify_placement(mesh, uv, &result.coordinates, &keys, &rings, None)?;
         Ok(result)
     }
 
@@ -817,7 +826,7 @@ impl Atlas {
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         let packed =
             self.place_pixels(mesh, coordinates, seams, keys, corners, pixels, placement)?;
-        verify_physical_change(coordinates, &packed.0, keys, corners, None)?;
+        verify_placement(mesh, coordinates, &packed.0, keys, corners, None)?;
         Ok(packed)
     }
 
@@ -1088,6 +1097,19 @@ pub struct BoundaryHit {
     pub opposite_face_id: Option<u64>,
     pub opposite_edge: Option<[u64; 3]>,
     pub opposite_coordinates: Option<[[f64; 2]; 2]>,
+    /// Only corner picks have a second incident side in the selected polygon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_side: Option<BoundarySide>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundarySide {
+    pub edge: [u64; 3],
+    pub cut: bool,
+    pub physical_cut: bool,
+    pub opposite_edge: Option<[u64; 3]>,
+    pub opposite_coordinates: Option<[[f64; 2]; 2]>,
 }
 
 impl Atlas {
@@ -1253,6 +1275,18 @@ impl Atlas {
             return Err("ambiguous UV pick, restrict to one face or give directed IDs".into());
         }
         let group = &self.groups[self.labels[i]];
+        let side = |start: usize, end: usize| {
+            let (from, to) = (f.vertices[start], f.vertices[end]);
+            BoundarySide {
+                edge: [f.polygon, from, to],
+                cut: f.cuts[start],
+                physical_cut: f.physical_cuts[start],
+                opposite_edge: f.neighbors[start].map(|id| [id, to, from]),
+                opposite_coordinates: f.opposite_coordinates[start]
+                    .map(|pair| pair.map(|p| p.map(f64::from))),
+            }
+        };
+        let outgoing = side(j, next);
         Ok(BoundaryHit {
             face_id: f.polygon,
             point_ids: if edge {
@@ -1269,13 +1303,13 @@ impl Atlas {
             shell_face_ids: group.iter().map(|&id| keys[id]).collect(),
             local_shell_faces: group.clone(),
             distance_pixels,
-            outgoing_edge: [f.polygon, f.vertices[j], f.vertices[next]],
-            outgoing_cut: f.cuts[j],
-            physical_cut: f.physical_cuts[j],
+            outgoing_edge: outgoing.edge,
+            outgoing_cut: outgoing.cut,
+            physical_cut: outgoing.physical_cut,
             opposite_face_id: f.neighbors[j],
-            opposite_edge: f.neighbors[j].map(|id| [id, f.vertices[next], f.vertices[j]]),
-            opposite_coordinates: f.opposite_coordinates[j]
-                .map(|pair| pair.map(|p| p.map(f64::from))),
+            opposite_edge: outgoing.opposite_edge,
+            opposite_coordinates: outgoing.opposite_coordinates,
+            incoming_side: (!edge).then(|| side((j + f.vertices.len() - 1) % f.vertices.len(), j)),
         })
     }
 }
@@ -1293,6 +1327,10 @@ pub struct DomainSummary {
     shared_islands: BTreeSet<usize>,
     bounds: Rect,
     texels_per_unit: Option<[f64; 2]>,
+    /// Stable polygon IDs for the minimum and maximum, in that order.
+    texel_face_ids: Option<[u64; 2]>,
+    max_anisotropy: Option<f64>,
+    max_anisotropy_face_id: Option<u64>,
     invalid_face_ids: Vec<u64>,
 }
 
@@ -1325,6 +1363,9 @@ impl Atlas {
                 shared_islands: BTreeSet::new(),
                 bounds: EMPTY,
                 texels_per_unit: None,
+                texel_face_ids: None,
+                max_anisotropy: None,
+                max_anisotropy_face_id: None,
                 invalid_face_ids: Vec::new(),
             });
             row.page_face_ids.push(face.polygon);
@@ -1336,10 +1377,24 @@ impl Atlas {
                 row.bounds.0[axis] = row.bounds.0[axis].min(face.bounds.0[axis]);
                 row.bounds.1[axis] = row.bounds.1[axis].max(face.bounds.1[axis]);
             }
+            // Strict comparisons keep the first witness on this page.
+            if let Some(ratio) = face.max_anisotropy {
+                if row.max_anisotropy.is_none_or(|peak| ratio > peak) {
+                    row.max_anisotropy = Some(ratio);
+                    row.max_anisotropy_face_id = Some(face.polygon);
+                }
+            }
             if let Some(rate) = face.local_texels_per_unit {
                 let span = row.texels_per_unit.get_or_insert([rate; 2]);
-                span[0] = span[0].min(rate);
-                span[1] = span[1].max(rate);
+                let ids = row.texel_face_ids.get_or_insert([face.polygon; 2]);
+                if rate < span[0] {
+                    span[0] = rate;
+                    ids[0] = face.polygon;
+                }
+                if rate > span[1] {
+                    span[1] = rate;
+                    ids[1] = face.polygon;
+                }
             } else {
                 row.invalid_face_ids.push(face.polygon);
             }
@@ -1390,6 +1445,18 @@ pub struct Facet {
     pub triangle_witness: Option<TriangleWitness>,
     pub local_texels_per_unit: Option<f64>,
     pub bounds: Rect,
+}
+
+impl Facet {
+    fn mapping_error(&self) -> Option<&'static str> {
+        if self.degenerate {
+            Some("degenerate triangle")
+        } else if self.folded {
+            Some("folded triangles")
+        } else {
+            None
+        }
+    }
 }
 
 impl Atlas {
@@ -2100,7 +2167,7 @@ impl Atlas {
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         let ids = edit.point_ids;
         let (out, after) = self.move_charts(mesh, uv, seams, keys, pixels, edit, stack)?;
-        verify_physical_change(uv, &out, keys, ids, None)?;
+        verify_placement(mesh, uv, &out, keys, ids, None)?;
         Ok((out, after))
     }
 
@@ -2332,7 +2399,55 @@ fn verify_indexed_borders(
 ) -> Result<(), String> {
     let keys: Vec<_> = (0..mesh.faces.len() as u64).collect();
     let rings = indexed_rings(mesh);
-    verify_physical_change(before, after, &keys, &rings, None)
+    verify_placement(mesh, before, after, &keys, &rings, None)
+}
+
+/// Absolute island area can survive a reversal when a thin triangle is
+/// translated into a coarser f32 interval. Compare each stored triangle
+/// against its own winding, including intentionally mirrored charts.
+fn verify_placement(
+    mesh: &PolyMesh,
+    before: &[[f32; 2]],
+    after: &[[f32; 2]],
+    keys: &[u64],
+    ids: &[Vec<u64>],
+    change: Option<([u64; 3], bool)>,
+) -> Result<(), String> {
+    verify_physical_change(before, after, keys, ids, change)?;
+    if ids.len() != mesh.faces.len()
+        || ids
+            .iter()
+            .zip(&mesh.faces)
+            .any(|(r, f)| r.len() != f.verts.len())
+    {
+        return Err("UV winding requires matching corner loops".into());
+    }
+    let mut start = 0;
+    for (i, ring) in ids.iter().enumerate() {
+        let end = start + ring.len();
+        if before[start..end] != after[start..end] {
+            for tri in mesh.triangulate_face_corners(i) {
+                let winding = |uv: &[[f32; 2]]| {
+                    let [a, b, c] = tri.map(|j| {
+                        let [u, v] = uv[start + j];
+                        (f64::from(u), f64::from(v))
+                    });
+                    crate::curves::cross2d(a, b, c)
+                };
+                let old = winding(before);
+                let new = winding(after);
+                if old != 0. && old * new <= 0. {
+                    return Err(format!(
+                        "UV winding lost at polygon {} points {:?}",
+                        keys[i],
+                        tri.map(|j| ring[j])
+                    ));
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 /// A marked but coincident border is already a chart boundary. Only an
@@ -2609,7 +2724,7 @@ impl Atlas {
                 },
                 MirrorStack::default(),
             )?;
-            verify_physical_change(uv, &out, keys, ids, Some((join.fixed, true)))?;
+            verify_placement(mesh, uv, &out, keys, ids, Some((join.fixed, true)))?;
             return Ok((out, after));
         }
         if seams[to_a] || seams[from_b] {
@@ -2657,7 +2772,7 @@ impl Atlas {
         if cut_signature(&out, seams, keys, ids)? != expected {
             return Err("sewing altered another directed boundary".into());
         }
-        verify_physical_change(uv, &out, keys, ids, Some((join.fixed, false)))?;
+        verify_placement(mesh, uv, &out, keys, ids, Some((join.fixed, false)))?;
         after.validate_edit(mesh, &out, keys, pixels, join.clearance, &[], None)?;
         Ok((out, after))
     }
@@ -3469,10 +3584,8 @@ fn verify_projection(
 ) -> Result<(), String> {
     let all: Vec<_> = (0..mesh.faces.len()).collect();
     for face in atlas.inspect(mesh, stored, seams, keys, corners, &all, usize::MAX)? {
-        let reason = if face.degenerate {
-            "degenerate triangle"
-        } else if face.folded {
-            "folded triangles"
+        let reason = if let Some(reason) = face.mapping_error() {
+            reason
         } else if face.signed_area <= 0. {
             "nonpositive area"
         } else {
