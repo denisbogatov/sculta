@@ -7654,10 +7654,7 @@ impl RetainedSource {
                 return Err("Discontinuous retained bevel endpoint".into());
             }
         }
-        Ok(layers.iter().all(|layer| {
-            let Some(first) = layer.get(self.corners[0]) else { return false };
-            self.corners.iter().all(|&i| layer.get(i) == Some(first))
-        }))
+        Ok(same_corner_values(&self.corners, layers))
     }
 }
 
@@ -7674,6 +7671,32 @@ impl StripRails {
     pub fn forward(&self) -> [Vec<usize>; 2] {
         [self.lines[0].clone(), self.lines[1].iter().rev().copied().collect()]
     }
+}
+
+/// Selected edge incidence and ordered source corners of one profile end.
+pub struct ProfileEnd {
+    pub vertex: usize,
+    pub degree: usize,
+    pub faces: Vec<usize>,
+    pub corners: Vec<usize>,
+}
+
+impl ProfileEnd {
+    pub fn continuous(&self, layers: &[Vec<Vec<f32>>]) -> bool {
+        same_corner_values(&self.corners, layers)
+    }
+
+    pub fn marked(&self, flags: &[u32]) -> bool {
+        self.corners.iter().any(|&i| flags.get(i) != Some(&0))
+    }
+}
+
+fn same_corner_values(corners: &[usize], layers: &[Vec<Vec<f32>>]) -> bool {
+    let Some(&head) = corners.first() else { return false };
+    layers.iter().all(|layer| {
+        let Some(first) = layer.get(head) else { return false };
+        corners.iter().all(|&i| layer.get(i) == Some(first))
+    })
 }
 
 impl TrimmedSides {
@@ -7882,6 +7905,46 @@ impl TrimmedSides {
                 .ok_or("Missing bevel cap corner")?;
         }
         Ok(RetainedSource { incident, corners, children, terminal })
+    }
+
+    /// Preserve first-use selection order and the caller's trimmed-face order.
+    /// Full mesh corner offsets come from the inspected source, never the child.
+    pub fn profile_endpoints(
+        &self,
+        old: &[&[usize]],
+        changed: &[(usize, usize)],
+        selected: &[[usize; 5]],
+    ) -> Result<Vec<ProfileEnd>, String> {
+        let edges = selected.iter().map(|p| [p[0], p[1]]).collect::<Vec<_>>();
+        let degree = crate::spatial::BevelRuns::selected_degrees(&edges)?;
+        let mut ends = Vec::with_capacity(degree.len());
+        let mut index = std::collections::HashMap::with_capacity(degree.len());
+        for v in edges.into_iter().flatten() {
+            index.entry(v).or_insert_with(|| {
+                ends.push(ProfileEnd {
+                    vertex: v, degree: degree[&v], faces: Vec::new(), corners: Vec::new(),
+                });
+                ends.len() - 1
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &(i, _) in changed {
+            if !seen.insert(i) { return Err("Repeated trimmed face".into()); }
+            for (v, next) in sides(*old.get(i).ok_or("Missing source support")?) {
+                let Some(&slot) = index.get(&v) else { continue };
+                let end = &mut ends[slot];
+                let &(face, corner, _) = self.source.get(&(v, next)).ok_or("Unknown source corner")?;
+                if face != i || end.faces.last() == Some(&i) {
+                    return Err("Invalid profile fan".into());
+                }
+                end.faces.push(i);
+                end.corners.push(corner);
+            }
+        }
+        if ends.iter().any(|end| end.faces.len() < 2) {
+            return Err("Incomplete profile fan".into());
+        }
+        Ok(ends)
     }
 
     /// Find a complete sequence of multi-step strips before any vertex patches.

@@ -2005,6 +2005,159 @@ impl SupportSpread {
     }
 }
 
+/// Number every face in its owner's original stream before filtering by coverage.
+pub fn local_ordinals(owners: &[u32], count: usize) -> Result<Vec<u32>, String> {
+    if count > owners.len() || owners.len() > u32::MAX as usize {
+        return Err("invalid ordinal dimensions".into());
+    }
+    let mut next = vec![0u32; count];
+    let mut out = Vec::with_capacity(owners.len());
+    for &id in owners {
+        let slot = next.get_mut(id as usize).ok_or("missing ordinal owner")?;
+        out.push(*slot);
+        *slot += 1;
+    }
+    Ok(out)
+}
+
+/// Half-open word ranges by owner and paired visibility/detail words.
+/// Hidden faces still occupy their original positions within each owner.
+pub fn coverage_words(samples: &[[u32; 2]]) -> Result<Vec<[u32; 4]>, String> {
+    let labels: Vec<_> = samples.iter().map(|row| row[0]).collect();
+    let local = local_ordinals(&labels, samples.len())?;
+    let mut rows = vec![[0u32; 4]; samples.len()];
+    for (&owner, &face) in labels.iter().zip(&local) {
+        rows[owner as usize][1] = face / 32 + 1;
+    }
+    let mut start = 0;
+    for row in &mut rows {
+        row[0] = start;
+        row[1] += start;
+        start = row[1];
+    }
+    for (&[owner, class], face) in samples.iter().zip(local) {
+        if class > 2 {
+            return Err("invalid coverage class".into());
+        }
+        let word = rows[owner as usize][0] + face / 32;
+        for layer in 0..class as usize {
+            rows[word as usize][2 + layer] |= 1 << (face % 32);
+        }
+    }
+    Ok(rows)
+}
+
+/// Screening parameters for projected geometry. These do not determine acceptance.
+pub struct FaceScreen {
+    pub samples_per_pixel: u32,
+    pub detail_samples: u32,
+    pub screen_fold: f64,
+    pub min_fold: f64,
+    pub min_sine: f64,
+    pub narrow_weight: f64,
+}
+
+impl FaceScreen {
+    /// Class and complete pixel count for each face, including hidden ones.
+    pub fn coverage(&self, hits: u32) -> Result<[u32; 2], String> {
+        if self.samples_per_pixel == 0 || self.detail_samples < self.samples_per_pixel {
+            return Err("invalid coverage thresholds".into());
+        }
+        let class = u32::from(hits >= self.samples_per_pixel) + u32::from(hits >= self.detail_samples);
+        Ok([class, hits / self.samples_per_pixel])
+    }
+
+    /// Rank from the same decimal measurements used by the single-face report.
+    /// The square root uses the full sample count, including partial pixels.
+    pub fn finding(
+        &self, hits: u32, [plane, sine, fold]: [f64; 3], units: f64,
+    ) -> Result<Option<[f64; 4]>, String> {
+        if self.coverage(hits)?[0] != 2 || (sine > self.min_sine && fold < self.screen_fold) {
+            return Ok(None);
+        }
+        let sine = MotionProfile::rounded(sine, 4)?;
+        let fold = MotionProfile::rounded(fold, 2)?;
+        let narrow = sine < self.min_sine;
+        if !narrow && fold < self.min_fold {
+            return Ok(None);
+        }
+        let severity = if narrow { fold.max(self.narrow_weight) } else { fold };
+        let weight = (hits as f64 / self.samples_per_pixel as f64).sqrt();
+        let score = MotionProfile::rounded(severity * weight, 1)?;
+        Ok(Some([MotionProfile::rounded(plane * units, 3)?, sine, fold, score]))
+    }
+}
+
+/// Thresholds for following projected silhouette and contrast changes.
+pub struct TraceLimits {
+    pub min_rows: usize,
+    pub min_gain: u8,
+    pub min_signal: u8,
+    pub score_cap: u8,
+    pub cover_bonus: u8,
+    pub probe_steps: usize,
+}
+
+/// One representative pixel and its opposite sample in the same crop.
+pub struct OwnerTrace {
+    pub pixel: [usize; 2],
+    pub opposite: [usize; 2],
+    pub face: usize,
+    pub neighbor: Option<(usize, usize)>,
+    pub length: usize,
+    pub covered: usize,
+    pub luma: [u8; 2],
+    pub contrast: [u8; 2],
+    pub probe: Option<[usize; 2]>,
+}
+
+struct TraceRun {
+    pair: [u32; 2],
+    order: usize,
+    step: isize,
+    hits: Vec<(usize, u8, bool)>,
+}
+
+impl TraceRun {
+    fn choose(&self, limits: &TraceLimits) -> Option<(u64, usize, usize)> {
+        if self.hits.len() < limits.min_rows {
+            return None;
+        }
+        let covered = self.hits.iter().filter(|hit| hit.2).count();
+        let score = self.hits.iter().map(|hit| hit.1.min(limits.score_cap) as u64).sum::<u64>()
+            + covered as u64 * limits.cover_bonus as u64;
+        if score == 0 {
+            return None;
+        }
+        if covered == 0 {
+            let mut signal: Vec<_> = self.hits.iter().map(|hit| hit.1).collect();
+            signal.sort_unstable();
+            let mid = signal.len() / 2;
+            let central = signal[mid] as u16 + signal[(signal.len() - 1) / 2] as u16;
+            if central < 2 * limits.min_signal as u16 {
+                return None;
+            }
+        }
+        let eligible = self.hits.iter().filter(|hit| {
+            if covered > 0 { hit.2 } else { hit.1 >= limits.min_signal }
+        });
+        let index = eligible.clone().count() / 2;
+        Some((score, eligible.into_iter().nth(index)?.0, covered))
+    }
+}
+
+impl OwnerTrace {
+    /// A signed view-axis difference, never a surface clearance.
+    pub fn projected_lead(
+        &self, target: f64, front: f64, scale: f64, places: usize,
+    ) -> Result<Option<f64>, String> {
+        if self.covered == 0 || !target.is_finite() || !front.is_finite() {
+            return Ok(None);
+        }
+        measured_step(target - front, scale, 0., places, None)
+    }
+}
+
 /// Visibility percentages are reported over the same non-background samples.
 pub struct OwnerExposure {
     pub samples: usize,
@@ -2050,6 +2203,125 @@ impl FaceSamples<'_> {
         Ok(pixels)
     }
 
+    fn owner_label(owners: &[u32], face: i32) -> Result<Option<usize>, String> {
+        if face < 0 {
+            return Ok(None);
+        }
+        let id = owners.get(face as usize).ok_or("missing face owner")?;
+        Ok(Some(*id as usize))
+    }
+
+    /// Follow adjacent ordered owner pairs across consecutive scanlines.
+    /// Two adjacent rows suffice for continuation; completed traces compete
+    /// by score and then by their creation order across both orientations.
+    pub fn owner_trace(
+        &self,
+        target: &[i32],
+        owners: &[u32],
+        subject: u32,
+        luma: [&[u8]; 2],
+        limits: &TraceLimits,
+    ) -> Result<Option<OwnerTrace>, String> {
+        let w = self.width / 2;
+        let h = self.height / 2;
+        if w == 0 || h == 0 || w * 2 != self.width || h * 2 != self.height
+            || self.samples_per_pixel != 2 || target.len() != self.labels.len()
+            || self.width.checked_mul(self.height) != Some(target.len())
+            || luma.iter().any(|plane| plane.len() != w * h)
+            || owners.iter().any(|&id| id as usize >= owners.len())
+            || subject as usize >= owners.len() || limits.min_rows == 0
+        {
+            return Err("invalid contrast samples".into());
+        }
+        let first = |p: usize| (p / w * self.width + p % w) * 2;
+        let face = |p| self.labels[first(p)];
+        let mut pixels = Vec::with_capacity(w * h);
+        for p in 0..w * h {
+            let f = face(p);
+            pixels.push(Self::owner_label(owners, f)?.map(|id| id as u32));
+        }
+        let mut best = None;
+        let mut rank = (0, std::cmp::Reverse(usize::MAX));
+        let mut order = 0;
+        for (columns, rows, jump, stride) in [(w, h, 1usize, w), (h, w, w, 1)] {
+            let mut last: Vec<Option<TraceRun>> = (0..columns).map(|_| None).collect();
+            let mut next: Vec<Option<TraceRun>> = (0..columns).map(|_| None).collect();
+            for y in 0..=rows {
+                if y < rows {
+                    for x in 0..columns - 1 {
+                        let p = y * stride + x * jump;
+                        let q = p + jump;
+                        let (Some(a), Some(b)) = (pixels[p], pixels[q]) else { continue };
+                        if a != subject && b != subject {
+                            continue;
+                        }
+                        let (u, v) = if a == subject { (p, q) } else { (q, p) };
+                        let signal = if a != b {
+                            luma[1][u].abs_diff(luma[0][u])
+                        } else {
+                            let [solo, full] = luma.map(|plane| plane[p].abs_diff(plane[q]));
+                            let Some(gain) = full.checked_sub(solo) else { continue };
+                            if gain < limits.min_gain {
+                                continue;
+                            }
+                            gain
+                        };
+                        let pair = [a, b];
+                        let prior = [Some(x), x.checked_sub(1), Some(x + 1)].into_iter().flatten()
+                            .find(|&col| last[col].as_ref().is_some_and(|run| run.pair == pair));
+                        let mut run = prior.and_then(|col| last[col].take()).unwrap_or_else(|| {
+                            order += 1;
+                            TraceRun {
+                                pair, order, step: v as isize - u as isize, hits: Vec::new(),
+                            }
+                        });
+                        run.hits.push((u, signal, a != b && target[first(v)] >= 0));
+                        next[x] = Some(run);
+                    }
+                }
+                for run in last.iter_mut().filter_map(Option::take) {
+                    if let Some((score, pixel, covered)) = run.choose(limits) {
+                        let key = (score, std::cmp::Reverse(run.order));
+                        if key > rank {
+                            rank = key;
+                            best = Some((pixel, run.step, run.hits.len(), covered));
+                        }
+                    }
+                }
+                std::mem::swap(&mut last, &mut next);
+            }
+        }
+        let Some((p, step, length, covered)) = best else { return Ok(None) };
+        let q = p.checked_add_signed(step).ok_or("invalid trace direction")?;
+        let xy = |i: usize| [i % w, i / w];
+        let ordinals = local_ordinals(owners, owners.len())?;
+        let local = |i| ordinals[face(i) as usize] as usize;
+        let id = local(p);
+        let mut probe = None;
+        let mut cursor = p;
+        for _ in 0..limits.probe_steps {
+            let i = first(cursor);
+            let block = [i, i + 1, i + self.width, i + self.width + 1];
+            if Self::unanimous_block(block.map(|j| self.labels[j])) == Some(face(p))
+                && Self::unanimous_block(block.map(|j| target[j])) == Some(id as i32)
+            {
+                probe = Some(xy(cursor));
+                break;
+            }
+            let Some(inner) = cursor.checked_add_signed(-step) else { break };
+            if inner >= w * h || (step.unsigned_abs() != w && inner / w != cursor / w) {
+                break;
+            }
+            cursor = inner;
+        }
+        Ok(Some(OwnerTrace {
+            pixel: xy(p), opposite: xy(q), face: id, length, covered, probe,
+            neighbor: (pixels[p] != pixels[q]).then(|| (face(q) as usize, local(q))),
+            luma: luma.map(|plane| plane[p]),
+            contrast: luma.map(|plane| plane[p].abs_diff(plane[q])),
+        }))
+    }
+
     /// Measure the frontmost owners inside a separately projected footprint.
     /// Equal counts follow the first visible face index, not the first pixel.
     pub fn owner_exposure(
@@ -2072,11 +2344,7 @@ impl FaceSamples<'_> {
         let mut visible = 0usize;
         let mut counts = vec![(0usize, usize::MAX); active.len()];
         for (i, (&hit, &face)) in target.iter().zip(self.labels).enumerate() {
-            let owner = if face < 0 {
-                None
-            } else {
-                Some(*owners.get(face as usize).ok_or("missing front owner")? as usize)
-            };
+            let owner = Self::owner_label(owners, face)?;
             if let Some(mask) = hidden.as_mut() {
                 mask[i] = u8::from(owner.is_some_and(|id| active[id] == 0));
             }
@@ -2132,10 +2400,7 @@ impl FaceSamples<'_> {
         let mut visible = vec![0usize; k];
         let mut horizontal = vec![false; n];
         for (i, &face) in self.labels.iter().enumerate() {
-            if face < 0 {
-                continue;
-            }
-            let id = *owners.get(face as usize).ok_or("missing face owner")? as usize;
+            let Some(id) = Self::owner_label(owners, face)? else { continue };
             visible[id] += 1;
             if id == subject {
                 let x = i % self.width;
@@ -5250,6 +5515,51 @@ impl FaceSamples<'_> {
         }
         Ok(())
     }
+}
+
+/// Compare square 2x visibility masks before downsampling. An empty union has
+/// no crop. Optional classes are background, shared, first only, second only.
+pub fn review_overlap(
+    side: usize, first: &[u8], second: &[u8], mut classes: Option<&mut [u8]>,
+) -> Result<Option<(f64, [usize; 4])>, String> {
+    if side == 0 || side > 8192 || side % 2 != 0 || first.len() != side * side
+        || second.len() != first.len()
+        || classes.as_ref().is_some_and(|codes| codes.len() != first.len())
+    {
+        return Err("Invalid review silhouettes".into());
+    }
+    let mut shared = 0usize;
+    let mut union = 0usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0usize, 0usize);
+    for (y, (left, right)) in first.chunks_exact(side).zip(second.chunks_exact(side)).enumerate() {
+        for (x, (&a, &b)) in left.iter().zip(right).enumerate() {
+            let code = match (a != 0, b != 0) {
+                (false, false) => 0,
+                (true, true) => { shared += 1; 1 }
+                (true, false) => 2,
+                (false, true) => 3,
+            };
+            if let Some(out) = classes.as_deref_mut() {
+                out[y * side + x] = code;
+            }
+            if code != 0 {
+                union += 1;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if union == 0 {
+        return Ok(None);
+    }
+    let size = side / 2;
+    let crop = [
+        (x0 / 2).saturating_sub(20), (y0 / 2).saturating_sub(20),
+        size.min(x1 / 2 + 21), size.min(y1 / 2 + 21),
+    ];
+    Ok(Some((shared as f64 / union as f64, crop)))
 }
 
 /// Compare approximate bounds supplied as centres and full extents.
@@ -13408,17 +13718,28 @@ pub fn resized_face_selection(
     if old.len() != new.len() || totals != [a, b] {
         return Err("Unexpected face group layout".into());
     }
+    remap_selection(prefix, a, selected, |i| {
+        groups[groups.partition_point(|g| g.0 <= i) - 1]
+    })
+}
+
+fn remap_selection(
+    prefix: usize,
+    total: usize,
+    selected: &[usize],
+    group: impl Fn(usize) -> (usize, usize, usize),
+) -> Result<Vec<usize>, String> {
     let mut seen = std::collections::BTreeSet::new();
     selected
         .iter()
         .map(|&i| {
-            if i >= a || !seen.insert(i) {
+            if i >= total || !seen.insert(i) {
                 return Err("Invalid face selection".into());
             }
             if i < prefix {
                 return Ok(i);
             }
-            let (start, out, count) = groups[groups.partition_point(|g| g.0 <= i) - 1];
+            let (start, out, count) = group(i);
             if i - start >= count {
                 return Err("Resizing would remove a selected face".into());
             }
@@ -13442,8 +13763,12 @@ pub fn resized_strip_selection(
     {
         return Err("Invalid strip dimensions".into());
     }
-    let [old, new] = totals.map(|n| vec![(n - prefix) / runs; runs]);
-    resized_face_selection(prefix, totals, &old, &new, selected)
+    // The validated totals bound both products, even for sparse selections.
+    let [old, new] = totals.map(|n| (n - prefix) / runs);
+    remap_selection(prefix, totals[0], selected, |i| {
+        let run = (i - prefix) / old;
+        (prefix + run * old, prefix + run * new, new)
+    })
 }
 
 pub(crate) fn follows_strip(a: &[usize], b: &[usize]) -> bool {
@@ -13677,6 +14002,21 @@ pub struct BevelRuns {
     edges: usize,
 }
 impl BevelRuns {
+    pub(crate) fn selected_degrees(edges: &[[usize; 2]]) -> Result<std::collections::BTreeMap<usize, usize>, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut degree = BTreeMap::new();
+        let mut unique = BTreeSet::new();
+        for &[a, b] in edges {
+            if a == b || !unique.insert((a.min(b), a.max(b))) {
+                return Err("Invalid or repeated bevel edge".into());
+            }
+            for p in [a, b] {
+                *degree.entry(p).or_insert(0usize) += 1;
+            }
+        }
+        Ok(degree)
+    }
+
     pub fn inspect(
         edges: &[[usize; 2]],
         points: &[usize],
@@ -13688,32 +14028,20 @@ impl BevelRuns {
         if edges.is_empty() == points.is_empty() {
             return Err("Expected either edges or points".into());
         }
-        let mut degree = BTreeMap::new();
-        let mut unique = BTreeSet::new();
-        for &[a, b] in edges {
-            if a == b || !unique.insert((a.min(b), a.max(b))) {
-                return Err("Invalid or repeated bevel edge".into());
-            }
-            for p in [a, b] {
-                *degree.entry(p).or_insert(0usize) += 1;
-            }
-        }
-        let mut valence = BTreeMap::new();
-        for &v in corners {
-            *valence.entry(v).or_insert(0usize) += 1;
-        }
+        let degree = Self::selected_degrees(edges)?;
+        let valence = Self::visits(corners.iter().copied());
         if points.iter().collect::<BTreeSet<_>>().len() != points.len()
             || points
                 .iter()
-                .any(|v| valence.get(v).copied().unwrap_or(0) < 3)
+                .any(|v| valence.get(v).map_or(0, |row| row.0) < 3)
         {
             return Err("Invalid vertex grid fan".into());
         }
         let mut terminals = BTreeMap::new();
         if terminal_fans {
             for (&v, &d) in &degree {
-                let n = valence.get(&v).copied().unwrap_or_default();
-                if d == 1 && (n == 4 || terminal_polygons && n > 4) {
+                let n = valence.get(&v).map_or(0, |row| row.0);
+                if Self::terminal(d, n, terminal_polygons) {
                     terminals.insert(v, n);
                 }
             }
@@ -13721,10 +14049,39 @@ impl BevelRuns {
         Ok(Self {
             degrees: degree,
             terminals,
-            fans: points.iter().map(|v| valence[v]).collect(),
+            fans: points.iter().map(|v| valence[v].0).collect(),
             edges: edges.len(),
         })
     }
+    fn terminal(degree: usize, valence: usize, polygons: bool) -> bool {
+        degree == 1 && (valence == 4 || polygons && valence > 4)
+    }
+
+    fn visits(corners: impl Iterator<Item = usize>) -> std::collections::BTreeMap<usize, (usize, usize)> {
+        let mut visits = std::collections::BTreeMap::new();
+        for (index, v) in corners.enumerate() {
+            visits.entry(v).or_insert((0, index)).0 += 1;
+        }
+        visits
+    }
+
+    /// Return full source valences and first-use order for multi-step patches.
+    /// The order is independent of both vertex IDs and edge selection order.
+    pub fn profile_order(
+        edges: &[[usize; 2]],
+        rows: &[&[usize]],
+    ) -> Result<Vec<(usize, usize, bool)>, String> {
+        let degree = Self::selected_degrees(edges)?;
+        let visits = Self::visits(rows.iter().flat_map(|row| row.iter().copied()).filter(|v| degree.contains_key(v)));
+        let mut order = Vec::new();
+        for (v, d) in degree {
+            let &(n, first) = visits.get(&v).ok_or("Unknown profile vertex")?;
+            order.push((first, (v, n, Self::terminal(d, n, true))));
+        }
+        order.sort_unstable_by_key(|e| e.0);
+        Ok(order.into_iter().map(|e| e.1).collect())
+    }
+
     pub fn maximum(&self) -> usize {
         self.degrees.values().copied().max().unwrap_or(0)
     }

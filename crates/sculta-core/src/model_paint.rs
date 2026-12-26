@@ -611,7 +611,7 @@ pub struct Transfer {
     pub new_regions: Vec<(String, u32)>,
 }
 
-fn require_ancestry(old: &Transfer, current: &[Face]) -> Result<(), String> {
+fn require_ancestry(old: &Transfer, current: &[Face], layers: &[Layer]) -> Result<(), String> {
     if old.binding.is_empty() || old.binding != old.expected {
         return Err("Stale source finish".into());
     }
@@ -624,6 +624,16 @@ fn require_ancestry(old: &Transfer, current: &[Face]) -> Result<(), String> {
         return Err("Geometry or region ownership changed. Repair the mark explicitly".into());
     }
     index_faces(&old.faces)?;
+    // A cut signature can survive a collapsed source island. Check only
+    // the original footprints, including hidden marks and their reflections.
+    let mut addressed = HashSet::<&String>::new();
+    for layer in layers {
+        addressed.extend(layer.spans.iter().map(|span| &span.face));
+        if let Some(mirror) = &layer.mirror {
+            // reflected_spans rejects mismatched counts. Bound this set by the span budget.
+            addressed.extend(mirror.targets.iter().take(layer.spans.len()));
+        }
+    }
     for (a, b) in old.faces.iter().zip(current) {
         if a.id != b.id
             || a.vertices != b.vertices
@@ -632,6 +642,9 @@ fn require_ancestry(old: &Transfer, current: &[Face]) -> Result<(), String> {
             || a.vertices.iter().any(|&v| v as usize >= old.before.len())
         {
             return Err("Directed corner ancestry changed. Repair the mark explicitly".into());
+        }
+        if addressed.contains(&a.id) {
+            outline(a).map_err(|_| format!("Invalid source UV outline on face {}", a.id))?;
         }
     }
     // Face IDs and ordered loops have already been matched above. Use
@@ -783,7 +796,7 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         return Err("At most 4096 pressure samples per finish".into());
     }
     if let Some(old) = &finish.transfer {
-        require_ancestry(old, &finish.faces)?;
+        require_ancestry(old, &finish.faces, &layers)?;
     }
     let faces = index_faces(&finish.faces)?;
     let mut passes = Vec::new();
