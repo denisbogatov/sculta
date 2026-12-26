@@ -1549,6 +1549,244 @@ impl PointFrame {
     }
 }
 
+/// A signed axis from a directed polygon edge and its row-major turn.
+pub struct EdgeTurn {
+    pub axis: Vec3,
+    pub basis: [[f64; 3]; 3],
+}
+
+impl EdgeTurn {
+    /// Verify a packed transform against a second endpoint buffer.
+    /// Recheck the incident polygons with the ordered edge used for the turn.
+    pub fn verify(
+        &self,
+        mesh: &PolyMesh,
+        ids: [usize; 2],
+        pivot_id: usize,
+        reported: Vec3,
+        degrees: f64,
+        world: bool,
+    ) -> Result<(), String> {
+        let reference = Self::measure(mesh, ids, world, degrees)?;
+        if !ids.contains(&pivot_id) {
+            return Err("pivot must be an endpoint".into());
+        }
+        let pivot = mesh.verts[pivot_id];
+        if !PointFrame::accepts_sample(pivot - reported, 2e-6)
+            || (self.axis.len() - 1.).abs() > 1e-6
+            || !PointFrame::accepts_sample(
+                self.axis - reference.axis,
+                if world { 0. } else { 1e-6 },
+            )
+        {
+            return Err("invalid signed axis or pivot".into());
+        }
+        let expected = reference.basis;
+        for (row, want) in self.basis.iter().zip(expected) {
+            if !PointFrame::accepts_sample(Vec3::from_array(*row) - Vec3::from_array(want), 1e-6) {
+                return Err("signed turn changed".into());
+            }
+        }
+        if !world {
+            let pivot = pivot.to_array().map(|n| n as f32);
+            for p in ids.map(|id| mesh.verts[id].to_array().map(|n| n as f32)) {
+                let target = packed_turn(p, self.basis.map(|r| r.map(|n| n as f32)), pivot);
+                let drift = Vec3::from_array(std::array::from_fn(|i| f64::from(target[i] - p[i])));
+                if !drift.is_finite() || drift.len() > 2e-6 {
+                    return Err("turn moves an endpoint".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Signed channel values for a coordinate-axis rotation.
+    pub fn world_controls(&self, degrees: f64) -> Result<[f64; 3], String> {
+        if self.axis.len() != 1.
+            || self
+                .axis
+                .to_array()
+                .into_iter()
+                .filter(|&n| n != 0.)
+                .count()
+                != 1
+            || !degrees.is_finite()
+        {
+            return Err("expected world axis".into());
+        }
+        Ok((self.axis * degrees).to_array())
+    }
+
+    /// Express this turn as XYZ channels applied in XZY order. Validate
+    /// every point after rounding the channels for storage.
+    pub fn controls(
+        &self,
+        points: &[Vec3],
+        pivot: Vec3,
+    ) -> Result<([f64; 3], [[f64; 3]; 3]), String> {
+        let swap = |m: [[f64; 3]; 3]| [0, 2, 1].map(|i| [0, 2, 1].map(|j| m[i][j]));
+        let m = swap(self.basis);
+        let [x, z, y] = PointFrame::xyz_angles(m).map(|d| {
+            if d.to_radians().abs() <= 1e-6 {
+                0.
+            } else {
+                -(d * 1e8).round_ties_even() / 1e8
+            }
+        });
+        let restored = swap(Vec3::euler_xyz_deg_matrix(-x, -z, -y));
+        if points.is_empty()
+            || [x, y, z] == [0.; 3]
+            || self.basis.iter().zip(restored).any(|(a, b)| {
+                !PointFrame::accepts_sample(Vec3::from_array(*a) - Vec3::from_array(b), 1e-7)
+            })
+        {
+            return Err("unrepresentable edge turn".into());
+        }
+        let frame = PointFrame::new(pivot, restored)?;
+        for &p in points {
+            let arm = p - pivot;
+            if !PointFrame::accepts_sample(
+                arm.mul_mat3(&frame.axes) - arm.mul_mat3(&self.basis),
+                1e-6,
+            ) {
+                return Err("rotation channels change target".into());
+            }
+        }
+        Ok(([x, y, z], restored))
+    }
+    /// Correct the offset of a centroid rotation in units of its new bounds.
+    /// For an evaluated intermediate, use the actual endpoint instead.
+    pub fn relative_shift(
+        points: &[Vec3],
+        id: usize,
+        basis: [[f64; 3]; 3],
+        rebuilt: Option<&[Vec3]>,
+    ) -> Result<Vec3, String> {
+        let &pivot = points.get(id).ok_or("missing pivot")?;
+        let (shift, bounds) = if let Some(rotated) = rebuilt {
+            if rotated.len() != points.len() {
+                return Err("inconsistent point count".into());
+            }
+            (
+                pivot - rotated[id],
+                crate::spatial::Envelope::measure(rotated.iter().copied())?,
+            )
+        } else {
+            let center = points.iter().fold(Vec3::ZERO, |a, &p| a + p) / (points.len() as f64);
+            let arm = pivot - center;
+            (
+                arm - arm.mul_mat3(&basis),
+                crate::spatial::Envelope::measure(
+                    points.iter().map(|&p| (p - pivot).mul_mat3(&basis)),
+                )?,
+            )
+        };
+        if bounds.shortest <= 1e-8 || !shift.is_finite() {
+            return Err("insufficient rotated extent".into());
+        }
+        let delta = shift.to_array();
+        let size = bounds.size.to_array();
+        Ok(Vec3::from_array(std::array::from_fn(|i| {
+            delta[i] / size[i]
+        })))
+    }
+    /// World mode admits a boundary but requires an exact coordinate axis.
+    /// Local mode uses the first three forward corners and needs an opposite side.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,quad_ring::EdgeTurn};
+    /// let m=make_box(2.,2.,2.,1);
+    /// let f=&m.faces[0].verts;
+    /// let a=EdgeTurn::measure(&m,[f[0],f[1]],false,20.).unwrap();
+    /// let b=EdgeTurn::measure(&m,[f[1],f[0]],false,-20.).unwrap();
+    /// assert_eq!(a.basis,b.basis);
+    /// ```
+    pub fn measure(
+        mesh: &PolyMesh,
+        [a, b]: [usize; 2],
+        world: bool,
+        degrees: f64,
+    ) -> Result<Self, String> {
+        use crate::mesh::edge_key;
+        if a == b || a >= mesh.verts.len() || b >= mesh.verts.len() {
+            return Err("invalid edge endpoints".into());
+        }
+        let adjacency = mesh.build_adjacency();
+        let sides = adjacency
+            .edge_faces
+            .get(&edge_key(a, b))
+            .ok_or("missing polygon edge")?;
+        let edge = mesh.verts[b] - mesh.verts[a];
+        let length = edge.len();
+        if !length.is_finite() || length == 0. {
+            return Err("invalid edge length".into());
+        }
+        let axis = if world {
+            if edge.to_array().into_iter().filter(|&v| v != 0.).count() != 1 {
+                return Err("expected one world axis".into());
+            }
+            Vec3::from_array(
+                edge.to_array()
+                    .map(|n| if n == 0. { 0. } else { n.signum() }),
+            )
+        } else {
+            if length < 1e-10
+                || sides.len() != 2
+                || sides[0] == sides[1]
+                || adjacency.directed_counts.get(&(a, b)) != Some(&1)
+                || adjacency.directed_counts.get(&(b, a)) != Some(&1)
+            {
+                return Err("expected two opposite directed sides".into());
+            }
+            let mut third = None;
+            for &i in sides {
+                let face = &mesh.faces[i].verts;
+                if face.len() < 3
+                    || face.iter().copied().collect::<HashSet<_>>().len() != face.len()
+                    || face.iter().any(|&v| v >= mesh.verts.len())
+                {
+                    return Err("invalid incident polygon".into());
+                }
+                let start = face
+                    .iter()
+                    .position(|&id| id == a)
+                    .ok_or("missing endpoint")?;
+                if face[(start + 1) % face.len()] == b {
+                    third = Some(face[(start + 2) % face.len()])
+                }
+            }
+            let mut support = PolyMesh::new();
+            support.verts = vec![
+                mesh.verts[a],
+                mesh.verts[b],
+                mesh.verts[third.ok_or("missing tangent")?],
+            ];
+            support.add_face(vec![0, 1, 2], 0, None);
+            let tangent = crate::spatial::FaceAnchor::measure(&support, 0, 1e-10)?
+                .basis
+                .map(|r| r[0]);
+            let axis = edge / length;
+            if !PointFrame::accepts_sample(axis - Vec3::from_array(tangent), 1e-12) {
+                return Err("unstable tangent".into());
+            }
+            axis
+        };
+        let (basis, _) = PointFrame::axis_turn(axis, degrees)?;
+        if !PointFrame::accepts_sample(axis.mul_mat3(&basis) - axis, 1e-12) {
+            return Err("unstable edge rotation".into());
+        }
+        Ok(Self { axis, basis })
+    }
+}
+
+fn packed_turn(p: [f32; 3], basis: [[f32; 3]; 3], pivot: [f32; 3]) -> [f32; 3] {
+    let [x, y, z] = std::array::from_fn(|k| p[k] - pivot[k]);
+    std::array::from_fn(|k| {
+        let [a, b, c] = basis[k];
+        pivot[k] + (a * x + b * y + c * z)
+    })
+}
+
 /// A world-space change for ordered, pivot-relative single-precision positions.
 /// Translation weights can differ by axis, e.g. for a reflected move.
 pub enum PackedMotion<'a> {
@@ -1656,11 +1894,7 @@ pub fn verify_packed_motion(
         }
         PackedMotion::Whole { basis, pivot } => {
             for p in &mut target {
-                let [x, y, z] = std::array::from_fn(|k| p[k] - pivot[k]);
-                *p = std::array::from_fn(|k| {
-                    let [a, b, c] = basis[k];
-                    pivot[k] + (a * x + b * y + c * z)
-                });
+                *p = packed_turn(*p, basis, pivot);
             }
         }
     }
@@ -1712,13 +1946,17 @@ impl PointFrame {
         let columns = [Vec3::X, Vec3::Y, Vec3::Z]
             .map(|v| crate::primitives::rodrigues(v, unit, degrees.to_radians()).to_array());
         let m: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| columns[j][i]));
+        Ok((m, Self::xyz_angles(m)))
+    }
+
+    fn xyz_angles(m: [[f64; 3]; 3]) -> [f64; 3] {
         let cy = m[0][0].hypot(m[1][0]);
         let (x, z) = if cy > 1e-10 {
             (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
         } else {
             (0., (-m[0][1]).atan2(m[1][1]))
         };
-        Ok((m, [x, (-m[2][0]).atan2(cy), z].map(f64::to_degrees)))
+        [x, (-m[2][0]).atan2(cy), z].map(f64::to_degrees)
     }
 }
 
