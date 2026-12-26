@@ -3165,6 +3165,93 @@ pub fn quad_fold(
 #[derive(Clone, Copy)]
 pub struct PackingError(BoundaryPoint);
 
+/// Validate two corresponding, equally wound loops against one analytic
+/// plane. With a sliding side the result must be strictly convex and its
+/// endpoints stay on their original rays. Otherwise allow simple concavity.
+/// The caller supplies aligned corners and checks identities of fixed points.
+pub fn planar_revision(
+    plane: &crate::AnalyticSurface,
+    normal: BoundaryPoint,
+    count: usize,
+    pair: impl Fn(usize) -> [BoundaryPoint; 2],
+    sliding: Option<usize>,
+    tolerance: f64,
+) -> bool {
+    if !matches!(plane, crate::AnalyticSurface::Plane { .. })
+        || !(3..=256).contains(&count)
+        || sliding.is_some_and(|k| k >= count)
+        || !normal.is_finite()
+        || !tolerance.is_finite()
+        || tolerance < 0.
+    {
+        return false;
+    }
+    let [base, anchor] = pair(0);
+    let at = |i: usize| pair(i % count)[1];
+    let mut radius = 0_f64;
+    for i in 0..count {
+        let [a, b] = pair(i);
+        if ![a, b]
+            .iter()
+            .all(|&p| p.is_finite() && plane.signed_distance(p).abs() <= tolerance)
+        {
+            return false;
+        }
+        radius = radius.max((a - base).len());
+        let slack = tolerance.min(2. * f64::from(f32::EPSILON) * a.len().max(b.len()));
+        if (b - a).dot(normal).abs() > slack {
+            return false;
+        }
+        if let Some(first) = sliding {
+            let neighbor = if i == first {
+                (i + count - 1) % count
+            } else if i == (first + 1) % count {
+                (i + 1) % count
+            } else {
+                continue;
+            };
+            let origin = pair(neighbor)[0];
+            let (u, v) = (a - origin, b - origin);
+            if u.dot(v) <= 0. || u.cross(v).len() > slack * (u.len() + v.len()) {
+                return false;
+            }
+        }
+    }
+    let floor = radius * radius * 1e-12;
+    let turn = |u: BoundaryPoint, v: BoundaryPoint| u.cross(v).dot(normal);
+    if sliding.is_some() {
+        return (0..count).all(|i| {
+            let side = at(i + 1) - at(i);
+            (2..count).all(|j| turn(side, at(i + j) - at(i)) > floor)
+        });
+    }
+    let area: f64 = (1..count - 1)
+        .map(|i| turn(at(i) - anchor, at(i + 1) - anchor))
+        .sum();
+    if area <= floor {
+        return false;
+    }
+    // Either edge can supply a separating axis. Include the longitudinal
+    // projections to distinguish disjoint collinear edges from overlap.
+    let apart = |i, j| {
+        let (p, q) = (at(i), at(i + 1));
+        let axis = q - p;
+        let other = [at(j), at(j + 1)];
+        let distances = other.map(|r| turn(axis, r - p));
+        distances.iter().all(|&d| d > floor)
+            || distances.iter().all(|&d| d < -floor)
+            || other.iter().all(|&r| axis.dot(r - p) < -floor)
+            || other.iter().all(|&r| axis.dot(r - q) > floor)
+    };
+    (0..count).all(|i| {
+        let incoming = at(i) - at(i + count - 1);
+        let outgoing = at(i + 1) - at(i);
+        outgoing.len_sq() > floor
+            && (turn(incoming, outgoing).abs() > floor || incoming.dot(outgoing) > 0.)
+            && (i + 2..count).all(|j| i == 0 && j == count - 1 || apart(i, j) || apart(j, i))
+    })
+}
+
 impl PackingError {
     pub fn between(a: BoundaryPoint, b: BoundaryPoint) -> Self {
         let scale = a.to_array().map(f64::abs);
@@ -7619,6 +7706,30 @@ impl TrimmedSides {
         strips: &[usize],
         selected: &[[usize; 5]],
     ) -> Result<Vec<(usize, [Option<usize>; 4])>, String> {
+        self.wall_rows(rows, strips, selected, |_, _, _, _| Ok(()))
+    }
+
+    /// Build the directed patch index while assigning support pairs.
+    pub fn indexed_walls(
+        &self,
+        rows: &[&[usize]],
+        strips: &[usize],
+        selected: &[[usize; 5]],
+    ) -> Result<(WallFans, Vec<(usize, [Option<usize>; 4])>), String> {
+        let mut fans = WallFans::default();
+        let walls = self.wall_rows(rows, strips, selected, |face, q, ends, start| {
+            fans.add(face, q, ends, start)
+        })?;
+        Ok((fans, walls))
+    }
+
+    fn wall_rows(
+        &self,
+        rows: &[&[usize]],
+        strips: &[usize],
+        selected: &[[usize; 5]],
+        mut visit: impl FnMut(usize, &[usize], [usize; 2], usize) -> Result<(), String>,
+    ) -> Result<Vec<(usize, [Option<usize>; 4])>, String> {
         use crate::mesh::edge_key;
         let mut remaining = std::collections::HashMap::new();
         for (index, &[a, b, i, j, _]) in selected.iter().enumerate() {
@@ -7631,11 +7742,12 @@ impl TrimmedSides {
         let mut result = Vec::with_capacity(strips.len());
         for &face in strips {
             let q = *rows.get(face).ok_or("Missing bevel wall")?;
-            let [i, j, ..] = self
+            let [i, j, a, b, start] = self
                 .wall_pair(q, |u, v| remaining.contains_key(&edge_key(u, v)))
                 .ok_or("Cannot identify bevel strip parents")?;
             let index = remaining.remove(&edge_key(i, j)).ok_or("Repeated bevel wall")?;
             let sides = std::array::from_fn(|k| self.rim.get(&(q[(k + 3) % 4], q[k])).copied());
+            visit(face, q, [a, b], start)?;
             result.push((index, sides));
         }
         if !remaining.is_empty() {
@@ -7652,5 +7764,126 @@ impl TrimmedSides {
         let j = *self.rim.get(&(r, s))?;
         let &(a, b) = self.shared.get(&(i, j))?;
         Some([a, b, i, j])
+    }
+}
+
+/// Find a single vertex common to all incident rings or edge pairs.
+/// Ambiguity is determined by topology, independently of chart values.
+pub fn shared_vertex<'a>(mut rings: impl Iterator<Item = &'a [usize]> + Clone) -> Option<usize> {
+    let first = rings.next()?;
+    let mut candidates = first
+        .iter()
+        .filter(|v| rings.clone().all(|ring| ring.contains(v)));
+    let id = *candidates.next()?;
+    candidates.next().is_none().then_some(id)
+}
+
+/// Directed ends of one-step bevel walls, indexed in the order a corner
+/// polygon must visit them. Source vertex numbers and wall face numbers
+/// are distinct namespaces.
+#[derive(Default)]
+pub struct WallFans {
+    ends: std::collections::HashMap<(usize, usize), (usize, [usize; 2])>,
+    degrees: std::collections::HashMap<usize, usize>,
+    edges: std::collections::HashSet<(usize, usize)>,
+    centers: std::collections::HashSet<usize>,
+}
+
+pub struct WallJunction {
+    pub center: usize,
+    /// Wall and opposite source vertex for each outgoing polygon side.
+    pub walls: Vec<usize>,
+    pub spokes: Vec<usize>,
+    ring: Vec<usize>,
+}
+
+impl WallJunction {
+    /// Resolve corner indices only when both incident walls have the
+    /// same directed donor. A split chart needs separate sampling.
+    pub fn direct(&self, source: impl Fn(usize, usize) -> Option<usize>) -> Option<Vec<usize>> {
+        let n = self.ring.len();
+        if self.walls.len() != n {
+            return None;
+        }
+        self.ring
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| {
+                let left = source(self.walls[(k + n - 1) % n], v)?;
+                let right = source(self.walls[k], v)?;
+                (left == right).then_some(left)
+            })
+            .collect()
+    }
+}
+
+impl WallFans {
+    /// Index the two edges transverse to the supported side at `start`.
+    pub fn add(
+        &mut self,
+        wall: usize,
+        row: &[usize],
+        [a, b]: [usize; 2],
+        start: usize,
+    ) -> Result<(), String> {
+        let &[p, q, r, s] = row else {
+            return Err("Expected a quad strip".into());
+        };
+        if a == b || start >= 4 || p == r || q == s || sides(row).any(|(x, y)| x == y) {
+            return Err("Invalid bevel wall".into());
+        }
+        let ends = [start + 1, start + 3].map(|k| (row[(k + 1) % 4], row[k % 4]));
+        if ends.iter().any(|e| self.ends.contains_key(e))
+            || !self.edges.insert(crate::mesh::edge_key(a, b))
+        {
+            return Err("Repeated bevel strip boundary".into());
+        }
+        for e in ends {
+            self.ends.insert(e, (wall, [a, b]));
+        }
+        for v in [a, b] {
+            *self.degrees.entry(v).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    pub fn at(&self, from: usize, to: usize) -> Option<(usize, [usize; 2])> {
+        self.ends.get(&(from, to)).copied()
+    }
+
+    /// A valid patch consumes the entire selected fan of one vertex.
+    /// A rejected query does not consume any part of that fan.
+    pub fn junction(&mut self, row: &[usize]) -> Result<WallJunction, String> {
+        if row.len() < 3 {
+            return Err("Incomplete bevel corner boundary".into());
+        }
+        let links = sides(row)
+            .map(|(x, y)| self.at(x, y).ok_or("Incomplete bevel corner boundary"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let center = shared_vertex(links.iter().map(|(_, pair)| pair.as_slice()))
+            .ok_or("Ambiguous bevel corner vertex")?;
+        if self.degrees.get(&center) != Some(&row.len()) {
+            return Err("Corner does not cover the inspected fan".into());
+        }
+        let mut neighbors = std::collections::HashSet::new();
+        let mut walls = Vec::with_capacity(row.len());
+        let mut spokes = Vec::with_capacity(row.len());
+        for (face, [a, b]) in links {
+            let neighbor = if a == center { b } else { a };
+            if !neighbors.insert(neighbor) {
+                return Err("Repeated bevel corner spoke".into());
+            }
+            walls.push(face);
+            spokes.push(neighbor);
+        }
+        if !self.centers.insert(center) {
+            return Err("Repeated bevel corner vertex".into());
+        }
+        Ok(WallJunction {
+            center,
+            walls,
+            spokes,
+            ring: row.to_vec(),
+        })
     }
 }

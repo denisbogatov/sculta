@@ -4777,6 +4777,92 @@ impl WitnessMap {
     }
 }
 
+impl FaceSamples<'_> {
+    /// Count right and down winner transitions at 2x resolution. The upper
+    /// or left sample owns the comparison, including across a mask boundary.
+    pub fn fold_lengths(
+        &self, mask: &[u8], owners: &[u32], hinges: &[[i32; 3]],
+    ) -> Result<[f64; 4], String> {
+        if self.samples_per_pixel != 2 || self.width == 0 || self.height == 0
+            || self.width % 2 != 0 || self.height % 2 != 0
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || mask.len() != self.labels.len() / 4
+            || self.labels.iter().any(|&i| i >= 0 && i as usize >= owners.len())
+        {
+            return Err("Invalid fold grid".into());
+        }
+        let mut turns = std::collections::HashMap::new();
+        for &[a, b, inward] in hinges {
+            if a < 0 || a >= b || b as usize >= owners.len() || !matches!(inward, 0 | 1) {
+                return Err("Invalid fold labels".into());
+            }
+            turns.insert((a, b), if inward == 1 { 0 } else { 1 });
+        }
+        let mut lengths = [0.; 4];
+        let mut count = |a: i32, b: i32| {
+            if a == b {
+                return;
+            }
+            let pair = (a.min(b), a.max(b));
+            let kind = if pair.0 < 0 {
+                2
+            } else if owners[a as usize] != owners[b as usize] {
+                3
+            } else if let Some(&kind) = turns.get(&pair) {
+                kind
+            } else {
+                return;
+            };
+            lengths[kind] += 0.5;
+        };
+        for (i, &a) in self.labels.iter().enumerate() {
+            let (x, y) = (i % self.width, i / self.width);
+            if mask[(y / 2) * (self.width / 2) + x / 2] == 0 {
+                continue;
+            }
+            if x + 1 < self.width {
+                count(a, self.labels[i + 1]);
+            }
+            if y + 1 < self.height {
+                count(a, self.labels[i + self.width]);
+            }
+        }
+        Ok(lengths)
+    }
+}
+
+/// Compare corresponding raster pixels. A localized comparison measures
+/// changes within either footprint. A full comparison includes changes in
+/// shading outside the silhouette and reports silhouette motion separately.
+pub fn review_delta(
+    left: &[u8], right: &[u8], channels: usize, masks: Option<(&[u8], &[u8])>, scoped: bool,
+) -> Result<[u32; 3], String> {
+    if !matches!(channels, 3 | 4) || left.len() != right.len() || left.len() % channels != 0 {
+        return Err("Invalid review raster".into());
+    }
+    let n = left.len() / channels;
+    if n == 0 || n > u32::MAX as usize || (scoped && masks.is_none())
+        || masks.is_some_and(|(a, b)| a.len() != n || b.len() != n)
+    {
+        return Err("Invalid review masks".into());
+    }
+    let mut changed = 0;
+    let mut footprint = 0;
+    let mut silhouette = 0;
+    for (i, (a, b)) in left.chunks_exact(channels).zip(right.chunks_exact(channels)).enumerate() {
+        if let Some((ma, mb)) = masks {
+            let (before, after) = (ma[i] != 0, mb[i] != 0);
+            silhouette += u32::from(before != after);
+            if scoped && !(before || after) {
+                continue;
+            }
+        }
+        footprint += 1;
+        changed += u32::from(a.iter().zip(b).any(|(&x, &y)| x.abs_diff(y) > 8));
+    }
+    Ok([changed, footprint, silhouette])
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -12971,6 +13057,121 @@ pub fn resized_strip_selection(
     resized_face_selection(prefix, totals, &old, &new, selected)
 }
 
+fn follows_strip(a: &[usize], b: &[usize]) -> bool {
+    a.len() == 4 && b.len() == 4 && [a[1], a[2]] == [b[0], b[3]]
+}
+
+struct ProfileRails {
+    interior: std::collections::HashSet<usize>,
+    spans: Vec<([usize; 2], [[f32; 3]; 4])>,
+    segments: usize,
+}
+
+impl ProfileRails {
+    fn trace(mesh: &PolyMesh, prefix: usize, maximum: usize) -> Option<Self> {
+        let mut rim = std::collections::HashMap::new();
+        for (face, polygon) in mesh.faces.get(..prefix)?.iter().enumerate() {
+            for (a, b) in crate::boundary::sides(&polygon.verts) {
+                if rim.insert((b, a), face).is_some() {
+                    return None;
+                }
+            }
+        }
+        let mut interior = std::collections::HashSet::new();
+        let mut spans = Vec::new();
+        let mut segments = None;
+        let mut current = None;
+        for (index, polygon) in mesh.faces.iter().enumerate().skip(prefix) {
+            let &[a, b, c, d] = polygon.verts.as_slice() else {
+                return None;
+            };
+            let pair = [*rim.get(&(a, b))?, *rim.get(&(c, d))?];
+            let (start, owners) = *current.get_or_insert((index, pair));
+            if owners != pair || pair[0] == pair[1] {
+                return None;
+            }
+            if !rim.contains_key(&(b, c)) {
+                let next = &mesh.faces.get(index + 1)?.verts;
+                if !follows_strip(&polygon.verts, next)
+                    || !interior.insert(b)
+                    || !interior.insert(c)
+                {
+                    return None;
+                }
+                continue;
+            }
+            let size = index + 1 - start;
+            if !(2..=maximum).contains(&size) || *segments.get_or_insert(size) != size {
+                return None;
+            }
+            let first = &mesh.faces[start].verts;
+            let ids = [first[0], first[3], b, c];
+            if ids.iter().any(|&v| v >= mesh.verts.len()) {
+                return None;
+            }
+            spans.push((pair, ids.map(|id| mesh.verts[id].to_f32_array())));
+            current = None;
+        }
+        Some(Self {
+            interior,
+            spans,
+            segments: segments?,
+        })
+    }
+}
+
+/// Match independently indexed strip profiles by their ordered terminal
+/// faces and packed endpoints. Return the number of runs on each base face.
+pub fn revised_strip_rails(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    prefix: usize,
+    maximum: usize,
+    tolerance: f64,
+) -> Option<Vec<usize>> {
+    let old = ProfileRails::trace(source, prefix, maximum)?;
+    let new = ProfileRails::trace(target, prefix, maximum)?;
+    if old.spans != new.spans || !tolerance.is_finite() || tolerance < 0. {
+        return None;
+    }
+    let mut usage = vec![0; prefix];
+    for (ends, _) in old.spans {
+        for id in ends {
+            usage[id] += 1;
+        }
+    }
+    for (i, &runs) in usage.iter().enumerate() {
+        let a = &source.faces[i];
+        let b = &target.faces[i];
+        if a.verts.iter().any(|&v| v >= source.verts.len())
+            || b.verts.iter().any(|&v| v >= target.verts.len())
+            || a.verts.len() + runs * new.segments != b.verts.len() + runs * old.segments
+        {
+            return None;
+        }
+        let before = a.verts.iter().filter(|v| !old.interior.contains(v));
+        let after = b.verts.iter().filter(|v| !new.interior.contains(v));
+        if !before
+            .map(|&v| source.verts[v].to_f32_array())
+            .eq(after.map(|&v| target.verts[v].to_f32_array()))
+        {
+            return None;
+        }
+        if runs > 0 {
+            let plane = source.surfaces.get(a.surface?.id as usize)?;
+            if !matches!(plane, crate::AnalyticSurface::Plane { .. })
+                || !b
+                    .verts
+                    .iter()
+                    .all(|&v| plane.signed_distance(target.verts[v]).abs() <= tolerance)
+            {
+                return None;
+            }
+        }
+    }
+    Some(usage)
+}
+
 /// Validate ordered quad runs appended after the retained faces. Both
 /// rails must remain attached to the same terminal faces, in order.
 pub fn revised_strip_caps(
@@ -13035,7 +13236,7 @@ pub fn revised_strip_caps(
             if chain.iter().any(|q| q.len() != 4)
                 || chain
                     .windows(2)
-                    .any(|p| p[0][1] != p[1][0] || p[0][2] != p[1][3])
+                    .any(|p| !follows_strip(p[0], p[1]))
             {
                 return Err("Unexpected bevel strip order".into());
             }
@@ -15210,6 +15411,29 @@ impl SampleFrame {
         MotionProfile::rounded(radius * factor, 3).map(Some)
     }
 
+    /// Match an earlier frame by centre proximity and relative field of view.
+    /// The optional crop is present only when the current view must be reduced.
+    pub fn revisit(
+        current: [f64; 4],
+        previous: [f64; 4],
+        fraction: f64,
+        maximum: f64,
+        padding: f64,
+    ) -> Result<(bool, bool, bool, Option<f64>), String> {
+        let near = Self::within_span(current, previous, fraction)?;
+        let limit = maximum * previous[3];
+        let crop = padding * previous[3];
+        if ![limit, crop].into_iter().all(|v| v.is_finite() && v >= 0.) {
+            return Err("invalid revisit scale".into());
+        }
+        Ok((
+            near,
+            near && current[3] <= limit,
+            current[3] > previous[3],
+            (crop < current[3]).then_some(crop),
+        ))
+    }
+
     /// Keep the ordinary witness norm for relative focus comparisons.
     pub fn within_span(
         a: [f64; 4],
@@ -16067,6 +16291,27 @@ pub fn box_pulse(
         return Err("expected four active pulse corners".into());
     }
     Ok(out)
+}
+
+/// Apply scale and offset in order, then round before testing the ceiling.
+/// None denotes the ceiling itself, including equality.
+pub fn measured_step(
+    value: f64,
+    scale: f64,
+    offset: f64,
+    places: usize,
+    ceiling: Option<f64>,
+) -> Result<Option<f64>, String> {
+    let result = MotionProfile::rounded(value * scale + offset, places)?;
+    if let Some(cap) = ceiling {
+        if !cap.is_finite() {
+            return Err("invalid step ceiling".into());
+        }
+        if result >= cap {
+            return Ok(None);
+        }
+    }
+    Ok(Some(result))
 }
 
 /// Separable scaling about a common pivot with opposite fractional changes on two axes.
