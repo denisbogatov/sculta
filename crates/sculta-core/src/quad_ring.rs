@@ -1513,6 +1513,10 @@ pub struct PointFrame {
 
 impl PointFrame {
     pub fn new(origin: Vec3, axes: [[f64; 3]; 3]) -> Result<Self, String> {
+        Self::checked(origin, axes, 1e-6)
+    }
+
+    fn checked(origin: Vec3, axes: [[f64; 3]; 3], tolerance: f64) -> Result<Self, String> {
         if !origin.is_finite() {
             return Err("invalid placement origin".into());
         }
@@ -1520,7 +1524,7 @@ impl PointFrame {
         for (i, &axis) in inverse.iter().enumerate() {
             for (j, &other) in inverse.iter().enumerate() {
                 let dot = Vec3::from_array(axis).dot(Vec3::from_array(other));
-                if !dot.is_finite() || (dot - if i == j { 1. } else { 0. }).abs() > 1e-6 {
+                if !dot.is_finite() || (dot - if i == j { 1. } else { 0. }).abs() > tolerance {
                     return Err("expected orthonormal placement axes".into());
                 }
             }
@@ -1543,6 +1547,156 @@ impl PointFrame {
     pub fn placed_point(&self, p: Vec3) -> Vec3 {
         p.mul_mat3(&self.axes) + self.origin
     }
+}
+
+impl PointFrame {
+    /// Apply the linear frame about its origin without translating the pivot.
+    pub fn turn_offsets(&self, points: &[Vec3]) -> Result<Vec<Vec3>, String> {
+        points
+            .iter()
+            .map(|&v| {
+                let relative = v - self.origin;
+                let delta = relative.mul_mat3(&self.axes) - relative;
+                if !delta.is_finite() {
+                    return Err("nonfinite point displacement".into());
+                }
+                Ok(delta)
+            })
+            .collect()
+    }
+}
+
+/// Check the entire result of a sparse edit, including unselected points.
+/// One offset applies to every selected point, or supply one per index.
+pub fn verify_displacements(
+    before: &[Vec3],
+    after: &[Vec3],
+    ids: &[usize],
+    offsets: &[Vec3],
+    epsilon: f64,
+) -> Result<(), String> {
+    if ids.is_empty()
+        || before.len() != after.len()
+        || (offsets.len() != 1 && offsets.len() != ids.len())
+        || !epsilon.is_finite()
+        || epsilon < 0.
+    {
+        return Err("invalid displacement samples".into());
+    }
+    let mut expected = before.to_vec();
+    let mut seen = vec![false; before.len()];
+    for (i, &id) in ids.iter().enumerate() {
+        if id >= before.len() || seen[id] {
+            return Err("invalid or duplicate point index".into());
+        }
+        seen[id] = true;
+        expected[id] = before[id] + offsets[if offsets.len() == 1 { 0 } else { i }];
+    }
+    if expected
+        .iter()
+        .zip(after)
+        .any(|(&p, &q)| !PointFrame::accepts_sample(p - q, epsilon))
+    {
+        return Err("point outside requested displacement".into());
+    }
+    Ok(())
+}
+
+/// Compare transformed samples in their original order. A normal uses only
+/// the linear part of a frame, regardless of the location of the pivot.
+impl PointFrame {
+    fn accepts_sample(error: Vec3, epsilon: f64) -> bool {
+        error.is_finite() && error.to_array().iter().all(|v| v.abs() <= epsilon)
+    }
+    pub fn check_directions(
+        &self,
+        before: &[Vec3],
+        after: &[Vec3],
+        epsilon: f64,
+    ) -> Result<(), String> {
+        if before.len() != after.len() || !epsilon.is_finite() || epsilon < 0. {
+            return Err("invalid direction comparison".into());
+        }
+        for (&v, &expected) in before.iter().zip(after) {
+            let err = v.mul_mat3(&self.axes) - expected;
+            if !Self::accepts_sample(err, epsilon) {
+                return Err("direction differs from rotation".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a complete rigid turn before carrying explicitly assigned normals.
+    ///
+    /// ```
+    /// use sculta_core::{quad_ring::PointFrame,math::Vec3};
+    /// let r=PointFrame::new(Vec3::Y,Vec3::euler_xyz_deg_matrix(0.,0.,90.)).unwrap();
+    /// let normals=r.rigid_normals(&[Vec3::X+Vec3::Y],&[Vec3::Y*2.],&[Vec3::X],1e-6).unwrap();
+    /// assert!((normals[0]-Vec3::Y).len()<1e-6);
+    /// ```
+    pub fn rigid_normals(
+        &self,
+        before: &[Vec3],
+        after: &[Vec3],
+        normals: &[Vec3],
+        epsilon: f64,
+    ) -> Result<Vec<Vec3>, String> {
+        if before.is_empty() || before.len() != after.len() || !epsilon.is_finite() || epsilon < 0.
+        {
+            return Err("invalid rigid samples".into());
+        }
+        for (&v, &expected) in before.iter().zip(after) {
+            let err = self.placed_point(v - self.origin) - expected;
+            if !Self::accepts_sample(err, epsilon) {
+                return Err("position differs from requested pivot or rotation".into());
+            }
+        }
+        normals
+            .iter()
+            .map(|&v| {
+                if !v.is_finite() || (v.len() - 1.).abs() > epsilon {
+                    return Err("expected unit corner normals".into());
+                }
+                Ok(v.mul_mat3(&self.axes))
+            })
+            .collect()
+    }
+}
+
+/// Displacements for a positive scale about a placed pivot. Axis vectors are
+/// expressed in world space. A missing pivot uses the selected box center.
+/// The input can be flat or entirely on one side of the pivot.
+///
+/// ```
+/// use sculta_core::{quad_ring::scale_displacements,math::Vec3};
+/// let axes=[Vec3::Y,-Vec3::X,Vec3::Z];
+/// let points=[Vec3::X,Vec3::Y];
+/// let moves=scale_displacements(&points,Some(Vec3::ZERO),axes,Vec3::new(2.,1.,1.)).unwrap();
+/// assert_eq!(moves,[Vec3::ZERO,Vec3::Y]);
+/// ```
+pub fn scale_displacements(
+    points: &[Vec3],
+    pivot: Option<Vec3>,
+    axes: [Vec3; 3],
+    factors: Vec3,
+) -> Result<Vec<Vec3>, String> {
+    let center = crate::spatial::Envelope::measure(points.iter().copied())?.center;
+    if axes[0].cross(axes[1]).dot(axes[2]) <= 0. {
+        return Err("expected right-handed scale axes".into());
+    }
+    let columns = std::array::from_fn(|i| std::array::from_fn(|j| axes[j].to_array()[i]));
+    let frame = PointFrame::checked(pivot.unwrap_or(center), columns, 2e-6)?;
+    let mut local = PolyMesh::new();
+    local.verts = points.iter().map(|&p| frame.local_point(p)).collect();
+    if !factors.is_finite() || factors.to_array().iter().any(|&v| v <= 0.) {
+        return Err("expected positive finite scale factors".into());
+    }
+    local.scale(factors);
+    points
+        .iter()
+        .zip(&local.verts)
+        .map(|(&p, &v)| Ok(frame.placed_path(Vec3::ZERO, v - frame.local_point(p))?[1]))
+        .collect()
 }
 
 /// Preview indexed translations in a placed mesh, returning the corresponding
