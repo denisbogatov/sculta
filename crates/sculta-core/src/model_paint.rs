@@ -330,6 +330,8 @@ fn project_spans(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
+    #[serde(default)]
+    pub hidden: bool,
     pub id: String,
     pub spans: Vec<Span>,
     #[serde(default)]
@@ -436,8 +438,16 @@ pub enum Field {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tip {
+    Split,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Brush {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip: Option<Tip>,
     /// Stamp spacing scale relative to the selected brush profile.
     pub spacing: f64,
     pub dry: f64,
@@ -454,7 +464,7 @@ pub struct Finish {
     pub resolution: Option<u32>,
     pub faces: Vec<Face>,
     pub palette: HashMap<String, [f64; 3]>,
-    pub layers: Vec<Layer>,
+    pub layers: Vec<LayerEntry>,
     pub points: Option<Vec<[f64; 3]>>,
     pub transfer: Option<Transfer>,
 }
@@ -537,14 +547,79 @@ pub struct Pass {
     pub spans: Vec<Projection>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum LayerEntry {
+    Layer(Box<Layer>),
+    Group(LayerGroup),
+}
+
+/// One level of ordered strokes. The multiplier acts on individual marks
+/// before compositing, leaving explicit face coverage independent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerGroup {
+    pub group: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default = "full")]
+    pub strength: f64,
+    pub members: Vec<Layer>,
+}
+
+fn claim_id(ids: &mut HashSet<String>, id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || !ids.insert(id.to_owned())
+    {
+        return Err("Expected unique lowercase layer and group identifiers".into());
+    }
+    Ok(())
+}
+
+fn ordered_layers(entries: Vec<LayerEntry>) -> Result<Vec<Layer>, String> {
+    let mut ids = HashSet::new();
+    let mut layers = Vec::new();
+    for entry in entries {
+        match entry {
+            LayerEntry::Layer(layer) => layers.push(*layer),
+            LayerEntry::Group(group) => {
+                claim_id(&mut ids, &group.group)?;
+                if group.members.is_empty() || !unit(group.strength) {
+                    return Err("Supply group members and strength in 0..1".into());
+                }
+                for mut layer in group.members {
+                    if !unit(layer.opacity) {
+                        return Err("Invalid group member opacity".into());
+                    }
+                    layer.opacity *= group.strength;
+                    layer.hidden |= group.hidden;
+                    layers.push(layer);
+                }
+            }
+        }
+        if layers.len() > 128 {
+            return Err("At most 128 layers including hidden group members".into());
+        }
+    }
+    for layer in &layers {
+        claim_id(&mut ids, &layer.id)?;
+    }
+    Ok(layers)
+}
+
 /// Resolve all dependencies before returning any passes. Layer order is paint order.
 pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
     if finish.binding.is_empty() || finish.binding != finish.expected {
         return Err("Stale paint binding".into());
     }
+    let layers = ordered_layers(finish.layers)?;
     let mut total_spans = 0;
     let mut total_samples = 0;
-    for layer in &finish.layers {
+    for layer in &layers {
         let copies = if layer.mirror.as_ref().is_some_and(|m| m.linked) {
             2
         } else {
@@ -560,7 +635,7 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
                 .sum::<usize>();
     }
     if !(1..=65536).contains(&finish.faces.len())
-        || !(1..=128).contains(&finish.layers.len())
+        || !(1..=128).contains(&layers.len())
         || total_spans > 128
     {
         return Err("Expected 1..65536 faces and up to 128 total spans".into());
@@ -572,19 +647,8 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         require_ancestry(old, &finish.faces)?;
     }
     let faces = index_faces(&finish.faces)?;
-    let mut ids = HashSet::new();
     let mut passes = Vec::new();
-    for layer in finish.layers {
-        if layer.id.is_empty()
-            || layer.id.len() > 64
-            || !layer
-                .id
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || !ids.insert(layer.id.clone())
-        {
-            return Err("Expected unique lowercase layer identifiers".into());
-        }
+    for layer in layers {
         let ink = *finish
             .palette
             .get(&layer.pigment)
@@ -665,6 +729,10 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             } else {
                 spans = other;
             }
+        }
+        // Visibility must never bypass surface permissions or stale-address checks.
+        if layer.hidden {
+            continue;
         }
         passes.push(Pass {
             fill,
@@ -908,4 +976,123 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     }
     spans.push(current);
     Ok(spans)
+}
+
+/// A single texel from a verified GPU preview. Coordinates are top-left,
+/// while directed surface addresses use bottom-left UVs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Readback {
+    pub binding: String,
+    pub expected: String,
+    pub points: Vec<[f64; 3]>,
+    pub faces: Vec<Face>,
+    pub face: String,
+    pub pixel: [u32; 2],
+    pub size: u32,
+    /// Row-major RGBA8 bytes encoded as hex. The alpha preview is grayscale.
+    pub color: String,
+    pub coverage: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Swatch {
+    pub rgba8: [u8; 4],
+    pub linear: [f32; 4],
+    pub address: Span,
+}
+
+pub fn sample(input: Readback) -> Result<Swatch, String> {
+    let [x, y] = input.pixel;
+    let size = input.size;
+    if size > 16384 || x >= size || y >= size {
+        return Err("Select a texel inside the baked atlas".into());
+    }
+    let center = |i| (f64::from(i) + 0.5) / f64::from(size);
+    let mut hits = atlas_picks(AtlasTrace {
+        binding: input.binding,
+        expected: input.expected,
+        points: input.points,
+        faces: input.faces,
+        face: input.face,
+        atlas: vec![[center(x), center(size - 1 - y)]],
+    })?;
+    let address = hits.pop().ok_or("Missing texel address")?;
+    let rgba8 = read_texel(
+        size as usize,
+        (y * size + x) as usize,
+        &input.color,
+        input.coverage.as_deref(),
+    )?;
+    let linear = crate::export::srgb_rgba_to_linear(rgba8.map(|v| f32::from(v) / 255.));
+    Ok(Swatch {
+        rgba8,
+        linear,
+        address,
+    })
+}
+
+fn read_texel(
+    size: usize,
+    index: usize,
+    color: &str,
+    coverage: Option<&str>,
+) -> Result<[u8; 4], String> {
+    let read = |image: &str| -> Result<[u8; 4], String> {
+        if image.len() != size * size * 8 {
+            return Err("Unexpected atlas readback size".into());
+        }
+        let offset = index * 8;
+        let mut rgba = [0; 4];
+        for (i, c) in rgba.iter_mut().enumerate() {
+            let at = offset + i * 2;
+            let pair = image.get(at..at + 2).ok_or("Malformed pixel buffer")?;
+            *c = u8::from_str_radix(pair, 16).map_err(|_| "Invalid pixel byte")?;
+        }
+        Ok(rgba)
+    };
+    let mut rgba8 = read(color)?;
+    if let Some(alpha) = coverage {
+        let [r, g, b, _] = read(alpha)?;
+        if r != g || g != b {
+            return Err("Expected grayscale coverage".into());
+        }
+        rgba8[3] = r;
+    }
+    Ok(rgba8)
+}
+
+/// Assemble two already rendered GPU channels without resampling or tinting.
+pub fn atlas_png(size: usize, color: &str, coverage: Option<&str>) -> Result<Vec<u8>, String> {
+    if !(1..=16384).contains(&size) || color.len() != size * size * 8 {
+        return Err("Unexpected color atlas dimensions".into());
+    }
+    let mut rgb = Vec::with_capacity(size * size * 3);
+    let mut alpha = Vec::with_capacity(size * size);
+    for i in 0..size * size {
+        let rgba = read_texel(size, i, color, coverage)?;
+        rgb.extend_from_slice(&rgba[..3]);
+        alpha.push(rgba[3]);
+    }
+    crate::render::encode_texture_png(size, rgb, alpha)
+}
+
+/// Keep the brush engine's input coverage grid intact. The scalar GPU
+/// readback is already linear and must not be gamma converted or rescaled.
+pub fn tip_alpha8(size: usize, image: &str) -> Result<Vec<u8>, String> {
+    if !(1..=4096).contains(&size) || image.len() != size * size * 8 {
+        return Err("Invalid brush coverage grid".into());
+    }
+    let mut mask = Vec::with_capacity(size * size);
+    for i in 0..size * size {
+        let [r, g, b, a] = read_texel(size, i, image, None)?;
+        if r != g || g != b || a != 255 {
+            return Err("Expected a grayscale brush tip".into());
+        }
+        mask.push(r);
+    }
+    if mask.iter().all(|v| *v == 0) {
+        return Err("Brush tip has no coverage".into());
+    }
+    Ok(mask)
 }

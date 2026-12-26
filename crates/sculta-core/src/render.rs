@@ -2520,9 +2520,28 @@ impl BitWriter {
     }
 }
 
+fn encode_png(fb: &Framebuffer) -> Vec<u8> {
+    encode_pixels(fb, false)
+}
+
+/// Straight-alpha textures need their authored RGB even at zero coverage.
+pub(crate) fn encode_texture_png(size: usize, rgb: Vec<u8>, alpha: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !(1..=16384).contains(&size) || rgb.len() != size * size * 3 || alpha.len() != size * size {
+        return Err("Invalid square texture channel lengths".into());
+    }
+    let fb = Framebuffer {
+        w: size,
+        h: size,
+        rgb,
+        alpha,
+        zbuf: Vec::new(),
+    };
+    Ok(encode_pixels(&fb, true))
+}
+
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
-fn encode_png(fb: &Framebuffer) -> Vec<u8> {
+fn encode_pixels(fb: &Framebuffer, preserve_rgb: bool) -> Vec<u8> {
     let (w, h) = (fb.w as u32, fb.h as u32);
     let channels = if fb.alpha.is_empty() { 3 } else { 4 };
     let row_len = fb.w * channels;
@@ -2553,7 +2572,7 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
             for (x, dst) in cur_row[1..].chunks_exact_mut(4).enumerate() {
                 let a = fb.alpha[start + x];
                 let i = 3 * x;
-                let pixel = if a == 0 { [0; 4] } else { [rgb[i], rgb[i + 1], rgb[i + 2], a] };
+                let pixel = if a == 0 && !preserve_rgb { [0; 4] } else { [rgb[i], rgb[i + 1], rgb[i + 2], a] };
                 for i in 0..4 {
                     dst[i] = pixel[i].wrapping_sub(left[i]);
                 }

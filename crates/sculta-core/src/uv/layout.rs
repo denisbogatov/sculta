@@ -9,12 +9,61 @@ use std::ops::Range;
 
 pub type Rect = ([f64; 2], [f64; 2]);
 
+/// Tile distances remain fixed as charts shrink. Relative padding uses
+/// tenths of the sum of geometric mean side lengths on each side.
+pub enum Padding {
+    Tile(f64),
+    Region {
+        origin: [f64; 2],
+        side: f64,
+        gap: f64,
+    },
+    Relative {
+        fraction: f64,
+        rectangular: bool,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChartFilter {
+    FaceIds(Vec<u64>),
+    Role(String),
+}
+
+pub struct PixelPlacement<'a> {
+    pub rotate: bool,
+    pub gap: f64,
+    pub region: Option<[u32; 3]>,
+    pub filter: Option<ChartFilter>,
+    pub domains: Option<&'a [(String, u32)]>,
+    pub mirrors: &'a [[u64; 2]],
+}
+
+pub struct Fit {
+    pub coordinates: Vec<[f32; 2]>,
+    pub measurement: Atlas,
+    pub normalized_density: f64,
+}
+
 /// A point footprint can occur in a palette atlas, including off-tile.
 /// A line has distinct coordinates even though it also has zero area.
 pub enum SampleAddress {
     Extended,
     Point,
     Center([u32; 2]),
+}
+
+/// Density in pixels per model unit. Whole-atlas rescaling preserves
+/// placement relative to the origin instead of re-centering each chart.
+pub enum DensityGoal<'a> {
+    ConserveArea,
+    Charts {
+        faces: &'a [usize],
+        complete: bool,
+        rate: f64,
+    },
+    UniformScale(f64),
 }
 
 fn enclose(rect: &mut Rect, [x, y]: [f32; 2]) {
@@ -118,6 +167,93 @@ impl Atlas {
         self.extent.0.iter().all(|&x| x >= 0.) && self.extent.1.iter().all(|&x| x <= 1.)
     }
 
+    pub fn normalize_density(
+        mesh: &PolyMesh,
+        data: &[[f32; 2]],
+        seams: &[bool],
+        pixels: u32,
+        goal: DensityGoal<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use DensityGoal::*;
+        let input = Self::analyze(mesh, data, seams, pixels)?;
+        let mut enabled = vec![true; input.groups.len()];
+        let original_area = input.area.iter().sum::<f64>();
+        let desired = match goal {
+            UniformScale(value) => value,
+            ConserveArea => {
+                let area: f64 = mesh
+                    .faces
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| mesh.face_area(index))
+                    .sum();
+                f64::from(pixels) * (original_area / area).sqrt()
+            }
+            Charts {
+                faces,
+                complete,
+                rate,
+            } => {
+                let mut counts = vec![0; enabled.len()];
+                let mut seen = vec![false; input.labels.len()];
+                for &face in faces {
+                    if face >= seen.len() || std::mem::replace(&mut seen[face], true) {
+                        return Err(format!("invalid or repeated polygon {face}"));
+                    }
+                    counts[input.labels[face]] += 1;
+                }
+                for (index, count) in counts.into_iter().enumerate() {
+                    enabled[index] = count != 0;
+                    if complete && enabled[index] && count != input.groups[index].len() {
+                        return Err(format!("incomplete UV island {index}"));
+                    }
+                }
+                rate
+            }
+        };
+        if !(desired.is_finite() && desired > 0.) {
+            return Err("density must be positive and finite".into());
+        }
+        let mut result = data.to_owned();
+        for (c, group) in input.groups.iter().enumerate().filter(|(c, _)| enabled[*c]) {
+            let rate = input.texels_per_unit[group[0]];
+            if rate <= 0. {
+                return Err(format!("island {c} has no usable area"));
+            }
+            let (min, max) = input.boxes[c];
+            let (factor, origin) = match goal {
+                UniformScale(_) => (desired / input.average, [0.; 2]),
+                _ => (
+                    desired / rate,
+                    [(min[0] + max[0]) / 2., (min[1] + max[1]) / 2.],
+                ),
+            };
+            for &polygon in group {
+                for pair in &mut result[input.rings[polygon].clone()] {
+                    for (coordinate, center) in pair.iter_mut().zip(origin) {
+                        *coordinate = ((f64::from(*coordinate) - center) * factor + center) as f32;
+                    }
+                }
+            }
+        }
+        let measured = Self::analyze(mesh, &result, seams, pixels)?;
+        if input.labels != measured.labels {
+            return Err("density edit changed chart boundaries".into());
+        }
+        for (chart, group) in measured.groups.iter().enumerate() {
+            let error = (measured.texels_per_unit[group[0]] - desired).abs();
+            if enabled[chart] && error > desired * 1e-5 {
+                return Err(format!("density error {error} on island {chart}"));
+            }
+        }
+        if matches!(goal, ConserveArea)
+            && (original_area - measured.area.iter().sum::<f64>()).abs() > original_area * 1e-5
+        {
+            return Err("UV area was not conserved".into());
+        }
+        Ok((result, measured))
+    }
+
     pub fn sample_address(
         &self,
         coordinates: &[[f32; 2]],
@@ -158,6 +294,313 @@ impl Atlas {
             .enumerate()
             .flat_map(|(i, r)| r.clone().map(move |_| self.labels[i]))
             .collect()
+    }
+
+    fn check_convex_chart(
+        &self,
+        mesh: &PolyMesh,
+        data: &[[f32; 2]],
+        c: usize,
+        rectangular: bool,
+    ) -> Result<(), String> {
+        let (min, max) = self.boxes[c];
+        let mut interior = HashSet::new();
+        for &face in &self.groups[c] {
+            let ring = data
+                .get(self.rings[face].clone())
+                .ok_or("missing chart coordinates")?;
+            let vertices = &mesh.faces.get(face).ok_or("missing polygon")?.verts;
+            if vertices.len() != ring.len() {
+                return Err("polygon does not match atlas".into());
+            }
+            let point = |k: usize| ring[k % ring.len()].map(f64::from);
+            for i in 0..ring.len() {
+                let p = point(i);
+                let q = point(i + 1);
+                let r = point(i + 2);
+                if crate::curves::cross2d(p.into(), q.into(), r.into()) <= 0. {
+                    return Err(format!("expected positive convex UV polygon {face}"));
+                }
+                if rectangular {
+                    let boundary = (0..2).any(|axis| {
+                        let tolerance = (max[axis] - min[axis]) * 1e-6;
+                        [min[axis], max[axis]].iter().any(|side| {
+                            (p[axis] - side).abs().max((q[axis] - side).abs()) <= tolerance
+                        })
+                    });
+                    if !boundary {
+                        let key =
+                            crate::mesh::edge_key(vertices[i], vertices[(i + 1) % vertices.len()]);
+                        if !interior.remove(&key) {
+                            interior.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        let discrepancy = ((max[0] - min[0]) * (max[1] - min[1]) - self.area[c]).abs();
+        if rectangular && (!interior.is_empty() || discrepancy > self.area[c] * 1e-5) {
+            return Err(format!("chart {c} does not tile its bounding rectangle"));
+        }
+        Ok(())
+    }
+
+    /// Find a common scale for complete islands, optionally allowing quarter turns.
+    pub fn fit(
+        &self,
+        mesh: &PolyMesh,
+        coordinates: &[[f32; 2]],
+        seams: &[bool],
+        charts: &[usize],
+        padding: Padding,
+        rotate: bool,
+        restore: Option<f64>,
+    ) -> Result<Fit, String> {
+        let mut slots = vec![None; self.groups.len()];
+        let mut dimensions = Vec::with_capacity(charts.len());
+        let mut largest = 0_f64;
+        if charts.is_empty() || (restore.is_some() && charts.len() != slots.len()) {
+            return Err("select charts, or the full atlas for density restoration".into());
+        }
+        for &c in charts {
+            if c >= slots.len() || slots[c].replace((0., 0., false)).is_some() || self.area[c] <= 0.
+            {
+                return Err(format!("invalid chart {c} in packing selection"));
+            }
+            let (lo, hi) = self.boxes[c];
+            let extent = (hi[0] - lo[0], hi[1] - lo[1]);
+            largest = largest.max(extent.0).max(extent.1);
+            dimensions.push(extent);
+        }
+        let guard = f64::from(f32::EPSILON) * 2.;
+        let mut origin = [0.; 2];
+        let mut size = 1.;
+        let (constant, proportional, translation) = match padding {
+            Padding::Tile(gap) if (0.0..0.5).contains(&gap) => (gap, 0., (gap + guard) / 2.),
+            Padding::Region {
+                origin: start,
+                side,
+                gap,
+            } if restore.is_none()
+                && side > 0.
+                && gap >= 0.
+                && gap * 2. < side
+                && start
+                    .iter()
+                    .all(|&x| x >= 0. && x + side <= 1. + f64::EPSILON) =>
+            {
+                origin = start;
+                size = side;
+                (gap, 0., (gap + guard) / 2.)
+            }
+            Padding::Relative {
+                fraction,
+                rectangular,
+            } if fraction.is_finite() && fraction >= 0. => {
+                for &c in charts {
+                    self.check_convex_chart(mesh, coordinates, c, rectangular)?;
+                }
+                let sum: f64 = dimensions
+                    .iter()
+                    .map(|&(x, y)| f64::from(((x as f32) * (y as f32)).sqrt()))
+                    .sum();
+                let half_gap = (f64::from(fraction as f32) * sum * f64::from(0.1_f32)) as f32;
+                if !half_gap.is_finite() || (fraction != 0. && half_gap == 0.) {
+                    return Err("relative padding cannot be represented".into());
+                }
+                (0., 2. * f64::from(half_gap), 0.)
+            }
+            _ => return Err("invalid padding".into()),
+        };
+        let mut range = 0.0..size * largest.recip();
+        let mut scaled = dimensions.clone();
+        let mut solution = None;
+        // Keep the last successful solution even if the heuristic fails
+        // to find another one at a neighboring scale.
+        for _ in 0..18 {
+            let factor = (range.start + range.end) / 2.;
+            for (dst, &(x, y)) in scaled.iter_mut().zip(&dimensions) {
+                *dst = (x * factor, y * factor);
+            }
+            let distance = constant + factor * proportional + guard;
+            let side = size - 2. * translation;
+            let poses = if rotate {
+                super::try_pack_maxrects(&scaled, side, distance, &super::UV_POLICY_ARMS[0])
+            } else {
+                super::try_pack_unrotated(&scaled, side, distance)
+            };
+            if let Some(poses) = poses {
+                solution = Some(poses);
+                range.start = factor;
+            } else {
+                range.end = factor;
+            }
+        }
+        let poses = solution.ok_or("no placement with requested spacing")?;
+        if poses.len() != charts.len() || (!rotate && poses.iter().any(|pose| pose.2)) {
+            return Err("placement does not satisfy the orientation policy".into());
+        }
+        for (pose, &c) in poses.into_iter().zip(charts) {
+            slots[c] = Some((pose.0 + origin[0], pose.1 + origin[1], pose.2));
+        }
+        let scale = range.start;
+        let raw = self.place(coordinates, &slots, translation, scale)?;
+        let gap = constant + proportional * scale;
+        let inset = (constant + gap) / 2.;
+        let store = |ratio: f64| -> Result<_, String> {
+            let data: Vec<_> = raw
+                .iter()
+                .map(|pair| pair.map(|x| (x * ratio) as f32))
+                .collect();
+            let measured = Self::analyze(mesh, &data, seams, 1)?;
+            if measured.labels != self.labels {
+                return Err("packed chart membership changed".into());
+            }
+            if !measured.clear(charts, inset * ratio, gap * ratio) {
+                return Err("stored chart bounds violate packing clearance".into());
+            }
+            Ok((data, measured))
+        };
+        let (mut coordinates, mut measurement) = store(1.)?;
+        for &c in charts {
+            let (lo, hi) = measurement.boxes[c];
+            if (0..2).any(|axis| {
+                lo[axis] < origin[axis] + inset || hi[axis] > origin[axis] + size - inset
+            }) {
+                return Err(format!("chart {c} exceeds its packing region"));
+            }
+            let goal = self.area[c] * scale * scale;
+            if (measurement.area[c] - goal).abs() > goal * 1e-5 {
+                return Err(format!("chart {c} lost area during packing"));
+            }
+        }
+        let normalized_density = measurement.average;
+        if let Some(rate) = restore {
+            if !rate.is_finite() || rate <= 0. || normalized_density <= 0. {
+                return Err("invalid restoration density".into());
+            }
+            (coordinates, measurement) = store(rate / normalized_density)?;
+            for &c in charts {
+                if (measurement.texels_per_unit[self.groups[c][0]] - rate).abs() > rate * 1e-5 {
+                    return Err(format!("chart {c} density could not be restored"));
+                }
+            }
+        }
+        Ok(Fit {
+            coordinates,
+            measurement,
+            normalized_density,
+        })
+    }
+
+    /// Repack complete charts at the requested square resolution. Discontinuities
+    /// must survive conversion to f32, even when the gutter is zero.
+    pub fn pack_pixels(
+        &self,
+        mesh: &PolyMesh,
+        coordinates: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        corners: &[Vec<u64>],
+        pixels: u32,
+        placement: PixelPlacement<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        if pixels == 0 || self.groups.len() > 128 {
+            return Err("pixel packing requires a positive size and at most 128 charts".into());
+        }
+        let PixelPlacement {
+            gap,
+            rotate,
+            region,
+            filter,
+            domains,
+            mirrors,
+        } = placement;
+        let mut charts = match filter {
+            None => (0..self.groups.len()).collect(),
+            Some(ChartFilter::FaceIds(ids)) => self.chart_selection(keys, &ids)?.0,
+            Some(ChartFilter::Role(name)) => {
+                let labels = domains
+                    .filter(|r| r.len() == keys.len() && !name.is_empty())
+                    .ok_or("missing polygon roles")?;
+                let ids: Vec<_> = keys
+                    .iter()
+                    .zip(labels)
+                    .filter_map(|(&k, (r, _))| (*r == name).then_some(k))
+                    .collect();
+                self.chart_selection(keys, &ids)?.0
+            }
+        };
+        // A declared stack keeps its existing corner correspondence. Never
+        // infer sharing from equal bounding boxes or material labels.
+        let mut copies = Vec::new();
+        if !mirrors.is_empty() {
+            let domains = domains
+                .filter(|d| d.len() == keys.len())
+                .ok_or("missing polygon domains")?;
+            let input = self.coverage(mesh, coordinates, keys, mirrors, pixels, gap)?;
+            if let Some(pair) = input.first_conflict {
+                return Err(format!("undeclared sharing at {pair:?}"));
+            }
+            for &[a, b] in mirrors {
+                let locate = |key| {
+                    keys.iter()
+                        .position(|&id| id == key)
+                        .ok_or("unknown mirror polygon")
+                };
+                let (i, j) = (locate(a)?, locate(b)?);
+                let (left, right) = (self.labels[i], self.labels[j]);
+                if domains[i] != domains[j]
+                    || domains[i].0.is_empty()
+                    || self.groups[left].len() != 1
+                    || self.groups[right].len() != 1
+                    || charts.contains(&left) != charts.contains(&right)
+                {
+                    return Err(format!("incompatible mirror domains or selection {a}/{b}"));
+                }
+                if charts.contains(&left) {
+                    let p = self.rings[i].clone();
+                    let q = self.rings[j].clone();
+                    let offset = reflection(&coordinates[p.clone()], &coordinates[q.clone()])
+                        .ok_or("missing reflected corners")?;
+                    copies.push((p, q, offset));
+                    charts.retain(|&c| c != right);
+                }
+            }
+        }
+        let resolution = f64::from(pixels);
+        let [x, y, side] = region.unwrap_or([0, 0, pixels]);
+        if side == 0 || side > pixels || x > pixels - side || y > pixels - side {
+            return Err("packing region outside the texture".into());
+        }
+        let result = self.fit(
+            mesh,
+            coordinates,
+            seams,
+            &charts,
+            Padding::Region {
+                origin: [f64::from(x) / resolution, f64::from(y) / resolution],
+                side: f64::from(side) / resolution,
+                gap: gap / resolution,
+            },
+            rotate,
+            None,
+        )?;
+        let mut stored = result.coordinates;
+        for (src, dst, offset) in copies {
+            let n = dst.len();
+            for (k, i) in src.enumerate() {
+                stored[dst.start + (offset + n - k) % n] = stored[i];
+            }
+        }
+        if cut_signature(coordinates, seams, keys, corners)?
+            != cut_signature(&stored, seams, keys, corners)?
+        {
+            return Err("packing changed UV cuts".into());
+        }
+        let measured = Self::analyze(mesh, &stored, seams, pixels)?;
+        measured.validate_edit(mesh, &stored, keys, pixels, gap, mirrors)?;
+        Ok((stored, measured))
     }
 
     /// Check the final stored rectangles, including the tile boundary.
@@ -439,6 +882,14 @@ struct Piece {
     bbox: Rect,
 }
 
+fn reflection(p: &[[f32; 2]], q: &[[f32; 2]]) -> Option<usize> {
+    let n = p.len();
+    if q.len() != n {
+        return None;
+    }
+    (0..n).find(|&s| (0..n).all(|k| p[k] == q[(s + n - k) % n]))
+}
+
 impl Atlas {
     pub fn coverage(
         &self,
@@ -473,12 +924,10 @@ impl Atlas {
             };
             let p = &uv[self.rings[i].clone()];
             let q = &uv[self.rings[j].clone()];
-            let n = p.len();
             if peers[i].is_some()
                 || peers[j].is_some()
                 || self.labels[i] == self.labels[j]
-                || n != q.len()
-                || !(0..n).any(|s| (0..n).all(|k| p[k] == q[(s + n - k) % n]))
+                || reflection(p, q).is_none()
             {
                 return Err(format!("invalid mirror correspondence {a}/{b}"));
             }
@@ -628,29 +1077,14 @@ pub struct ChartTransform<'a> {
 }
 
 impl Atlas {
-    pub fn transformed(
-        &self,
-        mesh: &PolyMesh,
-        uv: &[[f32; 2]],
-        seams: &[bool],
-        keys: &[u64],
-        pixels: u32,
-        edit: ChartTransform<'_>,
-    ) -> Result<(Vec<[f32; 2]>, Self), String> {
-        use crate::math::Vec3;
-        let targets: HashSet<_> = edit.targets.iter().copied().collect();
+    fn chart_selection(&self, keys: &[u64], faces: &[u64]) -> Result<(Vec<usize>, Rect), String> {
+        let targets: HashSet<_> = faces.iter().copied().collect();
         if targets.is_empty()
-            || targets.len() != edit.targets.len()
+            || targets.len() != faces.len()
             || keys.len() != self.labels.len()
             || keys.iter().copied().collect::<HashSet<_>>().len() != keys.len()
-            || !edit.scale.is_finite()
-            || edit.scale <= 0.
-            || !edit.degrees.is_finite()
-            || !edit.translate.iter().all(|v| v.is_finite())
-            || pixels == 0
-            || self.rings.last().map(|r| r.end) != Some(uv.len())
         {
-            return Err("invalid chart transform or target".into());
+            return Err("invalid chart target set".into());
         }
         let mut active = Vec::new();
         let mut used = 0;
@@ -676,6 +1110,29 @@ impl Atlas {
         if used != targets.len() {
             return Err("unknown chart target".into());
         }
+        Ok((active, bounds))
+    }
+
+    pub fn transformed(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        pixels: u32,
+        edit: ChartTransform<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use crate::math::Vec3;
+        if !edit.scale.is_finite()
+            || edit.scale <= 0.
+            || !edit.degrees.is_finite()
+            || !edit.translate.iter().all(|v| v.is_finite())
+            || pixels == 0
+            || self.rings.last().map(|r| r.end) != Some(uv.len())
+        {
+            return Err("invalid chart transform or target".into());
+        }
+        let (mut active, bounds) = self.chart_selection(keys, edit.targets)?;
         let center = Vec3::new(
             (bounds.0[0] + bounds.1[0]) * 0.5,
             (bounds.0[1] + bounds.1[1]) * 0.5,
@@ -779,7 +1236,7 @@ impl Atlas {
                 ));
             }
         }
-        after.validate_edit(mesh, &out, keys, pixels, edit.clearance)?;
+        after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[])?;
         Ok((out, after))
     }
 
@@ -790,8 +1247,9 @@ impl Atlas {
         keys: &[u64],
         pixels: u32,
         clearance: f64,
+        mirrors: &[[u64; 2]],
     ) -> Result<(), String> {
-        let check = self.coverage(mesh, uv, keys, &[], pixels, clearance)?;
+        let check = self.coverage(mesh, uv, keys, mirrors, pixels, clearance)?;
         if let Some(pair) = check.first_conflict {
             return Err(format!("UV overlap at polygons {pair:?}"));
         }
@@ -1031,7 +1489,7 @@ impl Atlas {
         if cut_signature(&out, seams, keys, ids)? != expected {
             return Err("sewing altered another directed boundary".into());
         }
-        after.validate_edit(mesh, &out, keys, pixels, join.clearance)?;
+        after.validate_edit(mesh, &out, keys, pixels, join.clearance, &[])?;
         Ok((out, after))
     }
 }
@@ -1172,7 +1630,7 @@ impl Atlas {
                 return Err(format!("invalid unfolding of polygon {}", f.polygon));
             }
         }
-        after.validate_edit(mesh, &result, keys, pixels, edit.clearance)?;
+        after.validate_edit(mesh, &result, keys, pixels, edit.clearance, &[])?;
         Ok((result, after))
     }
 }
@@ -1226,6 +1684,6 @@ pub fn auto_layout(
     if atlas.groups.len() != stats.charts {
         return Err("automatic charts split after storage".into());
     }
-    atlas.validate_edit(mesh, &out, keys, pixels, gap)?;
+    atlas.validate_edit(mesh, &out, keys, pixels, gap, &[])?;
     Ok((out, atlas))
 }

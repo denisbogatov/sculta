@@ -2426,8 +2426,21 @@ enum PackHeuristic {
     Cp,   // Contact Point (maximizes touching perimeter!)
 }
 
+/// Longest side first, with stable input order for ties. Keep the first
+/// orientation so the caller can preserve the direction of texture features.
+pub(crate) fn try_pack_unrotated(
+    sizes: &[(f64, f64)],
+    bin: f64,
+    pad: f64,
+) -> Option<Vec<(f64, f64, bool)>> {
+    let mut ranked: Vec<_> = sizes.iter().enumerate().map(|(i, &(w, h))| (i, w.max(h))).collect();
+    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let indices: Vec<_> = ranked.into_iter().map(|entry| entry.0).collect();
+    try_pack_single::<1>(sizes, &indices, PackHeuristic::Bssf, bin, pad)
+}
+
 /// Try packing rectangles into `[0, bin] x [0, bin]` using a specific sort order + MaxRects heuristic.
-fn try_pack_single(
+fn try_pack_single<const ORIENTATIONS: usize>(
     sizes: &[(f64, f64)],
     order: &[usize],
     heur: PackHeuristic,
@@ -2450,7 +2463,7 @@ fn try_pack_single(
         let mut best_pos: Option<(f64, f64, f64, f64, bool)> = None;
 
         for fr in &free {
-            for &(cand_w, cand_h, rot) in &[(rw, rh, false), (rh, rw, true)] {
+            for (cand_w, cand_h, rot) in [(rw, rh, false), (rh, rw, true)].into_iter().take(ORIENTATIONS) {
                 if cand_w <= fr.w + 1e-9 && cand_h <= fr.h + 1e-9 {
                     let (p1, p2) = match heur {
                         PackHeuristic::Bssf => ((fr.w - cand_w).min(fr.h - cand_h), (fr.w - cand_w).max(fr.h - cand_h)),
@@ -2581,7 +2594,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
         _ => PackHeuristic::Cp,
     };
     if !matches!(p_heur, PackHeuristic::Cp) || n <= 36 {
-        if let Some(p) = try_pack_single(sizes, all_ords[p_sort], p_heur, bin, pad) {
+        if let Some(p) = try_pack_single::<2>(sizes, all_ords[p_sort], p_heur, bin, pad) {
             return Some(p);
         }
     }
@@ -2600,7 +2613,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
             if oi == p_sort && hi == (policy.primary_heur as usize) {
                 continue;
             }
-            if let Some(p) = try_pack_single(sizes, ord, heur, bin, pad) {
+            if let Some(p) = try_pack_single::<2>(sizes, ord, heur, bin, pad) {
                 return Some(p);
             }
         }
@@ -2610,7 +2623,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
             if oi == p_sort && matches!(p_heur, PackHeuristic::Cp) {
                 continue;
             }
-            if let Some(p) = try_pack_single(sizes, ord, PackHeuristic::Cp, bin, pad) {
+            if let Some(p) = try_pack_single::<2>(sizes, ord, PackHeuristic::Cp, bin, pad) {
                 return Some(p);
             }
         }
@@ -2627,10 +2640,10 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
             let j = ((seed >> 33) as usize) % n;
             if i == j { continue; }
             ord.swap(i, j);
-            if let Some(p) = try_pack_single(sizes, &ord, PackHeuristic::Bssf, bin, pad) {
+            if let Some(p) = try_pack_single::<2>(sizes, &ord, PackHeuristic::Bssf, bin, pad) {
                 return Some(p);
             }
-            if let Some(p) = try_pack_single(sizes, &ord, PackHeuristic::Baf, bin, pad) {
+            if let Some(p) = try_pack_single::<2>(sizes, &ord, PackHeuristic::Baf, bin, pad) {
                 return Some(p);
             }
             ord.swap(i, j);

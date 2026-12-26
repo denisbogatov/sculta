@@ -4644,3 +4644,142 @@ pub fn chart_area(points: &[[f32; 2]]) -> f64 {
         .map(|&[u, v]| [f64::from(u), f64::from(v), 0.]);
     polygon_vector(vectors, true)[2] * 0.5
 }
+
+/// Boundary exposure required by a local replacement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PanelSpace {
+    /// Check contact in the sheet plane without inferring solid volume.
+    SheetXY,
+    /// Require nearby nonincident points behind the support plane.
+    Exterior,
+}
+
+fn panel_bounds(
+    mesh: &crate::mesh::PolyMesh,
+    ids: &[usize],
+    space: PanelSpace,
+) -> Result<crate::math::Aabb, String> {
+    let mut bounds = crate::math::Aabb::empty();
+    for &id in ids {
+        let mut p = *mesh.verts.get(id).ok_or("invalid panel index")?;
+        if !p.is_finite() {
+            return Err("nonfinite panel vertex".into());
+        }
+        if space == PanelSpace::SheetXY {
+            p.z = 0.
+        }
+        bounds.include(p);
+    }
+    if !bounds.is_valid() {
+        return Err("empty panel bounds".into());
+    }
+    Ok(bounds)
+}
+
+/// Check the actual directed tiles and conservatively certify their support
+/// against the rest of the mesh. This is a sufficient local condition, not
+/// a general intersection solver. Tiles start at first in polygon order.
+pub fn verify_exposure(
+    mesh: &crate::mesh::PolyMesh,
+    ring: &[usize],
+    first: usize,
+    space: PanelSpace,
+    epsilon: f64,
+) -> Result<(), String> {
+    use crate::math::{Aabb, Vec3};
+    if !epsilon.is_finite() || epsilon < 0. {
+        return Err("invalid support tolerance".into());
+    }
+    let count = panel_tile_count(ring.len()).ok_or("unsupported perimeter")?;
+    let range = first..first.checked_add(count).ok_or("invalid tile range")?;
+    let patch = mesh.faces.get(range.clone()).ok_or("missing tiles")?;
+    verify_panel_tiles(
+        ring,
+        &patch.iter().map(|f| f.verts.to_vec()).collect::<Vec<_>>(),
+    )?;
+    let base = panel_bounds(mesh, ring, space)?;
+    let normal = mesh.face_normal(first);
+    if !normal.is_finite() || normal.len_sq() == 0. {
+        return Err("degenerate support".into());
+    }
+    let reference = mesh.verts[ring[0]];
+    let height = |i: usize| (mesh.verts[i] - reference).dot(normal);
+    if ring.iter().any(|&v| height(v).abs() > epsilon) {
+        return Err("nonplanar support".into());
+    }
+    let axial = ring.len() == 4
+        && normal.to_array().into_iter().filter(|x| *x != 0.).count() == 1
+        && ring.iter().all(|&id| height(id) == 0.);
+    let pad = Vec3::new(epsilon, epsilon, epsilon);
+    let search = Aabb {
+        min: base.min - pad,
+        max: base.max + pad,
+    };
+    let position = |id: usize| {
+        let mut p = mesh.verts[id];
+        if space == PanelSpace::SheetXY {
+            p.z = 0.
+        }
+        p
+    };
+    for (i, panel) in mesh.faces.iter().enumerate() {
+        if range.contains(&i) {
+            continue;
+        }
+        let row = panel.verts.as_slice();
+        let other = panel_bounds(mesh, row, space)?;
+        if !search.overlaps(&other, 0.) {
+            continue;
+        }
+        let common = ring.iter().filter(|v| row.contains(v)).count();
+        let adjacent = sides(ring).any(|(a, b)| row.contains(&a) && row.contains(&b));
+        if space == PanelSpace::Exterior {
+            if (common < 2 || (common == 2 && adjacent))
+                && row
+                    .iter()
+                    .all(|&v| ring.contains(&v) || height(v) < -epsilon)
+            {
+                continue;
+            }
+            if !axial
+                || row.len() != 4
+                || !(1..=2).contains(&common)
+                || row.iter().any(|&v| height(v) > 0.)
+            {
+                return Err("unverified exterior clearance".into());
+            }
+        }
+        let overlap = Aabb {
+            min: base.min.max(other.min),
+            max: base.max.min(other.max),
+        };
+        if !overlap.is_valid() {
+            continue;
+        }
+        let low = overlap.min;
+        let high = overlap.max;
+        if low
+            .to_array()
+            .into_iter()
+            .zip(high.to_array())
+            .filter(|(u, v)| u != v)
+            .count()
+            > 1
+        {
+            return Err("unverified area of panel contact".into());
+        }
+        let supported = if low == high {
+            ring.iter().any(|&v| row.contains(&v) && position(v) == low)
+        } else {
+            sides(ring).any(|(a, b)| {
+                let segment = [position(a), position(b)];
+                (segment == [low, high] || segment == [high, low])
+                    && sides(row).any(|s| s == (b, a))
+            })
+        };
+        if !supported {
+            return Err("intersection extends beyond shared panel feature".into());
+        }
+    }
+    Ok(())
+}

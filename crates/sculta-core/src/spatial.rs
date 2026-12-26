@@ -1376,12 +1376,39 @@ impl WitnessGap {
         })
     }
 
+    /// Signed displacement in fixed-point units. Round halfway values to even.
+    /// This representation is for interchange, not distance comparisons.
+    pub fn ticks(&self, units_per_length: f64) -> Result<[i64; 3], String> {
+        if !units_per_length.is_finite() || units_per_length <= 0. {
+            return Err("invalid displacement scale".into());
+        }
+        let scaled = self.delta.to_array().map(|x| (x * units_per_length).round_ties_even());
+        let bounds = i64::MIN as f64..-(i64::MIN as f64);
+        if !scaled.iter().all(|v| bounds.contains(v)) {
+            return Err("displacement outside signed range".into());
+        }
+        Ok(scaled.map(|v| v as i64))
+    }
+
     /// Reduce ordered candidates, preserving the earlier pair at equal distance.
     pub fn closest(pairs: &[[Vec3; 2]], tolerance: f64) -> Result<(usize, Self), String> {
+        Self::select(pairs, tolerance, |a, b| a < b)
+    }
+
+    /// Maximum separation, resolving equal distances by first occurrence.
+    pub fn farthest(pairs: &[[Vec3; 2]], tolerance: f64) -> Result<(usize, Self), String> {
+        Self::select(pairs, tolerance, |a, b| a > b)
+    }
+
+    fn select(
+        pairs: &[[Vec3; 2]],
+        tolerance: f64,
+        better: impl Fn(f64, f64) -> bool,
+    ) -> Result<(usize, Self), String> {
         let mut best: Option<(usize, Self)> = None;
         for (i, &[a, b]) in pairs.iter().enumerate() {
             let gap = Self::measure(a, b, tolerance)?;
-            if best.is_none_or(|(_, prior)| gap.distance < prior.distance) {
+            if best.is_none_or(|(_, prior)| better(gap.distance, prior.distance)) {
                 best = Some((i, gap));
             }
         }
@@ -1990,6 +2017,75 @@ impl ComparisonFrame {
             return Err("invalid comparison bounds".into());
         }
         Ok(Self { diagonals, center: envelope.center, span })
+    }
+}
+
+/// Bounds and most deeply embedded sample of an ordered contact set.
+/// Use unrounded depths for ranking and retain the first index at a tie.
+pub struct ContactSummary {
+    pub index: usize,
+    pub witness_mm: [f64; 4],
+    pub bounds_mm: Aabb,
+}
+
+impl ContactSummary {
+    pub fn from_metres(samples: &[[f64; 4]]) -> Result<Self, String> {
+        let mut index = 0;
+        for (i, row) in samples.iter().enumerate() {
+            if !row[3].is_finite() || row[3] < 0. {
+                return Err("invalid contact depth".into());
+            }
+            if row[3] > samples[index][3] {
+                index = i;
+            }
+        }
+        let bounds = Envelope::measure(
+            samples.iter().map(|p| Vec3::new(p[0], p[1], p[2]) * 1000.),
+        )?;
+        let mut witness_mm = [0.; 4];
+        MetricConversion::MetresToMillimetres.convert(&samples[index], &mut witness_mm)?;
+        Ok(Self { index, witness_mm, bounds_mm: bounds.bounds })
+    }
+}
+
+/// Ordered views of one polygon stream. Directed rings preserve input winding.
+/// Connected solids additionally retain the first source face as their witness.
+pub struct SurfaceOrder {
+    pub grid: SurfaceCells,
+    pub rings: Vec<Vec<usize>>,
+    pub order: Vec<usize>,
+    pub solids: Vec<(usize, Vec<Vec<usize>>)>,
+}
+
+impl SurfaceOrder {
+    pub fn measure(points: &[Vec3], faces: &[Vec<usize>], solids: bool) -> Result<Self, String> {
+        let grid = SurfaceCells::measure(points, faces)?;
+        let mut rings = faces.to_vec();
+        for (ring, &start) in rings.iter_mut().zip(&grid.starts) {
+            ring.rotate_left(start);
+        }
+        let compare = |a: &[usize], b: &[usize]| {
+            a.iter().map(|&v| grid.cells[v]).cmp(b.iter().map(|&v| grid.cells[v]))
+        };
+        let mut order = Vec::new();
+        let mut groups = Vec::new();
+        if solids {
+            for group in crate::boundary::vertex_face_groups(points.len(), faces.iter().map(Vec::as_slice))? {
+                let first = *group.first().ok_or("empty surface group")?;
+                let mut rows = Vec::with_capacity(group.len());
+                for i in group {
+                    let mut row = faces[i].clone();
+                    row.sort_by_key(|&v| grid.cells[v]);
+                    rows.push(row);
+                }
+                rows.sort_by(|a, b| compare(a, b));
+                groups.push((first, rows));
+            }
+        } else {
+            order.extend(0..faces.len());
+            order.sort_by(|&a, &b| compare(&rings[a], &rings[b]));
+        }
+        Ok(Self { grid, rings, order, solids: groups })
     }
 }
 
@@ -5615,6 +5711,178 @@ pub struct FacePatch {
     pub faces: Vec<Vec<usize>>,
 }
 
+/// A regular closed loop and the four off-loop neighbors of its first
+/// directed edge. A diagonal sharing a face is not an incident edge.
+pub struct SupportSpan {
+    pub edges: Vec<[usize; 2]>,
+    pub anchors: [usize; 4],
+}
+
+impl SupportSpan {
+    pub fn from_mask(faces: &[Vec<usize>], ids: &[usize]) -> Result<Self, String> {
+        let index = crate::quad_ring::QuadLoops::new(faces.iter().map(Vec::as_slice))?;
+        let path = index.support(ids)?;
+        let second = index.trace([path.vertices[1], path.vertices[0]], ids.len())?;
+        let mut anchors = [path.rails[0], path.rails[1], second.rails[0], second.rails[1]];
+        anchors.sort_unstable();
+        if anchors.windows(2).any(|p| p[0] == p[1])
+            || anchors.iter().any(|id| ids.contains(id))
+        {
+            return Err("ambiguous support rails".into());
+        }
+        let edges = crate::boundary::sides(&path.vertices).map(|(a, b)| [a, b]).collect();
+        Ok(Self { edges, anchors })
+    }
+
+    /// Identify one quad by its persistent vertex labels, retaining the
+    /// output mesh's own starting corner and winding after renumbering.
+    pub fn locate(
+        faces: &[Vec<usize>],
+        labels: &[u64],
+        mut corners: [u64; 4],
+    ) -> Result<[usize; 4], String> {
+        corners.sort_unstable();
+        if corners.windows(2).any(|p| p[0] == p[1]) {
+            return Err("repeated support label".into());
+        }
+        let mut found = None;
+        for face in faces {
+            let Ok(row) = <[usize; 4]>::try_from(face.as_slice()) else { continue };
+            if row.iter().any(|&i| i >= labels.len()) {
+                return Err("invalid support address".into());
+            }
+            let mut ids = row.map(|i| labels[i]);
+            ids.sort_unstable();
+            if ids == corners && found.replace(row).is_some() {
+                return Err("ambiguous merged quad".into());
+            }
+        }
+        found.ok_or_else(|| "missing merged quad".into())
+    }
+}
+
+/// Address a quadrilateral in a 2 by 2 lattice with the second axis
+/// varying fastest. The positive first axis follows the first edge.
+pub struct QuadLattice {
+    pub ring: [usize; 4],
+    pub corners: [usize; 4],
+}
+
+impl QuadLattice {
+    pub fn unit_cell() -> Self {
+        let ring = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(x, y)| 2 * x + y);
+        let mut corners = [0; 4];
+        for (i, &v) in ring.iter().enumerate() {
+            corners[v] = i;
+        }
+        Self { ring, corners }
+    }
+
+    /// Match a permutation of all vertices in a laminated cell to front
+    /// corners. The first layer must retain the original vertex labels.
+    pub fn project(
+        &self,
+        front: [u64; 4],
+        layers: &[[u64; 4]],
+        visible: &[u64],
+    ) -> Result<Vec<usize>, String> {
+        if layers.first() != Some(&self.corners.map(|i| front[i]))
+            || layers.len().checked_mul(4) != Some(visible.len())
+        {
+            return Err("unmatched front lattice".into());
+        }
+        let mut labels = std::collections::BTreeMap::new();
+        for row in layers {
+            for (&label, corner) in row.iter().zip(self.corners) {
+                if labels.insert(label, corner).is_some() {
+                    return Err("repeated layer label".into());
+                }
+            }
+        }
+        visible
+            .iter()
+            .map(|id| labels.remove(id).ok_or_else(|| "unmatched lattice label".into()))
+            .collect()
+    }
+}
+
+/// Recover the source face and its local corners for each wall of a
+/// two-layer surface. Layers share vertex indexing up to a fixed offset.
+/// The wall traverses the front edge opposite to its incident face.
+pub fn layer_walls(
+    stride: usize,
+    front: &[Vec<usize>],
+    walls: &[[usize; 4]],
+) -> Result<Vec<(usize, [usize; 4])>, String> {
+    use crate::mesh::{edge_key, EdgeAdjacency};
+
+    if stride > usize::MAX / 2 || front.is_empty()
+        || front.iter().any(|f| f.len() < 3 || f.iter().any(|&v| v >= stride))
+    {
+        return Err("invalid front layer".into());
+    }
+    let topology = EdgeAdjacency::from_loops(front.iter().map(Vec::as_slice));
+    let mut boundary = std::collections::BTreeMap::new();
+    for (&(a, b), faces) in &topology.edge_faces {
+        match faces.as_slice() {
+            &[face] => {
+                boundary.insert((a, b), face);
+            }
+            [_, _] if topology.directed_counts.contains_key(&(a, b))
+                && topology.directed_counts.contains_key(&(b, a)) => {}
+            _ => return Err("inconsistent front incidence".into()),
+        }
+    }
+    let mut donors = Vec::with_capacity(walls.len());
+    for &[b, a, inner_a, inner_b] in walls {
+        let face = boundary.remove(&edge_key(a, b)).ok_or("unexpected wall edge")?;
+        if inner_a != stride + a || inner_b != stride + b {
+            return Err("misaligned wall layers".into());
+        }
+        let row = &front[face];
+        let i = crate::boundary::sides(row)
+            .position(|pair| pair == (a, b))
+            .ok_or("inconsistent wall winding")?;
+        let j = (i + 1) % row.len();
+        donors.push((face, [j, i, i, j]));
+    }
+    if !boundary.is_empty() {
+        return Err("missing wall edges".into());
+    }
+    Ok(donors)
+}
+
+/// Indices of every copy of a split vertex, including its first occurrence.
+/// Source labels need not be dense or arranged by component.
+pub fn repeated_vertices(source: &[usize]) -> Vec<usize> {
+    let mut frequency = std::collections::HashMap::new();
+    for &id in source {
+        *frequency.entry(id).or_insert(0usize) += 1;
+    }
+    (0..source.len()).filter(|&i| frequency[&source[i]] > 1).collect()
+}
+
+/// Project singly incident edges to source labels. Incidence is counted
+/// before projection so the two sides of a cut cannot cancel each other.
+pub fn source_boundary(
+    source: &[usize],
+    faces: &[Vec<usize>],
+) -> Result<Vec<(usize, usize)>, String> {
+    use crate::mesh::{edge_key, EdgeAdjacency};
+
+    if faces.iter().any(|row| row.len() < 3 || row.iter().any(|&i| i >= source.len())) {
+        return Err("invalid indices in split surface".into());
+    }
+    let topology = EdgeAdjacency::from_loops(faces.iter().map(Vec::as_slice));
+    let mut edges = std::collections::BTreeSet::new();
+    for ((a, b), uses) in topology.edge_faces {
+        if uses.len() == 1 {
+            edges.insert(edge_key(source[a], source[b]));
+        }
+    }
+    Ok(edges.into_iter().collect())
+}
+
 /// Cancel opposite half edges with multiplicity. Return the remaining
 /// directions in order of first appearance, with their excess count.
 pub fn patch_boundary(rows: &[Vec<usize>]) -> Vec<(usize, usize, usize)> {
@@ -8876,6 +9144,56 @@ pub fn spaced_samples(
         kept.push(id);
     }
     Ok(kept)
+}
+
+/// Partition a ring by a chord after an optional cyclic advance of both
+/// endpoints. Child loops address the original corner slots. A missing
+/// partition indicates a boundary side or a fold against the parent area.
+pub fn oriented_chord(
+    ring: &[[f64; 3]],
+    ends: [usize; 2],
+    advance: i32,
+) -> Result<([usize; 2], Option<[Vec<usize>; 2]>), String> {
+    use crate::boundary::{CornerTriangulator, polygon_vector};
+
+    let n = ring.len();
+    if !(4..=256).contains(&n)
+        || ends.iter().any(|&i| i >= n)
+        || ring.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err("Invalid ring or endpoint".into());
+    }
+    let stride = advance.rem_euclid(n as i32) as usize;
+    let mut edge = ends.map(|i| (i + stride) % n);
+    edge.sort_unstable();
+    let [a, b] = edge;
+    if b - a < 2 || b - a == n - 1 {
+        return Ok((edge, None));
+    }
+    let normal = Vec3::from_array(polygon_vector(ring.iter().copied(), true));
+    let mut draw = CornerTriangulator::default();
+    let mut children = [Vec::new(), Vec::new()];
+    for (row, (start, stop)) in children.iter_mut().zip([(a, b), (b, a + n)]) {
+        row.extend((start..=stop).map(|k| k % n));
+        let points: Vec<_> = row.iter().map(|&i| ring[i]).collect();
+        // A triangle needs no diagonal and no normalized face normal.
+        // Test its signed area directly, including very small triangles.
+        let triangles = if points.len() == 3 {
+            smallvec::smallvec![[0, 1, 2]]
+        } else if let Ok(rows) = draw.triangles(&points) {
+            rows
+        } else {
+            return Ok((edge, None));
+        };
+        for tri in triangles {
+            let area = polygon_vector(tri.map(|i| points[i]), true);
+            let aligned = normal.dot(Vec3::from_array(area));
+            if !aligned.is_finite() || aligned <= 0. {
+                return Ok((edge, None));
+            }
+        }
+    }
+    Ok((edge, Some(children)))
 }
 
 /// A spatial descriptor with an optional orientation and extent. Missing
