@@ -1952,6 +1952,230 @@ pub fn placed_corners(
     Ok((placed, ids))
 }
 
+fn canonical_start<T: Ord>(row: &mut [T]) {
+    // Discard the larger rotation through its first unequal offset.
+    let n = row.len();
+    let (mut l, mut r, mut k) = (0, 1, 0);
+    while l < n && r < n && k < n {
+        match row[(l + k) % n].cmp(&row[(r + k) % n]) {
+            std::cmp::Ordering::Equal => {
+                k += 1;
+                continue;
+            }
+            std::cmp::Ordering::Greater => {
+                l += k + 1;
+                if l == r {
+                    l += 1;
+                }
+            }
+            std::cmp::Ordering::Less => {
+                r += k + 1;
+                if r == l {
+                    r += 1;
+                }
+            }
+        }
+        k = 0;
+    }
+    row.rotate_left(l.min(r));
+}
+
+/// Ordered mirror selection on a fixed axis plane. Validate the full
+/// surface or only the incident patch on both sides. Return primary
+/// indices first and partners second. Seam vertices occur only once.
+///
+/// ```
+/// use sculta_core::{spatial::mirror_selection, math::Vec3, PolyMesh};
+/// let mut m=PolyMesh::new();
+/// m.verts=vec![-Vec3::X,Vec3::X,Vec3::Y];
+/// m.add_face(vec![0,1,2],0,None);
+/// let rows=mirror_selection(&m,&[1,2],0,0.,1e-6,Some(0.),false).unwrap();
+/// assert_eq!(rows,[(1,false),(2,true),(0,false)]);
+/// ```
+pub fn mirror_selection(
+    mesh: &PolyMesh,
+    seeds: &[usize],
+    axis: usize,
+    plane: f64,
+    pair_tolerance: f64,
+    seam_tolerance: Option<f64>,
+    partial: bool,
+) -> Result<Vec<(usize, bool)>, String> {
+    use crate::mesh::{DirectedFaceIndex, PointTolerance, unique_point_matches};
+    if seeds.is_empty() || seam_tolerance.is_some_and(|t| !t.is_finite() || t < 0.) {
+        return Err("invalid mirror selection or seam tolerance".into());
+    }
+    let reflected = reflected_points(&mesh.verts, axis, plane)?;
+    let rows = |vs: &[Vec3]| vs.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+    let pairs = unique_point_matches(
+        &rows(&mesh.verts),
+        &rows(&reflected),
+        PointTolerance::PerAxis(pair_tolerance),
+    )?;
+    let partner = |v: usize| -> Result<usize, String> {
+        pairs
+            .get(v)
+            .copied()
+            .flatten()
+            .filter(|&j| pairs[j] == Some(v))
+            .ok_or_else(|| "No unique reflected vertex correspondence".into())
+    };
+    let mut moved = vec![false; pairs.len()];
+    let mut result = Vec::with_capacity(seeds.len());
+    let mut other = Vec::new();
+    for &v in seeds {
+        let j = partner(v)?;
+        if moved[v] {
+            return Err("Select only one member of each mirrored pair. Reduce the radius if falloff overlaps.".into());
+        }
+        moved[v] = true;
+        moved[j] = true;
+        if v == j {
+            let t = seam_tolerance
+                .ok_or("Reduce falloff away from the seam or use Preserve seam without falloff.")?;
+            if (mesh.verts[v].to_array()[axis] - plane).abs() > t {
+                return Err("Selected seam point exceeds the seam tolerance.".into());
+            }
+        } else {
+            other.push((j, false));
+        }
+        result.push((v, v == j));
+    }
+    if !partial {
+        for i in 0..pairs.len() {
+            partner(i)?;
+        }
+    }
+    let mut incident = vec![false; pairs.len()];
+    let mut faces = Vec::new();
+    for f in &mesh.faces {
+        if f.verts.iter().any(|&v| v >= pairs.len()) {
+            return Err("invalid mirror face".into());
+        }
+        if partial && !f.verts.iter().any(|&v| moved[v]) {
+            continue;
+        }
+        for &v in &f.verts {
+            incident[v] = true;
+        }
+        faces.push(f.verts.as_slice());
+    }
+    if faces.is_empty()
+        || moved
+            .iter()
+            .zip(incident)
+            .any(|(&use_point, found)| use_point && !found)
+    {
+        return Err("Every selected vertex needs a mirrored partner with incident faces.".into());
+    }
+    let mut index = DirectedFaceIndex::new(faces.iter().copied());
+    for row in faces {
+        let target = row
+            .iter()
+            .rev()
+            .map(|&v| partner(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        index
+            .take(&target)
+            .ok_or("No unique reflected face with opposite winding")?;
+    }
+    result.extend(other);
+    Ok(result)
+}
+
+/// Resolve a weighted translation, optionally mirrored across one axis.
+/// With a hard mirror, only the perpendicular component uses the weight.
+/// With falloff, both halves carry a full weight per vertex.
+pub fn weighted_motion(
+    delta: Vec3,
+    weights: &[f64],
+    mirror: Option<(usize, usize)>,
+    falloff: bool,
+) -> Result<Vec<Vec3>, String> {
+    if !delta.is_finite()
+        || weights.is_empty()
+        || weights.iter().any(|&w| !(0.0..=1.0).contains(&w))
+    {
+        return Err("invalid influence samples".into());
+    }
+    if let Some((axis, count)) = mirror {
+        if axis >= 3
+            || count == 0
+            || count > weights.len()
+            || weights.len() - count > count
+            || (falloff && weights.len() != 2 * count)
+        {
+            return Err("invalid mirror weight order".into());
+        }
+    }
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, &weight)| {
+            let mut v = if falloff { delta * weight } else { delta }.to_array();
+            if let Some((axis, count)) = mirror {
+                if !falloff {
+                    v[axis] *= weight;
+                }
+                if i >= count {
+                    v[axis] = -v[axis];
+                }
+            }
+            Ok(Vec3::from_array(v))
+        })
+        .collect()
+}
+
+/// Validate the ordered witnesses of a reflected move against a second,
+/// independently placed point buffer. Zero weights are seam pins.
+pub fn verify_mirror_samples(
+    samples: &[Vec3],
+    weights: &[f64],
+    axis: usize,
+    primary: usize,
+    plane: f64,
+    pair_tolerance: f64,
+    seam_tolerance: Option<f64>,
+) -> Result<(), String> {
+    if samples.len() != weights.len()
+        || primary == 0
+        || primary > samples.len()
+        || !pair_tolerance.is_finite()
+        || pair_tolerance <= 0.
+        || seam_tolerance.is_some_and(|v| !v.is_finite() || v < 0.)
+        || samples.iter().any(|v| !v.is_finite())
+        || weights.iter().any(|w| !(0.0..=1.0).contains(w))
+    {
+        return Err("invalid mirror samples".into());
+    }
+    let reflected = reflected_points(&samples[..primary], axis, plane)?;
+    let mut next = primary;
+    for (i, p) in reflected.iter().enumerate() {
+        if weights[i] == 0. {
+            if (samples[i].to_array()[axis] - plane).abs()
+                > seam_tolerance.ok_or("unexpected seam point")?
+            {
+                return Err("seam point off plane".into());
+            }
+            continue;
+        }
+        let target = samples.get(next).ok_or("missing mirror partner")?;
+        if weights[i] != weights[next]
+            || (*p - *target)
+                .to_array()
+                .iter()
+                .any(|v| v.abs() > pair_tolerance)
+        {
+            return Err("mirror partner changed".into());
+        }
+        next += 1;
+    }
+    if next != samples.len() {
+        return Err("unexpected mirror partner".into());
+    }
+    Ok(())
+}
+
 /// Comparison of two ordered point arrays and their directed polygon loops.
 /// This is a geometric summary, not proof of persistent vertex identity.
 pub struct SurfaceDelta {
@@ -2032,27 +2256,7 @@ pub fn surface_delta(
         for f in &mesh.faces {
             let mut row = f.verts.iter().map(|&i| keys[i]).collect::<Vec<_>>();
             // Several corners can fall in the same grid cell.
-            let n = row.len();
-            let (mut left, mut right, mut offset) = (0, 1, 0);
-            while left < n && right < n && offset < n {
-                let x = row[(left + offset) % n];
-                let y = row[(right + offset) % n];
-                if x == y {
-                    offset += 1;
-                    continue;
-                }
-                let (skip, other) = if x > y {
-                    (&mut left, right)
-                } else {
-                    (&mut right, left)
-                };
-                *skip += offset + 1;
-                if *skip == other {
-                    *skip += 1;
-                }
-                offset = 0;
-            }
-            row.rotate_left(left.min(right));
+            canonical_start(&mut row);
             rows.push(row);
         }
         rows.sort_unstable();
@@ -2130,31 +2334,7 @@ pub fn mirror_ring_difference<'a, 'b>(
         if flip {
             row.reverse();
         }
-        // Discard the larger rotation through its first unequal offset.
-        let n = row.len();
-        let (mut l, mut r, mut k) = (0, 1, 0);
-        while l < n && r < n && k < n {
-            match row[(l + k) % n].cmp(&row[(r + k) % n]) {
-                std::cmp::Ordering::Equal => {
-                    k += 1;
-                    continue;
-                }
-                std::cmp::Ordering::Greater => {
-                    l += k + 1;
-                    if l == r {
-                        l += 1;
-                    }
-                }
-                std::cmp::Ordering::Less => {
-                    r += k + 1;
-                    if r == l {
-                        r += 1;
-                    }
-                }
-            }
-            k = 0;
-        }
-        row.rotate_left(l.min(r));
+        canonical_start(&mut row);
         *counts.entry(row).or_default() += if flip { 1 } else { -1 };
         Ok(())
     };
