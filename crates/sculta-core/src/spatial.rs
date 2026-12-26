@@ -7133,6 +7133,111 @@ pub fn revised_strip_caps(
     Ok(caps.into_iter().collect())
 }
 
+/// Incidence and appended face counts for an explicit bevel selection.
+/// Strips follow edge order, then junctions are emitted in point order.
+/// Point-only fans follow the caller's order. Does not test geometric fit.
+///
+/// ```
+/// use sculta_core::spatial::BevelRuns;
+/// let b=BevelRuns::inspect(&[[0,1],[0,2],[0,3]],&[],&[],false,false).unwrap();
+/// assert_eq!(b.widths(2,false).unwrap(),[2,2,2,3]);
+/// assert_eq!(b.widths(3,false).unwrap(),[3,3,3,7]);
+/// assert_eq!(b.widths(3,true).unwrap(),[3,3,3,1]);
+/// ```
+pub struct BevelRuns {
+    degrees: std::collections::BTreeMap<usize, usize>,
+    terminals: std::collections::BTreeMap<usize, usize>,
+    fans: Vec<usize>,
+    edges: usize,
+}
+impl BevelRuns {
+    pub fn inspect(
+        edges: &[[usize; 2]],
+        points: &[usize],
+        corners: &[usize],
+        terminal_fans: bool,
+        terminal_polygons: bool,
+    ) -> Result<Self, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        if edges.is_empty() == points.is_empty() {
+            return Err("Expected either edges or points".into());
+        }
+        let mut degree = BTreeMap::new();
+        let mut unique = BTreeSet::new();
+        for &[a, b] in edges {
+            if a == b || !unique.insert((a.min(b), a.max(b))) {
+                return Err("Invalid or repeated bevel edge".into());
+            }
+            for p in [a, b] {
+                *degree.entry(p).or_insert(0usize) += 1;
+            }
+        }
+        let mut valence = BTreeMap::new();
+        for &v in corners {
+            *valence.entry(v).or_insert(0usize) += 1;
+        }
+        if points.iter().collect::<BTreeSet<_>>().len() != points.len()
+            || points
+                .iter()
+                .any(|v| valence.get(v).copied().unwrap_or(0) < 3)
+        {
+            return Err("Invalid vertex grid fan".into());
+        }
+        let mut terminals = BTreeMap::new();
+        if terminal_fans {
+            for (&v, &d) in &degree {
+                let n = valence.get(&v).copied().unwrap_or_default();
+                if d == 1 && (n == 4 || terminal_polygons && n > 4) {
+                    terminals.insert(v, n);
+                }
+            }
+        }
+        Ok(Self {
+            degrees: degree,
+            terminals,
+            fans: points.iter().map(|v| valence[v]).collect(),
+            edges: edges.len(),
+        })
+    }
+    pub fn maximum(&self) -> usize {
+        self.degrees.values().copied().max().unwrap_or(0)
+    }
+    pub fn has_degree(&self, d: usize) -> bool {
+        self.degrees.values().any(|&v| v == d)
+    }
+    pub fn has_terminals(&self) -> bool {
+        !self.terminals.is_empty()
+    }
+    pub fn widths(&self, n: usize, inward: bool) -> Result<Vec<usize>, String> {
+        if !(1..=1000).contains(&n) || (self.has_terminals() && n < 2) {
+            return Err("Invalid terminal or profile resolution".into());
+        }
+        // Same sector ordering as bevel patch emission and the junction sample grid.
+        let sector = if inward && self.edges > 0 {
+            0
+        } else {
+            (n / 2) * n.div_ceil(2)
+        };
+        let size = |d: usize| {
+            d.checked_mul(sector)
+                .and_then(|v| v.checked_add(n % 2))
+                .ok_or_else(|| String::from("Fan size overflow"))
+        };
+        if self.edges == 0 {
+            return self.fans.iter().copied().map(size).collect();
+        }
+        let mut widths = vec![n; self.edges];
+        for (&v, &d) in &self.degrees {
+            if let Some(&terminal) = self.terminals.get(&v) {
+                widths.push(if terminal == 4 { n } else { 1 })
+            } else if d >= 3 {
+                widths.push(size(d)?)
+            }
+        }
+        Ok(widths)
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
