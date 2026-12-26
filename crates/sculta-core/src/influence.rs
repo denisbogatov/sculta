@@ -13,6 +13,15 @@ pub enum Distance {
     Edges,
 }
 
+/// Shape of the transition from a seed to the radius limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Falloff {
+    /// Cubic smoothstep with zero slope at both ends.
+    Smoothstep,
+    /// Half a cosine period with zero slope at both ends.
+    Cosine,
+}
+
 impl PolyMesh {
     /// Return one smoothstep weight per vertex in original index order.
     /// Seeds have weight one. Vertices at or beyond the radius (in mesh units)
@@ -37,6 +46,17 @@ impl PolyMesh {
         seeds: &[usize],
         radius: f64,
         metric: Distance,
+    ) -> Result<Vec<f64>, String> {
+        self.soft_weights_with_falloff(seeds, radius, metric, Falloff::Smoothstep)
+    }
+
+    /// As [`Self::soft_weights`], with an explicit interpolation curve.
+    pub fn soft_weights_with_falloff(
+        &self,
+        seeds: &[usize],
+        radius: f64,
+        metric: Distance,
+        falloff: Falloff,
     ) -> Result<Vec<f64>, String> {
         if seeds.is_empty() || !radius.is_finite() || radius <= 0. {
             return Err("expected seeds and a positive finite radius".into());
@@ -98,7 +118,10 @@ impl PolyMesh {
         }
         for d in &mut distances {
             let t = 1. - *d / radius;
-            *d = t * t * (3. - 2. * t);
+            *d = match falloff {
+                Falloff::Smoothstep => t * t * (3. - 2. * t),
+                Falloff::Cosine => 0.5 * (1. - (std::f64::consts::PI * t).cos()),
+            };
         }
         Ok(distances)
     }

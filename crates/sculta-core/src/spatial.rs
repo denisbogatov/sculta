@@ -6956,6 +6956,118 @@ fn soft_links(nf: usize, edges: &[[u32; 4]], classes: &[u8]) -> Result<SoftLinks
     Ok(SoftLinks { head, rows: links })
 }
 
+/// Measure a support in the directed frame of its first longest projected rim.
+pub fn feature_panel(
+    points: &[[f64; 3]], frames: &[[f64; 4]], rim: &[[[f64; 3]; 2]], area: f64, total: f64,
+) -> Result<Option<[[f64; 3]; 8]>, String> {
+    if [points.len(), frames.len(), rim.len()].iter().any(|n| !(1..=4_000_000).contains(n))
+        || !area.is_finite() || !total.is_finite() || area < 0. || total < area
+    {
+        return Err("Invalid panel inputs".into());
+    }
+    if area <= (0.0004 * total).max(1e-12) {
+        return Ok(None);
+    }
+    let mut weighted = Vec3::ZERO;
+    for &[x, y, z, weight] in frames {
+        if weight < 0. {
+            return Err("Invalid panel face area".into());
+        }
+        weighted = weighted + Vec3::new(x, y, z) * weight;
+    }
+    let length = weighted.len();
+    if !length.is_finite() || length == 0. {
+        return Err("Invalid panel normal".into());
+    }
+    let normal = weighted / length;
+    let (mut axis, mut longest) = (Vec3::ZERO, 0.);
+    for &[a, b] in rim {
+        let v = Vec3::from_array(b) - Vec3::from_array(a);
+        let projected = v - normal * v.dot(normal);
+        let distance = projected.len();
+        if !distance.is_finite() {
+            return Err("Invalid panel rim".into());
+        }
+        if distance > longest {
+            axis = projected;
+            longest = distance;
+        }
+    }
+    if longest < 1e-9 {
+        return Ok(None);
+    }
+    axis = axis / longest;
+    let across = normal.cross(axis);
+    let world = point_bounds(points.iter().copied().map(Vec3::from_array))?;
+    let (center, local) = WitnessFit::view_bounds(points, [axis, across, normal])?;
+    let dims = local.size;
+    if dims.x.min(dims.y) < 1e-6 {
+        return Ok(None);
+    }
+    // Start the reported world position at positive zero, as in the study reduction.
+    let center = Vec3::ZERO + center;
+    let result = [
+        axis.to_array(), across.to_array(), normal.to_array(), center.to_array(),
+        dims.to_array(), world.min.to_array(), world.max.to_array(),
+        [area / total, area / (dims.x * dims.y), longest],
+    ];
+    if result.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("Invalid panel result".into());
+    }
+    Ok(Some(result))
+}
+
+/// Prepare the signed-axis solver input and classify a component in metres.
+pub fn flow_detail(
+    points: &[[f64; 3]], faces: usize, scene: f64, centered: &mut [[f64; 3]],
+) -> Result<Option<(bool, [f64; 3])>, String> {
+    if !scene.is_finite() || scene < 0. || centered.len() != points.len() {
+        return Err("Invalid component measurement".into());
+    }
+    let extent = Envelope::measure(points.iter().copied().map(Vec3::from_array))?.size.len();
+    if !extent.is_finite() {
+        return Err("Invalid component diagonal".into());
+    }
+    if faces < 4 || extent < 1e-8 {
+        return Ok(None);
+    }
+    feature_center(points, centered)?;
+    Ok(Some((extent < 0.16 * scene, [extent, 100. + extent, 70. + extent])))
+}
+
+/// Longest ten neighbor and bend groups in first rim occurrence order on ties.
+pub fn feature_rim(
+    neighbors: &[u32], measurements: &[[f64; 2]], out: &mut [[f64; 3]; 10],
+) -> Result<usize, String> {
+    use std::collections::HashMap;
+
+    if neighbors.len() != measurements.len() || neighbors.len() > 4_000_000 {
+        return Err("Invalid panel rim rows".into());
+    }
+    let mut groups = HashMap::new();
+    let mut rows = Vec::new();
+    for (&id, &[length, turn]) in neighbors.iter().zip(measurements) {
+        if !length.is_finite() || length < 0. || !turn.is_finite() {
+            return Err("Invalid panel rim measurement".into());
+        }
+        let bend = if id == 0 { 0 } else if turn < -12. { 1 } else if turn > 12. { 2 } else { 3 };
+        let index = *groups.entry((id, bend)).or_insert_with(|| {
+            rows.push((id, bend, 0.));
+            rows.len() - 1
+        });
+        rows[index].2 += length;
+    }
+    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let count = rows.len().min(out.len());
+    for (row, (id, bend, length)) in out.iter_mut().zip(rows) {
+        *row = [f64::from(id), f64::from(bend), length * 1000.];
+        if !row[2].is_finite() {
+            return Err("Unrepresentable rim length".into());
+        }
+    }
+    Ok(count)
+}
+
 /// Traverse soft neighbors breadth-first against each seed's original normal.
 pub fn feature_regions(
     edges: &[[u32; 4]], classes: &[u8], parts: &[u32], frames: &[[f64; 4]],
@@ -14665,7 +14777,57 @@ pub struct ComparisonGrid {
     pub tolerance: f64,
 }
 
+pub struct ComparisonCell {
+    pub index: [usize; 3],
+    pub bands: [u8; 2],
+    pub bounds: [[f64; 3]; 2],
+}
+
+pub struct ComparisonRegions {
+    pub cells: Vec<ComparisonCell>,
+    pub windows: Vec<[[f64; 3]; 2]>,
+    pub tolerance_mm: f64,
+}
+
 impl ComparisonGrid {
+    fn valid(&self) -> bool {
+        self.shape.iter().all(|&n| (1..=64).contains(&n))
+            && self.step.iter().all(|&s| s.is_finite() && s > 0.0)
+            && self.origin.iter().all(|v| v.is_finite())
+            && self.tolerance.is_finite() && self.tolerance >= 0.0
+    }
+
+    /// Enumerate cells in the same row-major order as classify. Detail
+    /// windows overlap cells and never contribute to the triangle budget.
+    pub fn regions(&self, windows_mm: &[[[f64; 3]; 2]]) -> Result<ComparisonRegions, String> {
+        if !self.valid()
+            || windows_mm.iter().flatten().flatten().any(|v| !v.is_finite())
+        {
+            return Err("Invalid comparison regions".into());
+        }
+        let mut cells = Vec::with_capacity(self.shape.iter().product());
+        for i in 0..self.shape[0] {
+            for j in 0..self.shape[1] {
+                for k in 0..self.shape[2] {
+                    let index = [i, j, k];
+                    let bands = [0_usize, 2].map(|axis| {
+                        let center = (index[axis] as f64 + 0.5) / self.shape[axis] as f64;
+                        if center < 0.33 { 0 } else if center > 0.67 { 2 } else { 1 }
+                    });
+                    let low = std::array::from_fn(|a| self.origin[a] + self.step[a] * index[a] as f64);
+                    let high = std::array::from_fn(|a| low[a] + self.step[a]);
+                    cells.push(ComparisonCell { index, bands, bounds: [low, high] });
+                }
+            }
+        }
+        let windows = windows_mm.iter().map(|[low, high]| [
+            low.map(|x| x / 1000.0 - self.tolerance),
+            high.map(|x| x / 1000.0 + self.tolerance),
+        ]).collect();
+        let tolerance_mm = MotionProfile::rounded(1000.0 * self.tolerance, 3)?;
+        Ok(ComparisonRegions { cells, windows, tolerance_mm })
+    }
+
     /// Fit a comparison lattice to two packed mesh envelopes. The reference
     /// span controls both the cell count and the edge matching tolerance.
     pub fn from_packed_bounds(
@@ -14733,11 +14895,7 @@ impl ComparisonGrid {
         other: &[[f64; 3]],
         budget: u64,
     ) -> Result<Option<Vec<i64>>, String> {
-        if self.shape.iter().any(|&n| !(1..=64).contains(&n))
-            || self.step.iter().any(|&s| !s.is_finite() || s <= 0.0)
-            || self.origin.iter().any(|v| !v.is_finite())
-            || !self.tolerance.is_finite()
-            || self.tolerance < 0.0
+        if !self.valid()
             || points.iter().chain(other).flatten().any(|v| !v.is_finite())
         {
             return Err("Invalid comparison grid or samples".into());
@@ -14801,6 +14959,160 @@ impl ComparisonGrid {
         }
         Ok(Some(bins))
     }
+}
+
+/// Midpoint samples in first-use edge order. Crease flags are indexed by
+/// edge, while the other arrays have one entry per subdivision.
+pub struct WireSamples {
+    pub positions: Vec<[f64; 3]>,
+    pub directions: Vec<[f64; 3]>,
+    pub mass: Vec<f64>,
+    pub edges: Vec<i64>,
+    pub sharp: Vec<u8>,
+}
+
+impl WireSamples {
+    /// Return None if the subdivided wire would exceed the sample budget.
+    pub fn from_polygons(
+        points: &[[f32; 3]],
+        faces: &[&[usize]],
+        tolerance: f64,
+        budget: usize,
+    ) -> Result<Option<Self>, String> {
+        if faces.is_empty() || !tolerance.is_finite() || tolerance <= 0.0
+            || points.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err("Invalid wire comparison".into());
+        }
+        let point = |i: usize| points[i].map(f64::from);
+        let mut normals = Vec::with_capacity(faces.len());
+        let mut ids = std::collections::HashMap::new();
+        let mut edges = Vec::new();
+        let mut uses = Vec::new();
+        for (face, &ring) in faces.iter().enumerate() {
+            if ring.len() < 3 || ring.iter().any(|&i| i >= points.len()) {
+                return Err("Invalid wire polygon".into());
+            }
+            let area = crate::boundary::polygon_vector(ring.iter().copied().map(point), false);
+            let normal = Vec3::from_array(area);
+            normals.push(normal / normal.len().max(1e-12));
+            // Diagnostic input can contain repeated corners. Keep the point
+            // edge and its zero weight rather than certifying a solid.
+            for (a, b) in crate::boundary::sides(ring) {
+                let key = crate::mesh::edge_key(a, b);
+                let id = *ids.entry(key).or_insert_with(|| {
+                    edges.push(key);
+                    uses.push(([0; 2], 0));
+                    edges.len() - 1
+                });
+                if edges.len() > budget {
+                    return Ok(None);
+                }
+                let (pair, count) = &mut uses[id];
+                if *count < 2 {
+                    pair[*count] = face;
+                }
+                *count += 1;
+            }
+        }
+        drop(ids);
+        let mut counts = Vec::with_capacity(edges.len());
+        let mut total = 0;
+        for &(a, b) in &edges {
+            let start = Vec3::from_array(point(a));
+            let delta = Vec3::from_array(point(b)) - start;
+            let length = delta.len();
+            let count = (length / tolerance).ceil().clamp(1.0, 512.0) as usize;
+            if count > budget - total {
+                return Ok(None);
+            }
+            total += count;
+            counts.push(count);
+        }
+        let mut data = Self {
+            positions: Vec::with_capacity(total),
+            directions: Vec::with_capacity(total),
+            mass: Vec::with_capacity(total),
+            edges: Vec::with_capacity(total),
+            sharp: Vec::with_capacity(edges.len()),
+        };
+        let limit = 25.0_f64.to_radians().cos();
+        for (id, ((a, b), count)) in edges.into_iter().zip(counts).enumerate() {
+            let start = Vec3::from_array(point(a));
+            let delta = Vec3::from_array(point(b)) - start;
+            let length = delta.len();
+            let sharp = match uses[id] {
+                ([a, b], 2) => normals[a].dot(normals[b]) < limit,
+                _ => true,
+            };
+            data.sharp.push(u8::from(sharp));
+            let axis = (delta / length.max(1e-10)).to_array();
+            let mass = (length / count as f64) * if sharp { 2.0 } else { 1.0 };
+            for i in 0..count {
+                let t = (i as f64 + 0.5) / count as f64;
+                data.positions.push((start + delta * t).to_array());
+                data.directions.push(axis);
+                data.mass.push(mass);
+                data.edges.push(id as i64);
+            }
+        }
+        Ok(Some(data))
+    }
+}
+
+/// Match oriented edge samples in both directions. Each row is a point and
+/// a tangent. Mark all counterparts, even when several share a single hit.
+pub fn edge_sample_matches(
+    left: &[[[f64; 3]; 2]],
+    right: &[[[f64; 3]; 2]],
+    bounds: [[f32; 3]; 2],
+    tolerance: f64,
+) -> Result<Vec<u8>, String> {
+    let [low, high] = bounds;
+    let extent: [f32; 3] = std::array::from_fn(|i| high[i] - low[i]);
+    if !tolerance.is_finite() || tolerance <= 0.0
+        || extent.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || left.iter().chain(right).flatten().flatten().any(|v| !v.is_finite())
+    {
+        return Err("Invalid edge comparison".into());
+    }
+    let span = extent.into_iter().fold(0.0, f32::max);
+    let width = (tolerance * 2.01).max(f64::from(span) / (1 << 20) as f64);
+    let cell = |p: [f64; 3], shift: f64| -> [i32; 3] {
+        std::array::from_fn(|i| {
+            let at = (p[i] - f64::from(low[i])) / width;
+            (at - shift).floor() as i32
+        })
+    };
+    let mut bins = std::collections::HashMap::<_, Vec<usize>>::new();
+    for (j, &[point, _]) in right.iter().enumerate() {
+        bins.entry(cell(point, 0.0)).or_default().push(j);
+    }
+    // Preserve the XYZ reduction order at the alignment and distance limits.
+    let dot = |a: [f64; 3], b: [f64; 3]| (a[0] * b[0] + a[2] * b[2]) + a[1] * b[1];
+    let limit = tolerance * tolerance;
+    let mut hits = vec![0; left.len() + right.len()];
+    let (found, used) = hits.split_at_mut(left.len());
+    for (i, &[point, axis]) in left.iter().enumerate() {
+        let lower = cell(point, 0.5);
+        // Width exceeds the diameter, so at most two bins per axis intersect.
+        for mask in 0..8 {
+            let key: [i32; 3] = std::array::from_fn(|k| lower[k].saturating_add((mask >> k) & 1));
+            let Some(indices) = bins.get(&key) else { continue };
+            for &j in indices {
+                if found[i] != 0 && used[j] != 0 {
+                    continue;
+                }
+                let [target, direction] = right[j];
+                let delta = std::array::from_fn(|k| point[k] - target[k]);
+                if dot(delta, delta) <= limit && dot(axis, direction).abs() >= 0.94 {
+                    found[i] = 1;
+                    used[j] = 1;
+                }
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// Preserve sample order and retain only the weight of unmatched samples.

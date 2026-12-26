@@ -107,6 +107,18 @@ fn find_vertex_score(cache_pos: i32, active_tris: u32) -> f32 {
     score
 }
 
+/// Measure a bounded delivery index stream without generating a new schedule.
+pub fn delivery_cache(indices: &[u32], vertex_count: usize) -> Result<VertexCacheStats, String> {
+    if !(1..=4_000_000).contains(&vertex_count)
+        || !(3..=12_000_000).contains(&indices.len())
+        || indices.len() % 3 != 0
+        || indices.iter().any(|&i| i as usize >= vertex_count)
+    {
+        return Err("Invalid delivery draw buffer".into());
+    }
+    Ok(analyze_vertex_cache(indices, vertex_count, MAX_VERTEX_CACHE_SIZE))
+}
+
 /// Triangle order and cache measurements for one opaque indexed draw.
 #[derive(Debug)]
 pub struct DrawOrder {
