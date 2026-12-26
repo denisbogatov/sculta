@@ -8060,6 +8060,80 @@ impl TerminalPatch<'_> {
         Ok(())
     }
 }
+/// Orthogonal rulers from the unbounded line of an edge to four strip corners.
+/// The simple strip has no projected-sector exceptions.
+///
+/// ```
+/// use sculta_core::{math::Vec3,spatial::strip_rulers};
+/// let ends=[Vec3::ZERO,Vec3::X];
+/// let corners=[Vec3::Y,Vec3::X+Vec3::Y,Vec3::X+Vec3::Z,Vec3::Z];
+/// let rulers=strip_rulers(ends,corners,1.,1e-6).unwrap();
+/// assert_eq!(rulers[1],[Vec3::X,corners[1]]);
+/// assert!(strip_rulers(ends,corners,1.0000015,1e-6).is_err());
+/// assert!(strip_rulers([ends[0];2],corners,1.,1e-6).is_err());
+/// ```
+pub fn strip_rulers(
+    ends: [Vec3; 2],
+    outer: [Vec3; 4],
+    width: f64,
+    tolerance: f64,
+) -> Result<[[Vec3; 2]; 4], String> {
+    let axis = strip_axis(ends)?;
+    let rulers = outer.map(|p| [ends[0] + axis * (p - ends[0]).dot(axis), p]);
+    check_strip_distances(ends[0], axis, outer, width, tolerance, [false; 4])?;
+    Ok(rulers)
+}
+
+fn strip_axis([a, b]: [Vec3; 2]) -> Result<Vec3, String> {
+    let ray = b - a;
+    let len = ray.len();
+    if !len.is_finite() || len <= 1e-12 {
+        return Err("Unresolvable profile offset".into());
+    }
+    Ok(ray / len)
+}
+
+fn check_strip_distances(
+    origin: Vec3,
+    axis: Vec3,
+    outer: [Vec3; 4],
+    width: f64,
+    tolerance: f64,
+    exceptions: [bool; 4],
+) -> Result<(), String> {
+    if !width.is_finite() || width <= 0. || !tolerance.is_finite() || tolerance < 0. {
+        return Err("Invalid profile offset".into());
+    }
+    for (i, p) in outer.into_iter().enumerate() {
+        let distance = (p - origin).cross(axis).len();
+        if !distance.is_finite() || ((distance - width).abs() > tolerance && !exceptions[i]) {
+            return Err("Profile offset mismatch".into());
+        }
+    }
+    Ok(())
+}
+
+/// Check a serialized guide independently of the chosen width.
+pub fn check_strip_rulers(
+    ends: [Vec3; 2],
+    rulers: [[Vec3; 2]; 4],
+    tolerance: f64,
+) -> Result<(), String> {
+    let axis = strip_axis(ends)?;
+    if !tolerance.is_finite() || tolerance < 0. {
+        return Err("Invalid ruler tolerance".into());
+    }
+    for [start, end] in rulers {
+        let error = (start - ends[0]).cross(axis).len();
+        let along = (end - start).dot(axis);
+        if !error.is_finite() || !along.is_finite() || error > tolerance || along.abs() > tolerance
+        {
+            return Err("Invalid strip ruler".into());
+        }
+    }
+    Ok(())
+}
+
 /// Check the four exterior corners in the strip's directed order.
 /// Only a previously projected sector intersection may miss an offset.
 pub fn verify_rail_offset(
@@ -8069,21 +8143,9 @@ pub fn verify_rail_offset(
     ids: [usize; 4],
     projected: [Option<usize>; 2],
 ) -> Result<(), String> {
-    let ray = b - a;
-    let len = ray.len();
-    if !len.is_finite() || len <= 1e-12 || !width.is_finite() || width <= 0. {
-        return Err("Unresolvable profile offset".into());
-    }
-    let axis = ray / len;
-    for (i, p) in outer.into_iter().enumerate() {
-        let distance = (p - a).cross(axis).len();
-        if !distance.is_finite()
-            || ((distance - width).abs() > 2e-6 && projected[i % 2] != Some(ids[i]))
-        {
-            return Err("Profile offset mismatch".into());
-        }
-    }
-    Ok(())
+    let axis = strip_axis([a, b])?;
+    let exceptions = std::array::from_fn(|i| projected[i % 2] == Some(ids[i]));
+    check_strip_distances(a, axis, outer, width, 2e-6, exceptions)
 }
 
 /// Produce a disposable triangle mesh for bevel overlap checks without
