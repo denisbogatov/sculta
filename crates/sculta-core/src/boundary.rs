@@ -2665,3 +2665,365 @@ pub fn quad_fold(
     };
     Ok((diagonal, normals[0].dot(normals[1]).clamp(-1., 1.).acos()))
 }
+
+/// Error box for two independently rounded single precision samples.
+/// Separate coordinate bounds prevent distant geometry along one axis
+/// from hiding a mismatch on another.
+#[derive(Clone, Copy)]
+pub struct PackingError(BoundaryPoint);
+
+impl PackingError {
+    pub fn between(a: BoundaryPoint, b: BoundaryPoint) -> Self {
+        let scale = a.to_array().map(f64::abs);
+        let other = b.to_array().map(f64::abs);
+        Self(BoundaryPoint::from_array(std::array::from_fn(|i| {
+            scale[i].max(other[i]).max(1e-6) * (2. * f64::from(f32::EPSILON))
+        })))
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
+    pub fn along(self, axis: BoundaryPoint) -> f64 {
+        self.0
+            .dot(BoundaryPoint::from_array(axis.to_array().map(f64::abs)))
+    }
+
+    pub fn contains(self, residual: BoundaryPoint) -> bool {
+        residual
+            .to_array()
+            .into_iter()
+            .zip(self.0.to_array())
+            .all(|(x, bound)| x.abs() <= bound)
+    }
+
+    /// Test the supporting plane, preserving constant coordinates exactly.
+    ///
+    /// ```
+    /// use sculta_core::{boundary::PackingError, math::Vec3};
+    /// let tri=[Vec3::ZERO, Vec3::X, Vec3::Y];
+    /// assert!(PackingError::on_plane(Vec3::X*0.25, &tri));
+    /// assert!(!PackingError::on_plane(Vec3::X*1e6 + Vec3::Z*1e-14, &tri));
+    /// assert!(!PackingError::on_plane(Vec3::ZERO, &[Vec3::ZERO;3]));
+    /// ```
+    pub fn on_plane(p: BoundaryPoint, tri: &[BoundaryPoint; 3]) -> bool {
+        let [a, b, c] = *tri;
+        let axis = (b - a).cross(c - a);
+        if !p.is_finite() || !axis.is_finite() || axis.len_sq() == 0. {
+            return false;
+        }
+        let constant =
+            |u: BoundaryPoint| (p - a).dot(u) != 0. && (b - a).dot(u) == 0. && (c - a).dot(u) == 0.;
+        if [BoundaryPoint::X, BoundaryPoint::Y, BoundaryPoint::Z]
+            .into_iter()
+            .any(constant)
+        {
+            return false;
+        }
+        let envelope = Self::between(p, a)
+            .union(Self::between(p, b))
+            .union(Self::between(p, c));
+        (p - a).dot(axis).abs() <= envelope.along(axis)
+    }
+}
+
+/// A displacement recovered from directed base and cap rings. The maximum
+/// plane error is useful for subsequent donor validation.
+pub struct PackedShift {
+    pub displacement: BoundaryPoint,
+    pub plane_error: f64,
+}
+
+impl PackedShift {
+    /// Recover a positive normal extrusion or a negative constant-width
+    /// inset from corresponding samples. The original and rounded base
+    /// must already have been paired. No search for a different winding.
+    ///
+    /// ```
+    /// use sculta_core::{boundary::PackedShift, math::Vec3};
+    /// let q=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+    /// let mut top=q.map(|p|p*0.8+Vec3::new(0.1,0.1,-0.2));
+    /// let r=PackedShift::recover(&q,&q,&top,true).unwrap();
+    /// assert_eq!(r.displacement,Vec3::Z*(-0.2));
+    /// top[2].x+=0.01;
+    /// assert!(PackedShift::recover(&q,&q,&top,true).is_none());
+    /// ```
+    pub fn recover(
+        original: &[BoundaryPoint],
+        base: &[BoundaryPoint],
+        cap: &[BoundaryPoint],
+        inset: bool,
+    ) -> Option<Self> {
+        let n = base.len();
+        if n < 3
+            || (inset && n != 4)
+            || original.len() != n
+            || cap.len() != n
+            || original
+                .iter()
+                .chain(base)
+                .chain(cap)
+                .any(|p| !p.is_finite())
+        {
+            return None;
+        }
+        let axis = |ring: &[BoundaryPoint]| {
+            let mut mesh = crate::mesh::PolyMesh::new();
+            mesh.verts = ring.to_vec();
+            mesh.add_face((0..n).collect::<Vec<_>>(), 0, None);
+            mesh.face_normal(0)
+        };
+        let normal = axis(original);
+        if !normal.is_finite()
+            || normal.len_sq() < 0.5
+            || original.iter().any(|&p| {
+                (p - original[0]).dot(normal).abs()
+                    > PackingError::between(p, original[0]).along(normal)
+            })
+        {
+            return None;
+        }
+        let direction = if inset { normal } else { axis(base) };
+        let top_axis = axis(cap);
+        if !direction.is_finite()
+            || direction.dot(normal) < 1. - 1e-6
+            || !top_axis.is_finite()
+            || top_axis.dot(direction) <= 0.
+        {
+            return None;
+        }
+        let step = |i: usize| cap[i] - base[i];
+        let error = |i: usize| PackingError::between(base[i], cap[i]);
+        let depth = step(0).dot(direction);
+        let displacement = direction * depth;
+        if !displacement.is_finite() {
+            return None;
+        }
+        let plane_error = (0..n).map(|i| error(i).along(normal)).fold(0., f64::max);
+        if !inset {
+            if depth <= error(0).along(direction)
+                || (0..n).any(|i| !error(i).contains(step(i) - displacement))
+            {
+                return None;
+            }
+        } else {
+            let envelope = (1..n).fold(error(0), |e, i| e.union(error(i)));
+            let height = envelope.along(normal);
+            let width = step(0).dot(normal.cross((base[1] - base[0]).normalized()));
+            if depth >= -height || !width.is_finite() || width <= 0. {
+                return None;
+            }
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let edge = (base[j] - base[i]).normalized();
+                let side = normal.cross(edge);
+                let eps = envelope.along(side);
+                if !edge.is_finite()
+                    || edge.len_sq() < 0.5
+                    || width <= eps
+                    || (base[i] - base[0]).dot(normal).abs() > height
+                    || (step(i).dot(normal) - depth).abs() > height
+                    || [i, j]
+                        .into_iter()
+                        .any(|v| (step(v).dot(side) - width).abs() > eps)
+                    || (cap[j] - cap[i]).dot(edge) <= envelope.along(edge)
+                    || [base, cap]
+                        .into_iter()
+                        .any(|ring| (2..n).any(|k| (ring[(i + k) % n] - ring[i]).dot(side) <= eps))
+                {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            displacement,
+            plane_error,
+        })
+    }
+}
+
+impl PackingError {
+    /// A convex chart domain allowing at most a single precision
+    /// displacement from the supporting plane for quadrilaterals.
+    pub fn convex_domain(points: &[BoundaryPoint], normal: BoundaryPoint, limit: f64) -> bool {
+        let n = points.len();
+        if n < 3 || !normal.is_finite() || normal.len_sq() == 0. || !limit.is_finite() || limit < 0.
+        {
+            return false;
+        }
+        let size = points
+            .iter()
+            .map(|&p| (p - points[0]).len())
+            .fold(0., f64::max);
+        if !size.is_finite() || size == 0. {
+            return false;
+        }
+        let slack = if n == 4 {
+            (size * f64::from(f32::EPSILON)).min(limit)
+        } else {
+            0.
+        };
+        points.iter().enumerate().all(|(i, &a)| {
+            let edge = points[(i + 1) % n] - a;
+            (a - points[0]).dot(normal).abs() <= (size * 1e-10).max(slack)
+                && points
+                    .iter()
+                    .all(|&b| edge.cross(b - a).dot(normal) >= -size * size * 1e-12)
+        })
+    }
+
+    /// Check the translated analytic support of a paired ring. A band
+    /// changes shape in its plane, a rigid translation must keep every
+    /// component of the displacement.
+    pub fn support(
+        surface: &crate::AnalyticSurface,
+        normal: BoundaryPoint,
+        base: &[BoundaryPoint],
+        cap: &[BoundaryPoint],
+        band: Option<&PackedShift>,
+        precision: f64,
+    ) -> Option<crate::AnalyticSurface> {
+        if base.len() < 3
+            || base.len() != cap.len()
+            || !precision.is_finite()
+            || precision < 0.
+            || !normal.is_finite()
+            || normal.len_sq() < 0.5
+        {
+            return None;
+        }
+        let shift = band.map_or_else(
+            || normal * (cap[0] - base[0]).dot(normal),
+            |s| s.displacement,
+        );
+        if !shift.is_finite() {
+            return None;
+        }
+        let moved = surface.translated(shift);
+        for (&a, &b) in base.iter().zip(cap) {
+            if !a.is_finite() || !b.is_finite() {
+                return None;
+            }
+            let bounds = Self::between(a, b);
+            let eps = if band.is_some() {
+                bounds.along(normal) + precision
+            } else {
+                let full = Self(bounds.0 + BoundaryPoint::splat(precision));
+                if !full.contains(b - a - shift) {
+                    return None;
+                }
+                full.along(normal)
+            };
+            let distance = moved.signed_distance(b).abs();
+            if !distance.is_finite() || distance > eps {
+                return None;
+            }
+        }
+        Some(moved)
+    }
+}
+
+/// Recovery for the two native orderings: a lifted face stays in its
+/// old slot with sides appended, a recess inserts sides before its cap.
+/// Retained faces must still start at the same corner.
+pub struct PackedBand {
+    pub band: FaceBand,
+    pub base: Vec<usize>,
+    pub shift: PackedShift,
+    pub inset: bool,
+}
+
+impl ComponentRemap {
+    /// The caller verifies the retained point positions at its storage
+    /// precision. Require complete point coverage and one replaced face.
+    pub fn packed_band(
+        &self,
+        before: &crate::mesh::PolyMesh,
+        after: &crate::mesh::PolyMesh,
+        donor: usize,
+        added: &[usize],
+    ) -> Option<PackedBand> {
+        let source = &before.faces.get(donor)?.verts;
+        let n = source.len();
+        if n < 3
+            || self.before != before.verts.len()
+            || self.targets.len() != self.before
+            || self.sources.len() != after.verts.len()
+            || self.before.checked_add(n)? != after.verts.len()
+            || before.faces.len().checked_add(n)? != after.faces.len()
+            || added.len() != n + 1
+            || added[0] != donor
+        {
+            return None;
+        }
+        let rows = added
+            .iter()
+            .map(|&id| Some(after.faces.get(id)?.verts.as_slice()))
+            .collect::<Option<Vec<_>>>()?;
+        let mut band = self.face_band(source, &rows)?;
+        if band.start != 0 {
+            return None;
+        }
+        let inset = band.cap != 0;
+        if inset {
+            if n != 4
+                || band.cap != n
+                || !added.iter().copied().eq(donor..=donor + n)
+                || !band.walls.iter().copied().eq(0..n)
+            {
+                return None;
+            }
+        } else if !added[1..]
+            .iter()
+            .copied()
+            .eq(before.faces.len()..after.faces.len())
+        {
+            return None;
+        }
+        for (i, face) in before.faces.iter().enumerate() {
+            if i == donor {
+                continue;
+            }
+            let j = if inset && i > donor { i + n } else { i };
+            let row = &after.faces[j].verts;
+            if face.verts.len() != row.len()
+                || face
+                    .verts
+                    .iter()
+                    .zip(row.iter())
+                    .any(|(a, b)| self.targets.get(a) != Some(b))
+            {
+                return None;
+            }
+        }
+        band.cap = added[band.cap];
+        for id in &mut band.walls {
+            *id = added[*id];
+        }
+        let base = self.picks(source).ok()?;
+        let positions = |ids: &[usize], pts: &[BoundaryPoint]| {
+            ids.iter()
+                .map(|&v| pts.get(v).copied())
+                .collect::<Option<Vec<_>>>()
+        };
+        let original = positions(source, &before.verts)?;
+        let rounded = positions(&base, &after.verts)?;
+        let corners = positions(&after.faces[band.cap].verts, &after.verts)?;
+        let shift = PackedShift::recover(&original, &rounded, &corners, inset)?;
+        if inset
+            && band.walls.iter().any(|&id| {
+                let axis = after.face_normal(id);
+                !axis.is_finite() || axis.dot(shift.displacement) >= 0.
+            })
+        {
+            return None;
+        }
+        Some(PackedBand {
+            band,
+            base,
+            shift,
+            inset,
+        })
+    }
+}
