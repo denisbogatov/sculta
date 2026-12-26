@@ -2161,6 +2161,80 @@ pub fn make_sheet(
     Ok(m)
 }
 
+/// Build a single-sided open surface sheet (`t = 0`, half the triangles, no back/rim faces)
+/// intended for thin leaves, sails, and game props outside `--strict` (#167).
+pub fn make_sheet_open(
+    grid: &[Vec<Vec3>],
+    wrap_u: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let rows = grid.len();
+    if rows < 2 {
+        return Err("sheet requires at least 2 rows of 3D points".into());
+    }
+    let cols = grid[0].len();
+    let min_cols = if wrap_u { 3 } else { 2 };
+    if cols < min_cols {
+        return Err(format!(
+            "sheet requires at least {min_cols} columns per row (got {cols})"
+        ));
+    }
+    if rows * cols > 65_536 {
+        return Err(format!("sheet grid too large ({rows}x{cols} > 65536 vertices)"));
+    }
+    for (r, row) in grid.iter().enumerate() {
+        if row.len() != cols {
+            return Err(format!(
+                "sheet row {r} has {} points, expected uniform {cols}",
+                row.len()
+            ));
+        }
+        for p in row {
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Err("sheet grid contains non-finite coordinates".into());
+            }
+        }
+    }
+
+    let n_u = if wrap_u { cols } else { cols - 1 };
+    let mut m = PolyMesh::new();
+    let mut idx = vec![vec![0usize; cols]; rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            idx[r][c] = m.add_vert(grid[r][c]);
+        }
+    }
+    for r in 0..(rows - 1) {
+        for c in 0..n_u {
+            let cn = (c + 1) % cols;
+            let quad = [idx[r][c], idx[r][cn], idx[r + 1][cn], idx[r + 1][c]];
+            let mut dedup: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+            for &vi in &quad {
+                let p = m.verts[vi];
+                let dup = dedup
+                    .last()
+                    .is_some_and(|&prev| (m.verts[prev] - p).len_sq() < 1e-24);
+                if !dup {
+                    dedup.push(vi);
+                }
+            }
+            if dedup.len() >= 3
+                && (m.verts[dedup[0]] - m.verts[*dedup.last().unwrap_or(&dedup[0])]).len_sq()
+                    < 1e-24
+            {
+                dedup.pop();
+            }
+            if dedup.len() >= 3 {
+                m.add_face(dedup, op_id, Some("front"));
+            }
+        }
+    }
+    if m.faces.is_empty() {
+        return Err("open sheet produced no non-degenerate faces".into());
+    }
+    Ok(m)
+}
+
 /// Rings per pitch that `make_thread` keeps for the trapezoid profile.
 pub const THREAD_RINGS_PER_PITCH: usize = 8;
 /// Upper bound on thread rings (256 turns at full resolution; 2048 x 96 segs < 200k verts).

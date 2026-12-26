@@ -4212,29 +4212,20 @@ impl RelativeCage {
 /// assert!(part.verts.iter().any(|v|(v.x-0.00032455532).abs()<1e-10 && (v.y+0.002).abs()<1e-10));
 /// ```
 pub fn section_grid(rows: &[Vec<[f64; 3]>], closed: bool) -> Result<crate::mesh::PolyMesh, String> {
-    let n = rows.first().map_or(0, Vec::len);
-    if rows.len() < 2 || n < if closed { 3 } else { 2 } || rows.iter().any(|r| r.len() != n) {
-        return Err("expected matching rows".into());
+    let grid = rows
+        .iter()
+        .map(|r| r.iter().copied().map(Vec3::from_array).collect())
+        .collect::<Vec<_>>();
+    let mut mesh = crate::primitives::make_sheet_open(&grid, closed, 0)?;
+    let n = grid[0].len();
+    if closed && grid.iter().any(|r| (r[0] - r[n - 1]).len() < 1e-8) {
+        return Err("Omit the repeated closure point".into());
     }
-    let mut mesh = crate::mesh::PolyMesh::new();
-    for row in rows {
-        if closed && (Vec3::from_array(row[0]) - Vec3::from_array(row[n - 1])).len() < 1e-8 {
-            return Err("Omit the repeated closure point".into());
-        }
-        for &v in row {
-            let p = Vec3::from_array(v);
-            if !p.is_finite() {
-                return Err("invalid section point".into());
-            }
-            mesh.add_vert(p);
-        }
-    }
-    for i in 0..rows.len() - 1 {
-        for j in 0..if closed { n } else { n - 1 } {
-            let a = i * n + j;
-            let b = i * n + (j + 1) % n;
-            mesh.add_face([a, b, b + n, a + n], 0, None);
-        }
+    let columns = if closed { n } else { n - 1 };
+    if mesh.faces.len() != (rows.len() - 1) * columns
+        || mesh.faces.iter().any(|q| q.verts.len() != 4)
+    {
+        return Err("Collapsed section corner".into());
     }
     if closed {
         mesh.add_face((0..n).rev().collect::<Vec<_>>(), 0, None);
