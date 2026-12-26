@@ -3945,6 +3945,139 @@ impl ReliefPatch {
     }
 }
 
+/// Extend the nearest opposed quad toward a support plane in metres.
+/// Uses ordinary cap and wall extrusion, then adapts each cap corner to its
+/// own signed distance. Returns positions and directed loops only.
+/// Callers still check collisions and carry attributes by directed corners.
+pub fn reach_plane(
+    source: &crate::mesh::PolyMesh,
+    origin: Vec3,
+    normal: Vec3,
+    fraction: f64,
+    gap: [f64; 2],
+    cosine: f64,
+) -> Result<(usize, Vec<[f64; 3]>, Vec<Vec<usize>>), String> {
+    use crate::{
+        boundary::{check_solid, polygon_vector},
+        ops::extrude_faces,
+        selector::FaceSelector,
+    };
+    if !origin.is_finite()
+        || !normal.is_finite()
+        || (normal.len_sq() - 1.).abs() > 1e-6
+        || !(fraction > 0. && fraction <= 1.)
+        || !(gap[0] > 0. && gap[0] <= gap[1] && gap[1].is_finite())
+        || !(cosine > 0. && cosine <= 1.)
+    {
+        return Err("invalid support plane or reach".into());
+    }
+    check_solid(source, 1e-12)?;
+    let limit = gap[1].min(0.25 * Envelope::measure(source.verts.iter().copied())?.longest);
+    let distance = |v: Vec3| (v - origin).dot(normal);
+    let mut best = None;
+    for (i, f) in source.faces.iter().enumerate() {
+        if f.verts.len() != 4
+            || f.verts
+                .iter()
+                .any(|&v| !(gap[0]..=limit).contains(&distance(source.verts[v])))
+        {
+            continue;
+        }
+        let n = Vec3::from_array(polygon_vector(
+            f.verts.iter().map(|&v| source.verts[v].to_array()),
+            true,
+        ));
+        if n.dot(normal) > -cosine * n.len() {
+            continue;
+        }
+        let score = (source.face_centroid(i) - origin).len_sq();
+        if best.is_none_or(|(d, _)| score < d) {
+            best = Some((score, i))
+        }
+    }
+    let (_, face) = best.ok_or("No compatible rear face near the recorded mounting plane")?;
+    let mut marked = source.clone();
+    for (i, f) in marked.faces.iter_mut().enumerate() {
+        f.op_id = u32::from(i == face);
+        f.surface = None;
+    }
+    let mut out = extrude_faces(
+        &marked,
+        &FaceSelector::Op(1),
+        fraction * distance(source.face_centroid(face)),
+        Some(-normal),
+        2,
+    )?;
+    let n = source.verts.len();
+    let m = source.faces.len();
+    if out.verts.len() != n + 4 || out.faces.len() != m + 4 || out.faces[face].verts.len() != 4 {
+        return Err("unexpected extrusion layout".into());
+    }
+    let rim = &source.faces[face].verts;
+    for (j, &v) in rim.iter().enumerate() {
+        let cap = out.faces[face].verts[j];
+        if cap < n {
+            return Err("missing duplicated corner".into());
+        }
+        let p = source.verts[v];
+        out.verts[cap] = p - normal * (fraction * distance(p));
+        let prev = rim[(j + 3) % 4];
+        let k = (m + j..m + 4)
+            .find(|&k| out.faces[k].verts.starts_with(&[prev, v]))
+            .ok_or("missing directed wall")?;
+        out.faces.swap(m + j, k);
+    }
+    check_solid(&out, 1e-12)?;
+    Ok((
+        face,
+        out.verts.into_iter().map(Vec3::to_array).collect(),
+        out.faces.into_iter().map(|q| q.verts.to_vec()).collect(),
+    ))
+}
+
+/// Recheck a stored mount using a metric position tolerance independent
+/// of the dimensionless per-component basis tolerance.
+///
+/// ```
+/// use sculta_core::{spatial::check_mount,math::Vec3};
+/// let axes=Vec3::euler_xyz_deg_matrix(0.,0.,0.);
+/// let turned=Vec3::euler_xyz_deg_matrix(19.,-23.,11.);
+/// let p=Vec3::Y;
+/// assert!(check_mount(p,p,Some([turned,turned]),5e-6,2e-6).is_ok());
+/// assert!(check_mount(p,p,Some([turned,axes]),5e-6,2e-6).is_err());
+/// assert!(check_mount(p,p+Vec3::new(4e-6,4e-6,0.),None,5e-6,2e-6).is_err());
+/// ```
+pub fn check_mount(
+    point: Vec3,
+    expected: Vec3,
+    frames: Option<[[[f64; 3]; 3]; 2]>,
+    tolerance: f64,
+    basis_tolerance: f64,
+) -> Result<(), String> {
+    if !point.is_finite()
+        || !expected.is_finite()
+        || !tolerance.is_finite()
+        || tolerance < 0.
+        || !basis_tolerance.is_finite()
+        || basis_tolerance < 0.
+        || (point - expected).len() > tolerance
+    {
+        return Err("mount position changed".into());
+    }
+    if let Some([a, b]) = frames {
+        crate::quad_ring::PointFrame::new(Vec3::ZERO, a)?;
+        crate::quad_ring::PointFrame::new(Vec3::ZERO, b)?;
+        if a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .any(|(x, y)| (x - y).abs() > basis_tolerance)
+        {
+            return Err("mount frame changed".into());
+        }
+    }
+    Ok(())
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
