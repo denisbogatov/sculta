@@ -6656,6 +6656,225 @@ impl StripCollar {
     }
 }
 
+/// Unit direction from quad diagonals, retaining the supplied lower
+/// bound for near-zero areas instead of amplifying numerical noise.
+pub fn quad_direction(points: [[f64; 3]; 4], floor: f64) -> Result<Vec3, String> {
+    let n = Vec3::from_array(crate::boundary::quad_vector(points));
+    if !(floor.is_finite() && floor > 0. && n.is_finite() && n.len().is_finite()) {
+        return Err("Invalid quadrilateral direction".into());
+    }
+    Ok(n / n.len().max(floor))
+}
+
+/// A shared edge with supporting displacements from each alternative.
+/// Depth uses metres and is zero for conflicting signed suggestions.
+pub struct SupportedPair {
+    pub pair: [usize; 2],
+    pub edge: [usize; 2],
+    pub direction: Vec3,
+    pub depth: f64,
+    pub allowed: Vec<usize>,
+    pub turns: Vec<[[usize; 4]; 2]>,
+}
+
+impl SupportedPair {
+    /// Rank in first-edge order on equal support, and offer alternate
+    /// diagonals only for nearly flat patches with improved corner angles.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::SupportedPair,math::Vec3};
+    /// let p=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y,Vec3::X*2.,Vec3::X*2.+Vec3::Y];
+    /// let m=vec![(0,Vec3::Z*0.002)];
+    /// let r=SupportedPair::rank(&p,&[&[0,1,2,3],&[1,4,5,2]],&[0,1],&[m.clone(),m],1,true).unwrap();
+    /// assert_eq!((r[0].edge,r[0].depth),([1,2],0.002));
+    /// ```
+    pub fn rank(
+        points: &[Vec3],
+        rows: &[&[usize]],
+        scope: &[usize],
+        motions: &[Vec<(usize, Vec3)>],
+        limit: usize,
+        turns: bool,
+    ) -> Result<Vec<Self>, String> {
+        use crate::boundary::{PolygonFrame, polygon_edges};
+        use std::collections::{BTreeMap, BTreeSet};
+        let graph = polygon_edges(rows.iter().copied())?;
+        let edges = graph.edges.iter().copied().collect::<BTreeSet<_>>();
+        let mut normals = BTreeMap::new();
+        let coords = |q: [usize; 4]| q.map(|j| points[j].to_array());
+        for &i in scope {
+            let row = *rows.get(i).ok_or("Unknown scope polygon")?;
+            if row.len() != 4 {
+                continue;
+            }
+            if row.iter().any(|&v| v >= points.len()) {
+                return Err("Unknown quad vertex".into());
+            }
+            normals.insert(i, quad_direction(coords(row.try_into().unwrap()), 1e-12)?);
+        }
+        let mut inputs = Vec::new();
+        if motions.is_empty() {
+            return Ok(vec![]);
+        }
+        for moves in motions {
+            let mut field = BTreeMap::new();
+            for &(id, d) in moves {
+                if id >= points.len() || !d.is_finite() || field.insert(id, d).is_some() {
+                    return Err("Invalid displacement sample".into());
+                }
+            }
+            inputs.push(field);
+        }
+        let mut ranked = Vec::new();
+        for (&edge, owners) in graph.edges.iter().zip(graph.owners) {
+            let &[a, b] = owners.as_slice() else { continue };
+            let (Some(&na), Some(&nb)) = (normals.get(&a), normals.get(&b)) else {
+                continue;
+            };
+            if na.dot(nb) < 0.965 {
+                continue;
+            }
+            let direction = (na + nb).normalized();
+            let ids = rows[a]
+                .iter()
+                .chain(rows[b])
+                .copied()
+                .collect::<BTreeSet<_>>();
+            if ids.len() != 6 {
+                continue;
+            }
+            let mut depth = 0f64;
+            let mut support = 0;
+            let mut pos = false;
+            let mut neg = false;
+            for field in &inputs {
+                let mut d = ids
+                    .iter()
+                    .filter_map(|id| field.get(id).map(|p| p.dot(direction)))
+                    .collect::<Vec<_>>();
+                if d.is_empty() {
+                    support = 0;
+                    break;
+                }
+                support += d.len();
+                d.sort_by(f64::total_cmp);
+                let m = (d[d.len() / 2] + d[(d.len() - 1) / 2]) * 0.5;
+                if !m.is_finite() {
+                    return Err("Unrepresentable displacement".into());
+                }
+                pos |= m > 0.0001;
+                neg |= m < -0.0001;
+                if m.abs() > depth.abs() {
+                    depth = m
+                }
+            }
+            if support == 0 {
+                continue;
+            }
+            if pos && neg {
+                depth = 0.
+            }
+            let count = support as f64;
+            let score = count * depth.abs().min(0.025) + 0.0001 * count;
+            ranked.push((score, [a, b], edge, direction, depth));
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut results = Vec::new();
+        for (_, pair, edge, direction, depth) in ranked.into_iter().take(limit) {
+            let allowed = normals
+                .iter()
+                .filter_map(|(&i, &n)| (n.dot(direction) > 0.96).then_some(i))
+                .collect();
+            let mut result = Self {
+                pair,
+                edge,
+                direction,
+                depth,
+                allowed,
+                turns: Vec::new(),
+            };
+            if turns {
+                let picked = pair.map(|i| rows[i]);
+                if let Ok(rim) = patch_rim(&picked, true) {
+                    let quality = |q: [usize; 4]| -> Result<f64, String> {
+                        let xyz = coords(q);
+                        let mut frame = PolygonFrame::measure(&xyz, true, 1e-14)?;
+                        frame.normal = direction;
+                        Ok(frame.minimum_turn(&xyz, 0.00025))
+                    };
+                    let prior = quality(picked[0].try_into().unwrap())?
+                        .min(quality(picked[1].try_into().unwrap())?);
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for &id in &rim {
+                        let h = points[id].dot(direction);
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                    for shift in 0..3 {
+                        let [a, b, c, d, e, f]: [usize; 6] =
+                            std::array::from_fn(|k| rim[(k + shift) % 6]);
+                        if edges.contains(&[a.min(d), a.max(d)])
+                            || hi - lo > (points[d] - points[a]).len() * 0.035
+                        {
+                            continue;
+                        }
+                        let next = [[a, b, c, d], [d, e, f, a]];
+                        if quality(next[0])?.min(quality(next[1])?) >= (prior + 0.04).max(0.25) {
+                            result.turns.push(next)
+                        }
+                    }
+                }
+            }
+            results.push(result)
+        }
+        Ok(results)
+    }
+}
+/// Validate outward corner samples on two regions before marking the
+/// directed interface. Require close agreement on marked flat caps and
+/// a common hemisphere on the remaining faces. Order follows face corners.
+///
+/// ```
+/// use sculta_core::{spatial::checked_interface,math::Vec3};
+/// let n=[Vec3::Z;6];
+/// let rows:&[&[usize]]=&[&[0,1,2],&[0,2,1]];
+/// assert_eq!(checked_interface(rows,&[true,false],&n,&n).unwrap().len(),6);
+/// let mut other=n;
+/// other[0]=Vec3::X;
+/// assert!(checked_interface(rows,&[true,false],&other,&n).is_err());
+/// ```
+pub fn checked_interface(
+    rows: &[&[usize]],
+    marked: &[bool],
+    samples: &[Vec3],
+    reference: &[Vec3],
+) -> Result<Vec<usize>, String> {
+    if rows.len() != marked.len()
+        || samples.len() != reference.len()
+        || rows.iter().map(|q| q.len()).sum::<usize>() != samples.len()
+    {
+        return Err("Incomplete interface samples".into());
+    }
+    let marks = rows
+        .iter()
+        .zip(marked)
+        .flat_map(|(q, &cap)| std::iter::repeat_n(cap, q.len()));
+    for ((&value, &placed), cap) in samples.iter().zip(reference).zip(marks) {
+        let agreement = value.dot(placed);
+        if !value.is_finite()
+            || !placed.is_finite()
+            || !agreement.is_finite()
+            || (value.len() - 1.).abs() > 1e-6
+            || agreement <= 0.
+            || (cap && agreement < 1. - 1e-5)
+        {
+            return Err("Invalid interface normal".into());
+        }
+    }
+    crate::boundary::interface_corners(rows, marked)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
