@@ -3596,6 +3596,215 @@ impl RidgeBreak {
     }
 }
 
+impl WitnessFit {
+    /// Fixed targets for assembly and grazing views of a panel, in millimetres.
+    /// Subtract the assembly target before rotating to preserve small extents
+    /// far from the origin. The detail width is independent of its view angle.
+    pub fn profile_frames(
+        points: &[[f64; 3]],
+        axes: [[f64; 3]; 2],
+        assembly: Vec3,
+        detail: Vec3,
+        span: f64,
+    ) -> Result<[[f64; 4]; 2], String> {
+        if points.is_empty() || !(span > 0.) {
+            return Err("Invalid panel frame".into());
+        }
+        let axes = axes.map(Vec3::from_array);
+        let mut extent = 0_f64;
+        for &p in points {
+            let offset = Vec3::from_array(p) - assembly;
+            for axis in axes {
+                let distance = offset.dot(axis).abs();
+                if !distance.is_finite() {
+                    return Err("Invalid panel projection".into());
+                }
+                extent = extent.max(distance);
+            }
+        }
+        let frames = [(assembly, 2.2 * extent), (detail, 1.22 * span)].map(|(target, width)| {
+            let ([x, y, z], mm) = WitnessMap::dimensions_mm(target, width, 1.);
+            [x, y, z, mm]
+        });
+        if frames.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Invalid panel frame".into());
+        }
+        Ok(frames)
+    }
+}
+
+/// A fixed photo pose. Reuse it for both the crop and its callouts;
+/// no near clipping or per-candidate fitting is permitted.
+pub struct PhotoWindow {
+    pub axes: [[f64; 3]; 3],
+    pub center: Vec3,
+    pub inverse: f64,
+    pub scale: f64,
+    pub principal: [f64; 2],
+}
+
+impl PhotoWindow {
+    pub const CLOSE: &'static str = "Geometry too close to the camera";
+
+    fn project(&self, point: [f64; 3]) -> Result<[f64; 2], String> {
+        let q = Vec3::from_array(point) - self.center;
+        let [x, y, z] = self.axes.map(|axis| q.dot(Vec3::from_array(axis)));
+        let w = 1. + self.inverse * z;
+        if w < 0.12 {
+            return Err(Self::CLOSE.into());
+        }
+        let xy = [
+            x / w * self.scale + self.principal[0],
+            y / w * -self.scale + self.principal[1],
+        ];
+        if !w.is_finite() || xy.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid photo projection".into());
+        }
+        Ok(xy)
+    }
+
+    /// The square window may extend beyond the shorter photo dimension.
+    /// Return its origin, side, reliability and feature bounds in tile space.
+    pub fn detail(
+        &self, points: &[[f64; 3]], image: [f64; 2], size: f64,
+    ) -> Result<[f64; 8], String> {
+        if points.is_empty() || image.iter().any(|&v| v <= 0. || !v.is_finite())
+            || size <= 0. || !size.is_finite()
+        {
+            return Err("Invalid detail window".into());
+        }
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for &p in points {
+            let xy = self.project(p)?;
+            for i in 0..2 {
+                lo[i] = lo[i].min(xy[i]);
+                hi[i] = hi[i].max(xy[i]);
+            }
+        }
+        let longest = image[0].max(image[1]);
+        let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let side = (extent * 1.38).max(longest * 0.19).ceil();
+        let mut reliable = side <= longest;
+        let mut result = [0.; 8];
+        for i in 0..2 {
+            let mid = (lo[i] + hi[i]) * 0.5;
+            let spare = image[i] - side;
+            let start = (mid - side * 0.5).round_ties_even().clamp(spare.min(0.), spare.max(0.));
+            reliable &= mid >= 0. && mid < image[i];
+            result[i] = start;
+            result[4 + i] = (lo[i] - start) * size / side;
+            result[6 + i] = (hi[i] - start) * size / side;
+        }
+        result[2] = side;
+        result[3] = f64::from(u8::from(reliable));
+        if result.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid detail extent".into());
+        }
+        Ok(result)
+    }
+
+    /// Rounded source pixels and floored buffer indices use different grids.
+    pub fn mark(
+        &self, point: [f64; 3], origin: [f64; 2], side: f64, size: f64,
+    ) -> Result<[f64; 4], String> {
+        let [x, y] = self.project(point)?;
+        let col = ((x - origin[0]) * size / side).floor();
+        let row = ((y - origin[1]) * size / side).floor();
+        if !(side > 0. && size > 0. && col.is_finite() && row.is_finite()) {
+            return Err("Invalid mark window".into());
+        }
+        Ok([x.round_ties_even(), y.round_ties_even(), col, row])
+    }
+}
+
+/// Bounds of the selected winners in the original full tile (detail)
+/// and in the displayed strip (comparison), both in single-resolution pixels.
+pub struct PickWindow {
+    pub detail: [usize; 3],
+    pub comparison: [usize; 4],
+}
+
+impl WitnessSampling {
+    pub fn pick_window(
+        mask: &[u8], tile: usize, height: usize, top: usize,
+    ) -> Result<Option<PickWindow>, String> {
+        if tile == 0 || height == 0 || top > tile || height > tile - top
+            || tile.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(mask.len())
+        {
+            return Err("Invalid pick window".into());
+        }
+        let mut left = 2 * tile;
+        let mut right = 0;
+        let mut first = 2 * height;
+        let mut last = 0;
+        for (y, row) in mask.chunks_exact(2 * tile).enumerate() {
+            if let Some(x) = row.iter().position(|&v| v != 0) {
+                first = first.min(y);
+                last = y;
+                left = left.min(x);
+                right = right.max(row.iter().rposition(|&v| v != 0).unwrap_or(x));
+            }
+        }
+        if first == 2 * height {
+            return Ok(None);
+        }
+        let side = tile.min(48 + (right - left).max(last - first) / 2);
+        // Keep the original supersample-index convention, without adding
+        // a pixel-centre offset. Only the detail camera uses the full tile.
+        let start = |lo: usize, hi: usize, offset: usize| {
+            let mid = (lo + hi) as f64 / 4. + offset as f64;
+            (mid - side as f64 / 2.).clamp(0., (tile - side) as f64).round_ties_even() as usize
+        };
+        Ok(Some(PickWindow {
+            detail: [start(left, right, 0), start(first, last, top), side],
+            comparison: [
+                (left / 2).saturating_sub(36),
+                (first / 2).saturating_sub(36),
+                tile.min(right / 2 + 37),
+                height.min(last / 2 + 37),
+            ],
+        }))
+    }
+}
+
+impl PhotoWindow {
+    /// Half-open rectangles for the five-pixel feature surround and the
+    /// reliable interior of the source photo. Keep source pixel indices
+    /// separate from destination tile coordinates.
+    pub fn detail_limits(
+        &self, points: &[[f64; 3]], image: [f64; 2], size: f64,
+    ) -> Result<[f64; 12], String> {
+        let frame = self.detail(points, image, size)?;
+        if size.fract() != 0. || size > u32::MAX as f64 {
+            return Err("Invalid detail resolution".into());
+        }
+        let mut result = [0.; 12];
+        result[..4].copy_from_slice(&frame[..4]);
+        for i in 0..2 {
+            result[4 + i] = (frame[4 + i] - 5.).ceil().clamp(0., size);
+            result[6 + i] = ((frame[6 + i] + 5.).floor() + 1.).clamp(0., size);
+            // Find the first included tile index in the same arithmetic
+            // order as the camera mapping, even at an exact edge.
+            let first = |limit: f64| {
+                let (mut lo, mut hi) = (0, size as u32);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if mid as f64 * frame[2] / size + frame[i] < limit {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo as f64
+            };
+            result[8 + i] = first(3.);
+            result[10 + i] = first(image[i] - 3.);
+        }
+        Ok(result)
+    }
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {

@@ -642,6 +642,11 @@ pub fn distance(a: Triple, b: Triple) -> f32 {
     (V(a) - V(b)).squared().sqrt()
 }
 
+/// Euclidean separation without narrowing transformed coordinates to f32.
+pub fn distance_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+}
+
 pub fn parallel(a: Triple, b: Triple, cosine: f32) -> bool {
     V(a).inner(V(b)).abs() >= cosine
 }

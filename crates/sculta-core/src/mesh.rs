@@ -2981,6 +2981,148 @@ impl PolyMesh {
         Ok((out, roots))
     }
 
+    /// Restore a previously detached perimeter. Every appended label must map
+    /// back to a distinct original, and no other corner may change owner.
+    /// The selected labels can be supplied in any order. If absent, use all
+    /// endpoints of the recorded seam, for checking a proposed offset.
+    pub fn restore_perimeter(
+        &self,
+        origins: &[usize],
+        selected: Option<&[usize]>,
+        distance: f64,
+    ) -> Result<(Self, Vec<[usize; 2]>), String> {
+        use crate::spatial::WitnessGap;
+        let n = self.verts.len();
+        if origins.len() != n {
+            return Err("Missing seam origins".into());
+        }
+        let keep = origins
+            .iter()
+            .enumerate()
+            .take_while(|(i, j)| *i == **j)
+            .count();
+        let width = n - keep;
+        let mut expected = Vec::with_capacity(width * 2);
+        let mut retired = Vec::with_capacity(width);
+        if width < 3 || width > keep {
+            return Err("Expected one appended perimeter".into());
+        }
+        let mut panels = self
+            .faces
+            .iter()
+            .filter(|f| f.verts.iter().any(|&v| v >= keep));
+        let face = panels.next().ok_or("Missing detached polygon")?;
+        if panels.next().is_some() || !face.verts.iter().copied().eq(keep..n) {
+            return Err("The seam must belong to one ordered detached polygon".into());
+        }
+        for (v, &source) in origins.iter().enumerate().skip(keep) {
+            if source >= keep {
+                return Err("Invalid perimeter origin".into());
+            }
+            expected.extend([source, v]);
+            retired.push([v, source]);
+        }
+        expected.sort_unstable();
+        if expected.windows(2).any(|p| p[0] == p[1]) {
+            return Err("Repeated perimeter origin".into());
+        }
+        if let Some(selected) = selected {
+            let mut ids = selected.to_vec();
+            ids.sort_unstable();
+            if ids != expected {
+                return Err("Select the complete shifted panel seam".into());
+            }
+        }
+        let mut gap = 0f64;
+        for &[v, source] in &retired {
+            gap =
+                gap.max(WitnessGap::measure(self.verts[v], self.verts[source], distance)?.distance);
+        }
+        if gap > distance {
+            return Err(format!(
+                "Weld distance is below the measured panel gap of {gap:.9e}"
+            ));
+        }
+        let (joined, map) = self.weld_selected(&expected, distance)?;
+        if map != origins
+            || joined.verts != self.verts[..keep]
+            || joined.faces.len() != self.faces.len()
+        {
+            return Err("Weld must restore only the original panel seam".into());
+        }
+        for (a, b) in self.faces.iter().zip(&joined.faces) {
+            if !a
+                .verts
+                .iter()
+                .map(|&v| origins[v])
+                .eq(b.verts.iter().copied())
+            {
+                return Err("Weld changed a directed panel corner".into());
+            }
+        }
+        Ok((joined, retired))
+    }
+
+    /// Translate a detached polygon at single precision. Check that the entire
+    /// ordered ring is the appended tail and the stored displacement still agrees.
+    pub fn offset_detached(
+        &self,
+        face: usize,
+        distance: f64,
+        tolerance: f64,
+    ) -> Result<(Self, Vec<usize>), String> {
+        let stored = crate::spatial::detached_positions(self, face, distance)?;
+        let start = self.verts.len() - stored.len();
+        if !stored.iter().map(|p| p.0).eq(start..self.verts.len()) {
+            return Err("Expected the appended face in directed order".into());
+        }
+        if self.verts[..start].iter().any(|v| {
+            v.to_array()
+                .iter()
+                .any(|&x| !x.is_finite() || f64::from(x as f32) != x)
+        }) {
+            return Err("Packing would move an attached vertex".into());
+        }
+        let mut out = self.clone();
+        for (i, p) in stored {
+            out.verts[i] = p;
+        }
+        if !crate::spatial::matches_travel(
+            &self.verts[start..],
+            &out.verts[start..],
+            distance,
+            tolerance,
+        )? {
+            return Err("Panel offset lost precision".into());
+        }
+        out.faces[face].surface = None;
+        Ok((out, (start..self.verts.len()).collect()))
+    }
+
+    /// Check the inverse weld using the same stored positions as the offset.
+    /// The restored candidate is returned for additional caller-specific checks.
+    pub fn checked_offset(
+        &self,
+        face: usize,
+        distance: f64,
+        tolerance: f64,
+        origins: Option<&[usize]>,
+        max_gap: f64,
+    ) -> Result<(Self, Vec<usize>, Option<Self>), String> {
+        if !max_gap.is_finite() || max_gap <= 0. {
+            return Err("Invalid weld limit".into());
+        }
+        let (moved, panel) = self.offset_detached(face, distance, tolerance)?;
+        let recovered = origins
+            .map(|labels| {
+                moved
+                    .restore_perimeter(labels, None, (distance.abs() + tolerance).min(max_gap))
+                    .map(|pair| pair.0)
+            })
+            .transpose()?;
+        Ok((moved, panel, recovered))
+    }
+
     /// Weld vertices within `tol` using a deterministic X-sorted sweep with a lazy Y/Z index,
     /// drop degenerate faces, and compact vertices.
     pub fn weld_and_clean(&mut self, tol: f64) {

@@ -140,6 +140,24 @@ pub fn adjacent_center(high: f64, width: f64, minimum_gap: f64) -> f64 {
     high + width / 2. + minimum_gap.max(width / 10.)
 }
 
+/// Position a copy beyond every positive-side measured bound.
+pub fn copy_center(rows: &[Placement], source: usize, minimum_gap: f64) -> Option<f64> {
+    let original = rows.get(source)?;
+    if !original.center.is_finite() || !minimum_gap.is_finite() || minimum_gap < 0. {
+        return None;
+    }
+    let mut high = original.center;
+    for row in rows {
+        let edge = row.edge(1);
+        if !edge.is_finite() || !row.span.is_finite() || row.span < 0. {
+            return None;
+        }
+        high = high.max(edge);
+    }
+    let center = adjacent_center(high, original.span, minimum_gap);
+    center.is_finite().then_some(center)
+}
+
 pub fn shifted(value: f64, source: f64, target: f64) -> f64 {
     value + (target - source)
 }

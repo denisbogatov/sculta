@@ -1353,6 +1353,25 @@ impl Atlas {
     }
 }
 
+/// Both surface inspection and atlas coverage need a usable mapping in
+/// each direction. The inputs are twice the triangle areas.
+fn measurable_triangle(uv_cross: f64, surface_area2: f64) -> bool {
+    uv_cross.is_finite()
+        && surface_area2.is_finite()
+        && uv_cross.abs() > 2e-12
+        && surface_area2 > 2e-12
+}
+
+/// Directed point IDs in the triangulation used for measurement. A diagonal
+/// between these points need not be an editable edge of the source polygon.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TriangleWitness {
+    MaxAnisotropy([u64; 3]),
+    Degenerate([u64; 3]),
+    OppositeWindings([[u64; 3]; 2]),
+}
+
 /// Local measurements keyed by caller-provided immutable component IDs.
 /// Each edge starts at the corresponding vertex and follows polygon winding.
 pub struct Facet {
@@ -1368,6 +1387,7 @@ pub struct Facet {
     pub stretch: Option<f64>,
     /// Worst ratio of principal stretches over the polygon's render triangles.
     pub max_anisotropy: Option<f64>,
+    pub triangle_witness: Option<TriangleWitness>,
     pub local_texels_per_unit: Option<f64>,
     pub bounds: Rect,
 }
@@ -1443,20 +1463,27 @@ impl Atlas {
                 coords.push(uv[start + j].map(f64::from));
             }
             let tris = mesh.triangulate_face_corners(i);
-            let mut positive = false;
-            let mut negative = false;
+            let mut positive = None;
+            let mut negative = None;
+            let mut collapsed = None;
+            let mut worst_triangle = None;
             let mut degenerate = tris.len() != ring.len() - 2;
             let mut worst = 1.0_f64;
             for &[a, b, c] in &tris {
                 let [p, q, r] = [a, b, c].map(|j| coords[j]);
                 let cross = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
-                positive |= cross > 0.;
-                negative |= cross < 0.;
+                let triangle = [a, b, c].map(|j| vertices_by_face[i][j]);
+                if cross > 0. {
+                    positive.get_or_insert(triangle);
+                } else if cross < 0. {
+                    negative.get_or_insert(triangle);
+                }
                 let [x, y, z] = [a, b, c].map(|j| mesh.verts[ring[j]]);
                 let (e, f) = (y - x, z - x);
                 let area2 = e.cross(f).len();
-                if cross.abs() <= 2e-12 || area2 <= 2e-12 {
+                if !measurable_triangle(cross, area2) {
                     degenerate = true;
+                    collapsed.get_or_insert(triangle);
                     continue;
                 }
                 // Gradients rotated in the tangent plane and scaled by twice
@@ -1465,9 +1492,24 @@ impl Atlas {
                 let [u, v] = [0, 1].map(|k| f * (q[k] - p[k]) - e * (r[k] - p[k]));
                 let (uu, vv) = (u.len_sq(), v.len_sq());
                 let major = 0.5 * (uu + vv + (uu - vv).hypot(2. * u.dot(v)));
-                worst = worst.max(major / (cross.abs() * area2));
+                let ratio = major / (cross.abs() * area2);
+                // Equal maxima retain the first triangle in mesh traversal order.
+                if worst_triangle.is_none() || ratio > worst {
+                    worst_triangle = Some(triangle);
+                }
+                worst = worst.max(ratio);
             }
-            let folded = positive && negative;
+            let opposed = positive.zip(negative);
+            let folded = opposed.is_some();
+            let triangle_witness = if degenerate {
+                collapsed.map(TriangleWitness::Degenerate)
+            } else if let Some((a, b)) = opposed {
+                Some(TriangleWitness::OppositeWindings([a, b]))
+            } else if worst.is_finite() {
+                worst_triangle.map(TriangleWitness::MaxAnisotropy)
+            } else {
+                None
+            };
             let mean_stretch = (!degenerate && !folded)
                 .then(|| super::chart_uv_distortion(mesh, ring, &tris, &coords).0);
             let signed_area = polygon_measure(&uv[self.rings[i].clone()], &mut polygon);
@@ -1488,6 +1530,7 @@ impl Atlas {
                 folded,
                 stretch: mean_stretch,
                 max_anisotropy: mean_stretch.and(worst.is_finite().then_some(worst)),
+                triangle_witness,
                 local_texels_per_unit,
                 bounds,
             });
@@ -1670,7 +1713,9 @@ impl Atlas {
                 });
                 let [a, b, c] = tri.map(|[x, y]| Vec3::new(x, y, 0.));
                 let cross = (b - a).cross(c - a).z;
-                bad |= cross == 0. || cross * winding < 0.;
+                let [x, y, z] = local.map(|j| mesh.verts[mesh.faces[i].verts[j]]);
+                bad |=
+                    !measurable_triangle(cross, (y - x).cross(z - x).len()) || cross * winding < 0.;
                 winding = cross;
                 if peers[i].is_none_or(|j| j > i) {
                     area += 0.5 * cross.abs();
