@@ -57,6 +57,7 @@ pub mod sketch2d;
 pub mod spatial;
 pub mod step_brep;
 pub mod units;
+pub mod model_paint;
 pub mod uv;
 pub mod uv_policy;
 pub mod vertex_cache;

@@ -4,6 +4,8 @@
 //! Zero external crates; populates `Face::uvs` directly for non-overlapping `[0, 1]^2`
 //! game-engine / baking-ready `TEXCOORD_0` export in glTF 2.0.
 
+pub mod layout;
+
 use crate::analytic::{ortho_ref_dir, AnalyticSurface};
 use crate::math::Vec3;
 use crate::mesh::{edge_key, EdgeAdjacency, PolyMesh};
