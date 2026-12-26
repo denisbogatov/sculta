@@ -3389,6 +3389,217 @@ pub fn resize_fit(
     Some((Vec3::from_array(factors), Vec3::from_array(shift)))
 }
 
+/// A candidate scale and offset in the source bounds frame. Verification
+/// must compare the replay against the destination vertex and face mapping.
+pub struct BoundsEdit {
+    pub scale: [f64; 3],
+    pub offset: [f64; 3],
+    pub anchor: [f64; 3],
+}
+
+impl BoundsEdit {
+    /// Infer a positive scale and prefer an in-bounds anchor when possible.
+    /// Returned positions are evaluated with the rounded parameters.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,spatial::BoundsEdit,math::Vec3};
+    /// let a=make_box(2.,3.,4.,1);
+    /// let mut b=a.clone();
+    /// b.verts=a.bounds_positions(Vec3::X*0.5,Vec3::new(1.5,1.,1.),Vec3::Y).unwrap();
+    /// let (edit,points)=BoundsEdit::candidate(&a,&b).unwrap();
+    /// assert_eq!(edit.anchor,[0.5,0.,0.]);
+    /// assert_eq!(points,b.verts);
+    /// ```
+    pub fn candidate(
+        source: &crate::mesh::PolyMesh,
+        target: &crate::mesh::PolyMesh,
+    ) -> Option<(Self, Vec<Vec3>)> {
+        if source.verts.len() != target.verts.len() || source.faces.len() != target.faces.len() {
+            return None;
+        }
+        let a = Envelope::measure(source.verts.iter().copied()).ok()?;
+        let b = Envelope::measure(target.verts.iter().copied()).ok()?;
+        if a.shortest < 1e-6 {
+            return None;
+        }
+        let mut scale = [1.; 3];
+        let mut offset = [0.; 3];
+        let mut anchor = [0.; 3];
+        for i in 0..3 {
+            let size = a.size.to_array()[i];
+            let factor = b.size.to_array()[i] / size;
+            if !(0.01..=100.).contains(&factor) {
+                return None;
+            }
+            let mut delta = (b.center - a.center).to_array()[i] / size;
+            if (factor - 1.).abs() > 1e-5 {
+                let pivot = delta / (1. - factor);
+                if pivot.abs() <= 0.51 {
+                    anchor[i] = (pivot * 1e6).round_ties_even() / 1e6;
+                    delta = 0.;
+                }
+                scale[i] = (factor * 1e8).round_ties_even() / 1e8;
+            }
+            if delta.abs() > 1e-6 {
+                offset[i] = (delta * 1e8).round_ties_even() / 1e8;
+            }
+        }
+        if scale == [1.; 3] && offset == [0.; 3] {
+            return None;
+        }
+        let points = source
+            .bounds_positions(
+                Vec3::from_array(anchor),
+                Vec3::from_array(scale),
+                Vec3::from_array(offset),
+            )
+            .ok()?;
+        Some((
+            Self {
+                scale,
+                offset,
+                anchor,
+            },
+            points,
+        ))
+    }
+}
+
+/// A rotation about the vertex mean, then displacement as fractions of
+/// the original bounds. Channel values are degrees in reflected XZY order.
+pub struct CentroidTurn {
+    pub degrees: [f64; 3],
+    pub offset: [f64; 3],
+}
+
+impl CentroidTurn {
+    pub fn apply(&self, points: &[Vec3]) -> Result<Vec<Vec3>, String> {
+        let bounds = Envelope::measure(points.iter().copied())?;
+        let center = points.iter().fold(Vec3::ZERO, |a, &p| a + p) / points.len() as f64;
+        let delta = Vec3::from_array(std::array::from_fn(|i| {
+            self.offset[i] * bounds.size.to_array()[i]
+        }));
+        let basis = crate::quad_ring::PointFrame::reflected_xzy(self.degrees)?;
+        points
+            .iter()
+            .map(|&p| {
+                let v = (p - center).mul_mat3(&basis) + center + delta;
+                if !v.is_finite() {
+                    return Err("nonfinite rotated point".into());
+                }
+                Ok(v)
+            })
+            .collect()
+    }
+
+    /// Recover a nontrivial proper rotation from indexed, noncollinear samples.
+    /// Reject a reflection, unstable fit or a change outside the replay tolerance.
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,spatial::CentroidTurn};
+    /// let a=make_box(2.,3.,4.,1);
+    /// let mut b=a.clone();
+    /// let t=CentroidTurn{degrees:[19.,-23.,11.],offset:[0.1,0.,-0.2]};
+    /// b.verts=t.apply(&a.verts).unwrap();
+    /// assert_eq!(CentroidTurn::fit(&a,&b,2e-6).unwrap().degrees,t.degrees);
+    /// b.verts[0].x+=0.001;
+    /// assert!(CentroidTurn::fit(&a,&b,2e-6).is_none());
+    /// ```
+    pub fn fit(
+        source: &crate::mesh::PolyMesh,
+        target: &crate::mesh::PolyMesh,
+        epsilon: f64,
+    ) -> Option<Self> {
+        let p = &source.verts;
+        let q = &target.verts;
+        if p.len() != q.len() || p.len() < 4 || !epsilon.is_finite() || epsilon < 0. {
+            return None;
+        }
+        let original = source
+            .faces
+            .iter()
+            .map(|f| f.verts.as_slice())
+            .collect::<Vec<_>>();
+        let result = target
+            .faces
+            .iter()
+            .map(|f| f.verts.as_slice())
+            .collect::<Vec<_>>();
+        if original.is_empty() {
+            return None;
+        }
+        verify_sources(&original, &result, (0..p.len()).map(Some).collect())?;
+        let bounds = Envelope::measure(p.iter().copied()).ok()?;
+        let mean = |rows: &[Vec3]| rows.iter().fold(Vec3::ZERO, |a, &p| a + p) / rows.len() as f64;
+        let a = mean(p);
+        let b = mean(q);
+        let mut h = [[0.; 3]; 3];
+        for (&v, &w) in p.iter().zip(q) {
+            for (row, x) in h.iter_mut().zip((v - a).to_array()) {
+                for (entry, y) in row.iter_mut().zip((w - b).to_array()) {
+                    *entry += x * y;
+                }
+            }
+        }
+        // One-sided Jacobi gives H V = U S. Recover R = V U^T.
+        let (v, s) = orthogonal_columns(&mut h).ok()?;
+        let cutoff = s.into_iter().fold(0., f64::max) * 1e-12;
+        let mut missing = None;
+        for (k, &length) in s.iter().enumerate() {
+            if length <= cutoff {
+                if missing.replace(k).is_some() {
+                    return None;
+                }
+            } else {
+                for row in &mut h {
+                    row[k] /= length;
+                }
+            }
+        }
+        // V is a product of proper Jacobi rotations. Complete the singular
+        // basis of a planar sample in that same orientation.
+        if let Some(k) = missing {
+            let col = |j| Vec3::from_array(h.map(|row| row[j]));
+            let last = col((k + 1) % 3).cross(col((k + 2) % 3));
+            for (row, v) in h.iter_mut().zip(last.to_array()) {
+                row[k] = v;
+            }
+        }
+        let rotation: [[f64; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (0..3).map(|k| v[i][k] * h[j][k]).sum())
+        });
+        let [x, y, z] = rotation.map(Vec3::from_array);
+        if x.dot(y.cross(z)) <= 0. {
+            return None;
+        }
+        let frame = crate::quad_ring::PointFrame::new(a, rotation).ok()?;
+        let (degrees, _) = frame.turn_controls(p).ok()?;
+        let offset = std::array::from_fn(|i| {
+            let size = bounds.size.to_array()[i];
+            if size == 0. {
+                return 0.;
+            }
+            let v = (b - a).to_array()[i] / size;
+            if v.abs() <= 1e-6 {
+                0.
+            } else {
+                (v * 1e8).round_ties_even() / 1e8
+            }
+        });
+        let value = Self { degrees, offset };
+        let replay = value.apply(p).ok()?;
+        if replay.iter().zip(q).any(|(&u, &v)| {
+            (u - v)
+                .to_array()
+                .iter()
+                .any(|d| !d.is_finite() || d.abs() > epsilon)
+        }) {
+            return None;
+        }
+        Some(value)
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))

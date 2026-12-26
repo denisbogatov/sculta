@@ -1695,34 +1695,7 @@ impl EdgeTurn {
         points: &[Vec3],
         pivot: Vec3,
     ) -> Result<([f64; 3], [[f64; 3]; 3]), String> {
-        let m = PointFrame::swap_yz(self.basis);
-        let [x, z, y] = PointFrame::xyz_angles(m).map(|d| {
-            if d.to_radians().abs() <= 1e-6 {
-                0.
-            } else {
-                -(d * 1e8).round_ties_even() / 1e8
-            }
-        });
-        let restored = PointFrame::reflected_xzy([x, y, z])?;
-        if points.is_empty()
-            || [x, y, z] == [0.; 3]
-            || self.basis.iter().zip(restored).any(|(a, b)| {
-                !PointFrame::accepts_sample(Vec3::from_array(*a) - Vec3::from_array(b), 1e-7)
-            })
-        {
-            return Err("unrepresentable edge turn".into());
-        }
-        let frame = PointFrame::new(pivot, restored)?;
-        for &p in points {
-            let arm = p - pivot;
-            if !PointFrame::accepts_sample(
-                arm.mul_mat3(&frame.axes) - arm.mul_mat3(&self.basis),
-                1e-6,
-            ) {
-                return Err("rotation channels change target".into());
-            }
-        }
-        Ok(([x, y, z], restored))
+        PointFrame::new(pivot, self.basis)?.turn_controls(points)
     }
     /// Correct the offset of a centroid rotation in units of its new bounds.
     /// For an evaluated intermediate, use the actual endpoint instead.
@@ -2086,6 +2059,38 @@ pub fn verify_displacements(
 /// Compare transformed samples in their original order. A normal uses only
 /// the linear part of a frame, regardless of the location of the pivot.
 impl PointFrame {
+    /// Fit reflected XZY channel values, checking their packed replay
+    /// on the actual point set about this origin.
+    pub fn turn_controls(&self, points: &[Vec3]) -> Result<([f64; 3], [[f64; 3]; 3]), String> {
+        let m = PointFrame::swap_yz(self.axes);
+        let [x, z, y] = PointFrame::xyz_angles(m).map(|d| {
+            if d.to_radians().abs() <= 1e-6 {
+                0.
+            } else {
+                -(d * 1e8).round_ties_even() / 1e8
+            }
+        });
+        let restored = PointFrame::reflected_xzy([x, y, z])?;
+        if points.is_empty()
+            || [x, y, z] == [0.; 3]
+            || self.axes.iter().zip(restored).any(|(a, b)| {
+                !PointFrame::accepts_sample(Vec3::from_array(*a) - Vec3::from_array(b), 1e-7)
+            })
+        {
+            return Err("unrepresentable turn".into());
+        }
+        let frame = PointFrame::new(self.origin, restored)?;
+        for &p in points {
+            let arm = p - self.origin;
+            if !PointFrame::accepts_sample(
+                arm.mul_mat3(&frame.axes) - arm.mul_mat3(&self.axes),
+                1e-6,
+            ) {
+                return Err("rotation channels change target".into());
+            }
+        }
+        Ok(([x, y, z], restored))
+    }
     fn swap_yz(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
         [0, 2, 1].map(|i| [0, 2, 1].map(|j| m[i][j]))
     }
