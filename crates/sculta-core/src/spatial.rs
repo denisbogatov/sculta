@@ -6583,6 +6583,331 @@ pub fn feature_correspondence(
         flag(same), flag(same && maximum == 0.)])
 }
 
+/// Pair components in source order. Each candidate can be consumed once.
+/// Break exact distance ties by the original target index, even after removal.
+pub fn feature_centers(
+    left: &[[f64; 3]], source: &[u32], right: &[[f64; 3]], target: &[u32], out: &mut [[f64; 2]],
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    if left.len() != source.len() || right.len() != target.len() || out.len() != left.len()
+        || !left.iter().chain(right).flatten().all(|v| v.is_finite())
+    {
+        return Err("Invalid component centers".into());
+    }
+    let mut groups = HashMap::<u32, Vec<usize>>::new();
+    for (i, &label) in target.iter().enumerate() {
+        groups.entry(label).or_default().push(i);
+    }
+    for ((&center, label), row) in left.iter().zip(source).zip(out) {
+        *row = [-1., 0.];
+        let Some(pool) = groups.get_mut(label) else { continue };
+        let mut best = (f64::INFINITY, usize::MAX, 0);
+        let point = Vec3::from_array(center);
+        for (slot, &id) in pool.iter().enumerate() {
+            let d = WitnessGap::sample_distance(point, Vec3::from_array(right[id]))?;
+            if !d.is_finite() {
+                return Err("Component separation overflow".into());
+            }
+            if (d, id) < (best.0, best.1) {
+                best = (d, id, slot);
+            }
+        }
+        if !pool.is_empty() {
+            pool.swap_remove(best.2);
+            *row = [best.1 as f64, best.0];
+        }
+    }
+    Ok(())
+}
+
+/// Prepare each authored edge once for all study boxes. The unsigned
+/// threshold applies to any two uses, regardless of traversal direction.
+pub fn study_edges(
+    points: &[[f64; 3]], faces: &[&[usize]], degrees: f64, rows: &mut [[f64; 8]],
+) -> Result<usize, String> {
+    use crate::boundary::{directed_edges, polygon_vector};
+    let threshold = degrees.to_radians().cos();
+    if !threshold.is_finite() || faces.is_empty() || faces.iter().any(|f| f.iter().any(|&i| i >= points.len())) {
+        return Err("Invalid study edge input".into());
+    }
+    let mut normals = Vec::with_capacity(faces.len());
+    for face in faces {
+        let v = Vec3::from_array(polygon_vector(face.iter().map(|&i| points[i]), false));
+        let size = v.len();
+        if !size.is_finite() {
+            return Err("Invalid study face".into());
+        }
+        normals.push(v / size.max(1e-14));
+    }
+    let (edges, _) = directed_edges(faces)?;
+    if rows.len() < edges.len() {
+        return Err("Incomplete study edge output".into());
+    }
+    for (edge, row) in edges.iter().zip(rows) {
+        let [a, b] = edge.ends.map(|i| Vec3::from_array(points[i]));
+        let d = b - a;
+        let length = d.len();
+        if !length.is_finite() {
+            return Err("Invalid study edge".into());
+        }
+        let class = match edge.uses.as_slice() {
+            [_] => 1.,
+            [(i, _), (j, _)] if normals[*i].dot(normals[*j]) < threshold => 2.,
+            _ => 0.,
+        };
+        *row = [a.x, a.y, a.z, d.x, d.y, d.z, length, class];
+    }
+    Ok(edges.len())
+}
+
+/// Return clipped sharp segments and totals in first-use order. The
+/// reporting cutoff excludes tiny segments from the count, not the sums.
+pub fn study_clip(
+    edges: &[[f64; 8]], [lo, hi]: [[f64; 3]; 2], segments: &mut [[f64; 6]],
+) -> Result<(usize, [f64; 4]), String> {
+    if segments.len() < edges.len() || (0..3).any(|i| !lo[i].is_finite() || !hi[i].is_finite() || lo[i] > hi[i]) {
+        return Err("Invalid study bounds".into());
+    }
+    let mut total = Vec::with_capacity(edges.len());
+    let mut sharp = Vec::new();
+    let mut open = Vec::new();
+    let (mut n, mut count) = (0, 0usize);
+    for edge in edges {
+        let length = edge[6];
+        if !edge.iter().all(|x| x.is_finite()) || length < 0. || ![0., 1., 2.].contains(&edge[7]) {
+            return Err("Invalid study segment".into());
+        }
+        let (mut enter, mut exit) = (0f64, 1f64);
+        for i in 0..3 {
+            let (start, delta) = (edge[i], edge[i + 3]);
+            if delta.abs() < 1e-12 {
+                if start < lo[i] || start > hi[i] {
+                    exit = 0.;
+                    break;
+                }
+            } else {
+                let a = (lo[i] - start) / delta;
+                let b = (hi[i] - start) / delta;
+                enter = enter.max(a.min(b));
+                exit = exit.min(a.max(b));
+            }
+        }
+        let fraction = (exit - enter).max(0.);
+        let inside = length * fraction;
+        total.push(inside);
+        count += usize::from(inside > 1e-7);
+        if edge[7] == 1. {
+            open.push(inside);
+        } else if edge[7] == 2. {
+            sharp.push(inside);
+            if inside > 1e-7 {
+                let row = &mut segments[n];
+                for i in 0..3 {
+                    row[i] = edge[i] + edge[i + 3] * enter;
+                    row[i + 3] = edge[i + 3] * fraction;
+                }
+                if !row.iter().all(|v| v.is_finite()) {
+                    return Err("Invalid clipped segment".into());
+                }
+                n += 1;
+            }
+        }
+    }
+    let summary = [count as f64, edge_mass(&total), edge_mass(&sharp), edge_mass(&open)];
+    if !summary.iter().all(|v| v.is_finite()) {
+        return Err("Study length overflow".into());
+    }
+    Ok((n, summary))
+}
+
+/// Measure directed crease coverage in metres. Sample midpoints, allowing
+/// the target to be split across multiple segments or traversed in reverse.
+pub fn study_coverage(
+    source: &[[[f64; 3]; 2]], target: &[[[f64; 3]; 2]], tolerance: f64,
+) -> Result<[f64; 6], String> {
+    fn segment([p, d]: [[f64; 3]; 2]) -> Result<(Vec3, Vec3, f64), String> {
+        let start = Vec3::from_array(p);
+        let delta = Vec3::from_array(d);
+        let size = delta.len();
+        if !start.is_finite() || !size.is_finite() || size <= 0. {
+            return Err("Invalid study crease".into());
+        }
+        Ok((start, delta, size))
+    }
+    let tolerance2 = tolerance * tolerance;
+    if tolerance <= 0. || !tolerance2.is_finite() {
+        return Err("Invalid study tolerance".into());
+    }
+    let mut axes = Vec::with_capacity(target.len());
+    for &row in target {
+        let (p, d, n) = segment(row)?;
+        axes.push((p, d / n, n));
+    }
+    let threshold = 20f64.to_radians().cos();
+    let mut total = 0.;
+    let mut missed = 0.;
+    let mut largest = 0.;
+    let mut worst = Vec3::ZERO;
+    let mut missing = Vec::new();
+    let mut aligned = Vec::new();
+    for &row in source {
+        let (point, delta, span) = segment(row)?;
+        total += span;
+        let count = (2. * span / tolerance).ceil().max(1.);
+        if count > 4_000_000. || !total.is_finite() {
+            return Err("Excessive crease sampling".into());
+        }
+        let axis = delta / span;
+        aligned.clear();
+        aligned.extend(axes.iter().filter(|(_, dir, _)| dir.dot(axis).abs() >= threshold));
+        let sample = |i: u32| point + delta * (f64::from(i) + 0.5) / count;
+        missing.clear();
+        for i in 0..count as u32 {
+            let at = sample(i);
+            let hit = aligned.iter().any(|&&(p, d, n)| {
+                let v = at - p;
+                (v - d * v.dot(d).clamp(0., n)).len_sq() <= tolerance2
+            });
+            if !hit {
+                missing.push(i);
+            }
+        }
+        let gap = span * (1. - (count - missing.len() as f64) / count);
+        missed += gap;
+        if gap > largest {
+            largest = gap;
+            worst = sample(missing[missing.len() / 2]);
+        }
+    }
+    let coverage = if total > 0. { 1. - missed / total } else { -1. };
+    if !worst.is_finite() {
+        return Err("Invalid inspection point".into());
+    }
+    Ok([coverage, missed, if largest > 0. { 1. } else { 0. }, worst.x, worst.y, worst.z])
+}
+
+/// Normalize the original projected double areas at the stored precision.
+pub fn study_probabilities(vectors: &[[f32; 3]], probabilities: &mut [f32]) -> Result<(), String> {
+    if vectors.len() != probabilities.len() {
+        return Err("Invalid study area count".into());
+    }
+    for (&[x, y, z], area) in vectors.iter().zip(probabilities.iter_mut()) {
+        *area = (x*x + y*y + z*z).sqrt();
+    }
+    let mass = edge_mass(probabilities);
+    if !mass.is_finite() || mass <= 0. {
+        return Err("Invalid study area".into());
+    }
+    for area in probabilities {
+        *area /= mass;
+    }
+    Ok(())
+}
+
+/// Apply already normalized random weights in picked triangle order.
+pub fn study_samples(
+    triangles: &[[[f32; 3]; 3]], indices: &[u32], weights: &[[f64; 3]], out: &mut [[f64; 3]],
+) -> Result<(), String> {
+    if indices.len() != weights.len() || indices.len() != out.len() {
+        return Err("Invalid study sample count".into());
+    }
+    for ((&i, &w), row) in indices.iter().zip(weights).zip(out) {
+        let tri = triangles.get(i as usize).ok_or("Unknown study triangle")?;
+        if !w.iter().all(|v| (0.0..=1.0).contains(v)) || (w[0] + w[1] + w[2] - 1.).abs() > 1e-12 {
+            return Err("Invalid study weights".into());
+        }
+        let [a, b, c] = tri.map(|p| Vec3::from_array(p.map(f64::from)));
+        let point = a * w[0] + b * w[1] + c * w[2];
+        if !point.is_finite() {
+            return Err("Invalid study position".into());
+        }
+        *row = point.to_array();
+    }
+    Ok(())
+}
+
+/// Keep the report's existing order within equal-distance groups. Validate
+/// the complete permutation before applying the separation in stored metres.
+pub fn study_landmarks(
+    points: &[[f32; 3]], distances: &[f64], order: &[u32], samples: &[f64], ids: &mut [u32; 8],
+) -> Result<(usize, [f64; 5]), String> {
+    fn span(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let [x, y, z] = std::array::from_fn(|i| a[i] - b[i]);
+        (x*x + y*y + z*z).sqrt()
+    }
+    fn p95(values: &[f64]) -> f64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let rank = (sorted.len() - 1) as f64 * 0.95;
+        let lo = sorted[rank.floor() as usize];
+        let hi = sorted[rank.ceil() as usize];
+        let t = rank.fract();
+        if t < 0.5 { lo + (hi - lo) * t } else { hi - (hi - lo) * (1. - t) }
+    }
+    let n = points.len();
+    if n == 0 || n != distances.len() || n != order.len() || samples.is_empty()
+        || distances.iter().chain(samples).any(|&v| !v.is_finite() || v < 0.)
+    {
+        return Err("Invalid surface measurements".into());
+    }
+    let bounds = point_bounds(points.iter().map(|p| Vec3::from_array(p.map(f64::from))))?;
+    let separation = span(bounds.max.to_array().map(|v| v as f32), bounds.min.to_array().map(|v| v as f32)) * 0.04;
+    if !separation.is_finite() {
+        return Err("Invalid landmark separation".into());
+    }
+    let mut seen = vec![false; n];
+    let mut previous = f64::INFINITY;
+    let mut count = 0;
+    for &id in order {
+        let i = id as usize;
+        if i >= n || seen[i] || distances[i] > previous {
+            return Err("Invalid surface ranking".into());
+        }
+        seen[i] = true;
+        previous = distances[i];
+        if previous >= 0.01 && count < 8
+            && ids[..count].iter().all(|&j| span(points[i], points[j as usize]) >= separation)
+        {
+            ids[count] = id;
+            count += 1;
+        }
+    }
+    let mut worst = 0;
+    for i in 1..samples.len() {
+        if samples[i] > samples[worst] {
+            worst = i;
+        }
+    }
+    let mean = edge_mass(samples) / samples.len() as f64;
+    if !mean.is_finite() {
+        return Err("Invalid surface mean".into());
+    }
+    Ok((count, [p95(distances), mean, p95(samples), samples[worst], worst as f64]))
+}
+
+/// SPI1 exchange uses f64 sRGB and linear alpha, while authored corner
+/// samples are stored as linear f32. Defer quantization to the stream writer.
+pub fn exchange_colors(rows: &mut [[f64; 4]], to_linear: bool) -> Result<(), String> {
+    for row in rows {
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid exchange color".into());
+        }
+        for c in &mut row[..3] {
+            *c = if to_linear {
+                if *c <= 0.04045 { *c / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) }
+            } else if *c <= 0.0031308 {
+                *c * 12.92
+            } else {
+                1.055 * c.powf(1. / 2.4) - 0.055
+            };
+            if !c.is_finite() {
+                return Err("Exchange color overflow".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Match ranked features within one report category. Rows hold low/high mm,
 /// axis, optional normal and presence flag, turns, and a shared mode/closure label.
 /// Policy: plain, detail or unoriented axis.
@@ -15483,13 +15808,13 @@ pub struct RegionComparison {
 
 // Balance long contiguous runs without changing the order of the eight
 // accumulators or mixing the short tail into their reduction.
-fn edge_mass(values: &[f64]) -> f64 {
-    fn block(values: &[f64]) -> f64 {
+fn edge_mass<T: Copy + Default + std::ops::Add<Output = T> + std::ops::AddAssign>(values: &[T]) -> T {
+    fn block<T: Copy + Default + std::ops::Add<Output = T> + std::ops::AddAssign>(values: &[T]) -> T {
         if values.len() > 128 {
             let at = (values.len() / 2) & !7;
             return block(&values[..at]) + block(&values[at..]);
         }
-        let mut lanes = [0.; 8];
+        let mut lanes = [T::default(); 8];
         let mut chunks = values.chunks_exact(8);
         for chunk in chunks.by_ref() {
             for (lane, x) in lanes.iter_mut().zip(chunk) {
@@ -15500,7 +15825,7 @@ fn edge_mass(values: &[f64]) -> f64 {
         let head = ((a + b) + (c + d)) + ((e + f) + (g + h));
         chunks.remainder().iter().fold(head, |sum, &x| sum + x)
     }
-    values.chunks(8192).fold(0., |sum, row| sum + block(row))
+    values.chunks(8192).fold(T::default(), |sum, row| sum + block(row))
 }
 
 impl EdgeSamples<'_> {
@@ -15594,6 +15919,26 @@ impl RegionComparison {
 }
 
 impl WitnessMap {
+    /// Keep a full 70-pixel gap between region labels. Round only the
+    /// accepted world sample, which is already in millimetres.
+    pub fn region_mark(
+        pixel: [i32; 2],
+        previous: &[[i32; 2]],
+        surface_mm: [f64; 3],
+    ) -> Result<Option<[f64; 3]>, String> {
+        if previous.len() >= 4 || surface_mm.iter().any(|x| !x.is_finite()) {
+            return Err("invalid region mark".into());
+        }
+        for other in previous {
+            let dx = i128::from(pixel[0]) - i128::from(other[0]);
+            let dy = i128::from(pixel[1]) - i128::from(other[1]);
+            if dx * dx + dy * dy < 70 * 70 {
+                return Ok(None);
+            }
+        }
+        Ok(Some(quantized_landmarks(&[surface_mm], 1., 10.)?[0]))
+    }
+
     /// Quantize a copy for a camera receipt. Coordinate grids preserve
     /// signed zero. Scalar lengths and angles round the original value.
     pub fn reported(mut self) -> Result<Self, String> {

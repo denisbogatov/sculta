@@ -391,6 +391,21 @@ pub fn orient_axis(
 pub fn edge_sample(start: Triple, finish: Triple, ratio: f32) -> Triple {
     (V(start) + (V(finish) - V(start)) * ratio).0
 }
+/// Sample a scalar channel using unnormalized homogeneous weights.
+/// Divide once after accumulation to preserve precision at chart boundaries.
+pub fn weighted_sample(values: [f64; 3], weights: [f64; 3]) -> Option<f64> {
+    let denominator = weights.into_iter().sum::<f64>();
+    if denominator == 0.0 || !denominator.is_finite() {
+        return None;
+    }
+    let numerator = values
+        .into_iter()
+        .zip(weights)
+        .fold(0.0, |sum, (value, weight)| sum + value * weight);
+    let sample = numerator / denominator;
+    sample.is_finite().then_some(sample)
+}
+
 pub fn triangle_sample(nodes: Basis, raw: Triple) -> Option<Triple> {
     let total = raw[0] + raw[1] + raw[2];
     if !total.is_finite() || total == 0. {
