@@ -2,6 +2,9 @@
 //! Reflect coordinates and recover polygon corner domains from indexed draws.
 use crate::{instancing::Trs, math::Vec3};
 
+#[path = "pose.rs"]
+pub mod pose;
+
 pub trait ExchangePose {
     fn apply_point_direct(&self, point: Vec3) -> Vec3;
     fn mirrors(&self) -> bool;
@@ -11,19 +14,16 @@ impl ExchangePose for Trs {
     /// Apply the quaternion directly, preserving the operation order of
     /// importers that store points evaluated without a rotation matrix.
     fn apply_point_direct(&self, point: Vec3) -> Vec3 {
-        let mut components = point.to_array();
-        for (coordinate, gain) in components.iter_mut().zip(self.scale) {
-            *coordinate *= gain;
-        }
-        let v = Vec3::from_array(components);
-        let imaginary = Vec3::from_array(std::array::from_fn(|i| self.rotation[i]));
-        let correction = imaginary.cross(v) * 2.;
-        let rotated = v + correction * self.rotation[3] + imaginary.cross(correction);
-        rotated + Vec3::from_array(self.translation)
+        Vec3::from_array(pose::transform(
+            point.to_array(),
+            self.scale,
+            self.rotation,
+            self.translation,
+        ))
     }
 
     fn mirrors(&self) -> bool {
-        self.scale.into_iter().fold(false, |odd, k| odd != (k < 0.))
+        pose::reversed(self.scale)
     }
 }
 

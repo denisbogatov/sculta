@@ -721,3 +721,307 @@ pub fn cyclic_match(pool: &[Triple], keys: &[u32], samples: &[Triple], epsilon: 
     }
     false
 }
+
+fn unit_length(v: V, tolerance: f32) -> bool {
+    (v.squared() - 1.).abs() <= tolerance
+}
+
+pub fn scale_frame_valid(frame: Basis) -> bool {
+    let [a, b, c] = frame.map(V);
+    frame.map(V).into_iter().all(|v| unit_length(v, 2e-6))
+        && a.inner(b).abs() <= 2e-6
+        && within(a.perpendicular(b).0, c.0, 3e-6)
+}
+
+#[derive(Debug)]
+pub enum EulerError {
+    Invalid,
+    Singular,
+}
+
+/// Check a right-handed orientation and its intermediate axis for XZY rotation.
+pub fn validate_xzy(
+    frame: Basis,
+    intermediate: Triple,
+    require_separation: bool,
+) -> Result<(), EulerError> {
+    let [i, j, k] = frame.map(V);
+    let tangent = V(intermediate);
+    let tolerance = 1e-5;
+    let valid = [i, j, k, tangent]
+        .into_iter()
+        .all(|v| unit_length(v, tolerance))
+        && [
+            i.inner(j),
+            j.inner(k),
+            i.inner(k),
+            i.inner(tangent),
+            intermediate[1],
+        ]
+        .into_iter()
+        .all(|x| x.abs() <= tolerance)
+        && i.perpendicular(j).inner(k) >= 0.99999;
+    if !valid {
+        return Err(EulerError::Invalid);
+    }
+    if require_separation && i.0[0].hypot(i.0[2]) < tolerance {
+        return Err(EulerError::Singular);
+    }
+    Ok(())
+}
+
+pub fn xzy_plane(original: Basis, intermediate: Triple, channel: usize) -> Basis {
+    let up = V([0., 1., 0.]);
+    let last = match channel {
+        1 => [0., 0., 1.],
+        2 => intermediate,
+        _ => return original,
+    };
+    [up.perpendicular(V(last)).0, up.0, last]
+}
+
+/// Build the first axis from ordered endpoints. The earliest sufficiently
+/// off-axis sample determines roll, with a principal-axis fallback.
+pub fn chord_basis(pool: &[Triple], keys: &[u32]) -> Option<Basis> {
+    let (&head, tail) = keys.split_first()?;
+    let (&last, interior) = tail.split_last()?;
+    let origin = V(*pool.get(head as usize)?);
+    let chord = V(*pool.get(last as usize)?) - origin;
+    if chord.squared() < 1e-12 {
+        return None;
+    }
+    let u = chord.direction();
+    let mut w = None;
+    for &index in interior {
+        let side = V(*pool.get(index as usize)?) - origin;
+        let area = u.perpendicular(side);
+        if area.squared() > 1e-12 && area.squared() > side.squared() * 1e-8 {
+            w = Some(area.direction());
+            break;
+        }
+    }
+    let normal = w.unwrap_or_else(|| u.orthogonal() * -1.);
+    Some(normal.with_roll(u))
+}
+
+pub fn direction_or_zero(value: Triple, min_squared: f32) -> Triple {
+    let ray = V(value);
+    if ray.squared() > min_squared {
+        ray.direction().0
+    } else {
+        [0.; 3]
+    }
+}
+
+pub fn projection(a: Triple, b: Triple) -> f32 {
+    V(a).inner(V(b))
+}
+
+pub fn angle_threshold(degrees: f64) -> f32 {
+    degrees.to_radians().cos() as f32
+}
+
+pub fn sharp_threshold(degrees: f32) -> f32 {
+    degrees.to_radians().cos()
+}
+
+pub fn rotation_valid([i, j, k, w]: [f32; 4], tolerance: f32) -> bool {
+    let norm = V([i, j, k]).squared() + w * w;
+    (norm - 1.).abs() <= tolerance
+}
+
+pub fn normalized(vector: Triple) -> Triple {
+    V(vector).direction().0
+}
+
+pub fn extents(cloud: &[Triple]) -> Option<[Triple; 2]> {
+    let (&seed, rest) = cloud.split_first()?;
+    let mut limits = [finite(seed)?; 2];
+    for &p in rest {
+        finite(p)?;
+        for (k, v) in p.into_iter().enumerate() {
+            limits[0][k] = limits[0][k].min(v);
+            limits[1][k] = limits[1][k].max(v);
+        }
+    }
+    Some(limits)
+}
+
+pub fn extent_center(cloud: &[Triple]) -> Option<Triple> {
+    let [bottom, top] = extents(cloud)?.map(V);
+    Some((bottom * 0.5 + top * 0.5).0)
+}
+
+#[derive(Debug)]
+pub enum AttachmentError {
+    Envelope,
+    Corners,
+    Contact,
+    Dimension,
+    Support,
+    Attachment,
+}
+
+struct BoxSpan {
+    low: V,
+    high: V,
+    size: V,
+}
+
+impl BoxSpan {
+    fn measure(points: &[Triple]) -> Result<Self, AttachmentError> {
+        let [low, high] = extents(points).ok_or(AttachmentError::Envelope)?.map(V);
+        let size = high - low;
+        if !size.0.iter().all(|&d| d > 0. && d.is_finite()) {
+            return Err(AttachmentError::Envelope);
+        }
+        Ok(Self { low, high, size })
+    }
+
+    fn complete(&self, points: &[Triple]) -> bool {
+        if points.len() != 8 {
+            return false;
+        }
+        let mut occupied = 0u8;
+        for xyz in points {
+            let mut slot = 0;
+            for (dim, &component) in xyz.iter().enumerate() {
+                if component == self.high.0[dim] {
+                    slot |= 1 << dim;
+                } else if component != self.low.0[dim] {
+                    return false;
+                }
+            }
+            occupied |= 1 << slot;
+        }
+        occupied == u8::MAX
+    }
+
+    fn contact(&self, fitting: &Self, fraction: Triple, eps: f32) -> Result<V, AttachmentError> {
+        let root = self.low + V(from_fn(|i| self.size.0[i] * fraction[i]));
+        let fits = (0..2).all(|i| {
+            let interval = fitting.low.0[i]..fitting.high.0[i];
+            interval.start >= self.low.0[i] - eps
+                && interval.end <= self.high.0[i] + eps
+                && interval.start < root.0[i]
+                && root.0[i] < interval.end
+        });
+        if !fits || (self.high.0[2] - fitting.low.0[2]).abs() > eps {
+            return Err(AttachmentError::Contact);
+        }
+        Ok(root)
+    }
+}
+
+/// Check an X resize about the low face and rigid transport of a second
+/// point cloud attached to the positive Z face at fractional coordinates.
+/// The measured widths and signed travel use the position buffer's units.
+pub fn attached_resize(
+    supports: [&[Triple]; 2],
+    fittings: [&[Triple]; 2],
+    fraction: Triple,
+    widths: [f32; 2],
+    travel: f32,
+    epsilon: f32,
+) -> Result<[Triple; 2], AttachmentError> {
+    use AttachmentError::*;
+    if !epsilon.is_finite()
+        || epsilon < 0.
+        || !travel.is_finite()
+        || fraction[2] != 1.
+        || !fraction.iter().all(|f| (0.0..=1.).contains(f))
+    {
+        return Err(Contact);
+    }
+    let mut anchors = [[0.; 3]; 2];
+    let mut sizes = [0.; 2];
+    let mut fixed = [0.; 2];
+    for state in 0..2 {
+        let base = BoxSpan::measure(supports[state])?;
+        if !base.complete(supports[state]) {
+            return Err(Corners);
+        }
+        let accessory = BoxSpan::measure(fittings[state])?;
+        anchors[state] = base.contact(&accessory, fraction, epsilon)?.0;
+        sizes[state] = base.size.0[0];
+        fixed[state] = base.low.0[0];
+        if !widths[state].is_finite() || (widths[state] - sizes[state]).abs() > epsilon {
+            return Err(Dimension);
+        }
+    }
+    let change = sizes[1] - sizes[0];
+    let shift = change * fraction[0];
+    let observed = anchors[1][0] - anchors[0][0];
+    if change.abs() <= epsilon
+        || [fixed[1] - fixed[0], travel - shift, observed - shift]
+            .iter()
+            .any(|d| d.abs() > epsilon)
+    {
+        return Err(Dimension);
+    }
+    let follows = |cloud: [&[Triple]; 2], dx: f32, lock_side: bool| {
+        cloud[0].len() == cloud[1].len()
+            && cloud[0].iter().zip(cloud[1]).all(|(&p, &q)| {
+                let step = if lock_side && p[0] == fixed[0] {
+                    0.
+                } else {
+                    dx
+                };
+                within(displacement(p, q), [step, 0., 0.], epsilon)
+            })
+    };
+    if !follows(supports, change, true) {
+        return Err(Support);
+    }
+    if !follows(fittings, shift, false) {
+        return Err(Attachment);
+    }
+    Ok(anchors)
+}
+
+/// Inward perpendicular from the first side of a planar quadrilateral.
+/// The opposing corners must be strictly on the interior side.
+pub fn inward_ray(patch: [Triple; 4], extent: f32, tolerance: f32) -> Option<[Triple; 2]> {
+    let [p, q, r, s] = patch.map(V);
+    let ortho = (r - p).perpendicular(s - q).direction();
+    if ortho.squared() < 0.99
+        || [q, r, s]
+            .iter()
+            .any(|&v| ortho.inner(v - p).abs() > tolerance)
+    {
+        return None;
+    }
+    let base = (p + q) * 0.5;
+    let inward = ortho.perpendicular(q - p).direction();
+    let inside = |point: V| inward.inner(point - base) > 0.;
+    (inside(r) && inside(s)).then(|| [base.0, (base + inward * extent).0])
+}
+
+pub fn mean_segment(segments: &[[Triple; 2]]) -> Option<[Triple; 2]> {
+    let n = segments.len();
+    if n == 0 {
+        return None;
+    }
+    Some(from_fn(|end| {
+        let sum = segments.iter().fold(V::default(), |acc, p| acc + V(p[end]));
+        sum.0.map(|x| x / (n as f32))
+    }))
+}
+
+pub fn agrees_with(packed: Triple, precise: [f64; 3], tolerance: f64) -> bool {
+    packed
+        .into_iter()
+        .zip(precise)
+        .all(|(p, q)| (f64::from(p) - q).abs() <= tolerance)
+}
+
+pub fn changed_sample(current: Triple, previous: Triple, absolute: f32, relative: f32) -> bool {
+    current
+        .into_iter()
+        .zip(previous)
+        .any(|(x, y)| (x - y).abs() > absolute + relative * x.abs())
+}
+
+pub fn combined(first: Triple, second: Triple) -> Triple {
+    (V(first) + V(second)).0
+}
