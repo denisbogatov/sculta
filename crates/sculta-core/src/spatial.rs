@@ -4831,6 +4831,45 @@ impl FaceSamples<'_> {
     }
 }
 
+fn review_pixel_changed(a: &[u8], b: &[u8]) -> bool {
+    a.iter().zip(b).any(|(&x, &y)| x.abs_diff(y) > 8)
+}
+
+/// Count changed samples and the subset sharing a side with another change.
+/// The raster is a single view. Horizontal runs stop at row boundaries.
+pub fn review_coherence(
+    left: &[u8],
+    right: &[u8],
+    width: usize,
+    channels: usize,
+) -> Result<[u32; 2], String> {
+    if !matches!(channels, 3 | 4) || left.len() != right.len() || left.len() % channels != 0 {
+        return Err("Invalid review raster".into());
+    }
+    let count = left.len() / channels;
+    if width == 0 || count == 0 || count > u32::MAX as usize || count % width != 0 {
+        return Err("Invalid review grid".into());
+    }
+    let mask: Vec<_> = left.chunks_exact(channels)
+        .zip(right.chunks_exact(channels))
+        .map(|(a, b)| review_pixel_changed(a, b))
+        .collect();
+    let mut changed = 0;
+    let mut coherent = 0;
+    for (i, &hit) in mask.iter().enumerate() {
+        if hit {
+            changed += 1;
+            let col = i % width;
+            let adjacent = (col > 0 && mask[i - 1])
+                || (col + 1 < width && mask[i + 1])
+                || (i >= width && mask[i - width])
+                || (i < count - width && mask[i + width]);
+            coherent += u32::from(adjacent);
+        }
+    }
+    Ok([changed, coherent])
+}
+
 /// Compare corresponding raster pixels. A localized comparison measures
 /// changes within either footprint. A full comparison includes changes in
 /// shading outside the silhouette and reports silhouette motion separately.
@@ -4858,9 +4897,65 @@ pub fn review_delta(
             }
         }
         footprint += 1;
-        changed += u32::from(a.iter().zip(b).any(|(&x, &y)| x.abs_diff(y) > 8));
+        changed += u32::from(review_pixel_changed(a, b));
     }
     Ok([changed, footprint, silhouette])
+}
+
+impl WitnessMap {
+    /// One shared transfer for all columns of an assembled metric depth row.
+    /// Clipped samples and projection poles have no finite metric position.
+    pub fn review_depth(input: &[f64], output: &mut [u8]) -> Result<Option<[f64; 2]>, String> {
+        if input.len() != output.len() {
+            return Err("Invalid review depth buffers".into());
+        }
+        let mut near = f64::INFINITY;
+        let mut far = f64::NEG_INFINITY;
+        for &depth in input {
+            if depth.is_finite() {
+                near = near.min(depth);
+                far = far.max(depth);
+            }
+        }
+        if !near.is_finite() {
+            return Ok(None);
+        }
+        let mut mm = [0.; 2];
+        MetricConversion::MetresToMillimetres.convert(&[near, far], &mut mm)?;
+        let span = (far - near).max(1e-10);
+        for (&depth, value) in input.iter().zip(output) {
+            *value = if depth.is_finite() {
+                (255. - 220. * (depth - near) / span) as u8
+            } else {
+                0
+            };
+        }
+        Ok(Some(mm))
+    }
+}
+
+impl FaceSamples<'_> {
+    /// Dense, unreduced face coverage. Keep the total even for a frame with
+    /// missing owner labels, but never attribute unknown labels to a face.
+    pub fn review_counts(&self, counts: &mut [u32]) -> Result<usize, String> {
+        if self.width == 0 || self.height == 0 || self.samples_per_pixel != 1
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || self.labels.len() > u32::MAX as usize
+        {
+            return Err("Invalid face count grid".into());
+        }
+        counts.fill(0);
+        let mut hits = 0;
+        for &face in self.labels {
+            if face >= 0 {
+                hits += 1;
+                if let Some(count) = counts.get_mut(face as usize) {
+                    *count += 1;
+                }
+            }
+        }
+        Ok(hits)
+    }
 }
 
 /// Compare approximate bounds supplied as centres and full extents.

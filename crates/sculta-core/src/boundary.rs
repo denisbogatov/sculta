@@ -2062,6 +2062,78 @@ pub fn interface_corners(rows: &[&[usize]], marked: &[bool]) -> Result<Vec<usize
     Ok(result)
 }
 
+/// Collect [face, local corner, original vertex] for UV averaging.
+/// Consecutive segments can repeat the same directed rail. Count that
+/// rail once at each end, but keep every sample in the supplied strip
+/// order. Junctions and trimmed polygons follow in mesh order.
+pub fn weld_uv_samples(
+    faces: &[Vec<usize>],
+    rails: &[(usize, [usize; 2])],
+    junctions: &mut [(usize, usize)],
+    projected: &mut [usize],
+) -> Result<Vec<[usize; 3]>, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut distinct = HashSet::new();
+    let mut endpoints = HashSet::new();
+    let mut shared = HashSet::new();
+    for &(_, edge) in rails {
+        if distinct.insert(edge) {
+            for vertex in edge {
+                if !endpoints.insert(vertex) {
+                    shared.insert(vertex);
+                }
+            }
+        }
+    }
+    if shared.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut visited = HashSet::new();
+    let mut ring = |i: usize| {
+        if !visited.insert(i) {
+            return Err("duplicate UV contributor face");
+        }
+        faces.get(i).ok_or("missing UV contributor face")
+    };
+    let mut rows = Vec::new();
+    let mut origins = HashMap::new();
+    let mut add = |face, corner, point, origin| {
+        if origins.insert(point, origin).is_some_and(|p| p != origin) {
+            return Err("Conflicting bevel seam origins");
+        }
+        rows.push([face, corner, origin]);
+        Ok(())
+    };
+    for &(face, [a, b]) in rails {
+        let points = ring(face)?;
+        if points.len() != 4 {
+            return Err("expected a quadrilateral strip".into());
+        }
+        for (k, origin) in [a, a, b, b].into_iter().enumerate() {
+            if shared.contains(&origin) {
+                add(face, k, points[k], origin)?;
+            }
+        }
+    }
+    junctions.sort_unstable_by_key(|row| row.0);
+    for &(face, origin) in junctions.iter() {
+        for (k, &point) in ring(face)?.iter().enumerate() {
+            add(face, k, point, origin)?;
+        }
+    }
+    projected.sort_unstable();
+    for &face in projected.iter() {
+        for (k, point) in ring(face)?.iter().enumerate() {
+            if let Some(&origin) = origins.get(point) {
+                rows.push([face, k, origin]);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// Check a complete ordered triangulation of quads. Each pair of consecutive
 /// triangles must preserve all four outgoing edges of its parent exactly once.
 /// The inserted diagonal is represented by two empty slots. The input labels
@@ -3165,6 +3237,70 @@ pub fn quad_fold(
 #[derive(Clone, Copy)]
 pub struct PackingError(BoundaryPoint);
 
+/// Blend ordered trim samples only at a unique shared vertex with exact
+/// UV agreement. A second common vertex is ambiguous even across a seam.
+pub fn shared_trim_uv(
+    mesh: &crate::mesh::PolyMesh,
+    samples: impl ExactSizeIterator<Item = (usize, Option<[f32; 2]>)> + Clone,
+) -> Option<[f32; 2]> {
+    let count = samples.len();
+    if count < 3 {
+        return None;
+    }
+    let first = mesh.faces.get(samples.clone().next()?.0)?;
+    let vertex = shared_vertex(samples.clone().map(|(id, _)| {
+        mesh.faces
+            .get(id)
+            .map_or(&[][..], |face| face.verts.as_slice())
+    }))?;
+    let at = |face: &crate::mesh::Face| {
+        let index = face.verts.iter().position(|&v| v == vertex)?;
+        face.uvs.get(index).copied()
+    };
+    let reference = at(first)?;
+    let mut total = [0.; 2];
+    for (id, sample) in samples {
+        let [u, v] = sample?;
+        let face = mesh.faces.get(id)?;
+        if at(face)? != reference || !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        total[0] += f64::from(u);
+        total[1] += f64::from(v);
+    }
+    Some(total.map(|x| (x / count as f64) as f32))
+}
+
+fn exceeds_height(displacement: BoundaryPoint, normal: BoundaryPoint, limit: f64) -> bool {
+    displacement.dot(normal).abs() > limit
+}
+
+/// Return the corner index only when one sample lies outside the closed
+/// slab about the supplied plane. The normal must be unit length.
+pub fn unique_plane_outlier(
+    points: &[BoundaryPoint],
+    origin: BoundaryPoint,
+    normal: BoundaryPoint,
+    tolerance: f64,
+) -> Option<usize> {
+    if !origin.is_finite() || !normal.is_finite() || !tolerance.is_finite() || tolerance < 0. {
+        return None;
+    }
+    let mut corner = None;
+    for (index, &p) in points.iter().enumerate() {
+        if !p.is_finite() {
+            return None;
+        }
+        if exceeds_height(p - origin, normal, tolerance) {
+            if corner.is_some() {
+                return None;
+            }
+            corner = Some(index);
+        }
+    }
+    corner
+}
+
 /// Validate two corresponding, equally wound loops against one analytic
 /// plane. With a sliding side the result must be strictly convex and its
 /// endpoints stay on their original rays. Otherwise allow simple concavity.
@@ -3199,7 +3335,7 @@ pub fn planar_revision(
         }
         radius = radius.max((a - base).len());
         let slack = tolerance.min(2. * f64::from(f32::EPSILON) * a.len().max(b.len()));
-        if (b - a).dot(normal).abs() > slack {
+        if exceeds_height(b - a, normal, slack) {
             return false;
         }
         if let Some(first) = sliding {
@@ -7496,6 +7632,35 @@ pub struct TrimmedSides {
     corners: std::collections::HashMap<(usize, usize), usize>,
     source: std::collections::HashMap<(usize, usize), (usize, usize, usize)>,
 }
+/// Directed corner references for a triangular terminal. Source and
+/// destination indices refer to different flattened polygon streams.
+pub struct RetainedSource {
+    pub incident: [usize; 4],
+    pub corners: [usize; 4],
+    pub children: [usize; 3],
+    pub terminal: RetainedTerminal,
+}
+
+impl RetainedSource {
+    /// Marked endpoints cannot be copied. A chart discontinuity requires
+    /// separate sampling, even at a single representable step.
+    pub fn direct(
+        &self,
+        flags: Option<&[u32]>,
+        layers: &[Vec<Vec<f32>>],
+    ) -> Result<bool, String> {
+        if let Some(mask) = flags {
+            if self.corners.iter().any(|&i| mask.get(i) != Some(&0)) {
+                return Err("Discontinuous retained bevel endpoint".into());
+            }
+        }
+        Ok(layers.iter().all(|layer| {
+            let Some(first) = layer.get(self.corners[0]) else { return false };
+            self.corners.iter().all(|&i| layer.get(i) == Some(first))
+        }))
+    }
+}
+
 impl TrimmedSides {
     pub fn inspect(
         old: &[&[usize]],
@@ -7657,6 +7822,53 @@ impl TrimmedSides {
             })
             .collect()
     }
+    /// Match a surviving endpoint to four changed faces in the caller's
+    /// part order. Never bind a vertex from another part by position.
+    pub fn retained_source(
+        &self,
+        old: &[&[usize]],
+        before: &[usize],
+        [center, root]: [usize; 2],
+        cap: [usize; 3],
+        wall: [usize; 4],
+        [a, b, i, j, _]: [usize; 5],
+    ) -> Result<RetainedSource, String> {
+        if ![a, b].contains(&center) || self.shared.get(&(i, j)) != Some(&(a, b)) {
+            return Err("Unbound retained endpoint".into());
+        }
+        let mut incident = [0; 4];
+        let mut corners = [0; 4];
+        let mut count = 0;
+        for &face in before {
+            let row = *old.get(face).ok_or("Missing source face")?;
+            let Some(k) = row.iter().position(|&v| v == center) else {
+                continue;
+            };
+            let next = row[(k + 1) % row.len()];
+            let &(owner, corner, _) = self.source.get(&(center, next))
+                .ok_or("Missing trimmed face at retained endpoint")?;
+            if owner != face || count == 4 || row[k + 1..].contains(&center) {
+                return Err("Invalid retained fan".into());
+            }
+            incident[count] = face;
+            corners[count] = corner;
+            count += 1;
+        }
+        if count != 4 {
+            return Err("Expected four trimmed faces at the retained endpoint".into());
+        }
+        let terminal = retained_terminal(root, cap, wall, [i, j], incident, |edge| {
+            self.rim.get(&edge).copied()
+        })?;
+        let mut children = [0; 3];
+        for (corner, v) in children.iter_mut().zip(cap) {
+            *corner = terminal.supports.iter()
+                .find_map(|&f| self.corners.get(&(f, v)).copied())
+                .ok_or("Missing bevel cap corner")?;
+        }
+        Ok(RetainedSource { incident, corners, children, terminal })
+    }
+
     /// Identify a quad's unique pair of opposite support edges. The returned
     /// start indexes the first outgoing edge, even when the quad was rotated.
     /// The filter takes directed parent face indices, not vertex indices.
