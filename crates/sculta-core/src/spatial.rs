@@ -3859,6 +3859,133 @@ impl ReflectionChannels {
     }
 }
 
+/// Verify a supplied sequence of diagonal scales. The factors come
+/// from the operation, never from a fit to the resulting point bounds.
+/// Every point must admit the same translation within packing error.
+///
+/// ```
+/// use sculta_core::{spatial::ordered_scale_change,primitives::make_box,math::Vec3};
+/// let a=make_box(1.,1.,1.,1);
+/// let mut b=a.clone();
+/// let scale=Vec3::new(1.5,0.75,1.25);
+/// b.scale(scale); b.translate(Vec3::X);
+/// assert_eq!(ordered_scale_change(&a,&b,&[],&[scale],1e-6),Some(scale));
+/// b.verts[0].y+=0.01;
+/// assert_eq!(ordered_scale_change(&a,&b,&[],&[scale],1e-6),None);
+/// ```
+pub fn ordered_scale_change(
+    source: &crate::mesh::PolyMesh,
+    output: &crate::mesh::PolyMesh,
+    before: &[Vec3],
+    after: &[Vec3],
+    epsilon: f64,
+) -> Option<Vec3> {
+    if !epsilon.is_finite()
+        || epsilon < 0.
+        || source.verts.len() != output.verts.len()
+        || source.faces.len() != output.faces.len()
+        || source
+            .faces
+            .iter()
+            .zip(&output.faces)
+            .any(|(a, b)| a.verts != b.verts)
+    {
+        return None;
+    }
+    let product = |rows: &[Vec3]| {
+        rows.iter().fold([1.; 3], |acc, v| {
+            std::array::from_fn::<_, 3, _>(|k| acc[k] * v.to_array()[k])
+        })
+    };
+    let a = product(before);
+    let b = product(after);
+    let ratio = std::array::from_fn::<_, 3, _>(|k| b[k] / a[k]);
+    if ratio == [1.; 3] || a.iter().chain(&ratio).any(|&v| !v.is_finite() || v <= 0.) {
+        return None;
+    }
+    let residuals = source.verts.iter().zip(&output.verts).map(|(p, q)| {
+        Vec3::from_array(std::array::from_fn(|i| {
+            q.to_array()[i] - ratio[i] * p.to_array()[i]
+        }))
+    });
+    let spread = Envelope::measure(residuals).ok()?.size.to_array();
+    (0..3)
+        .all(|k| spread[k] <= epsilon * (1. + ratio[k]))
+        .then_some(Vec3::from_array(ratio))
+}
+
+/// Decide which directly matched split directions may survive a shape
+/// edit. Nonmatching corners have no donor and need a separate sample.
+/// Exact plane and direction equality prevent approximate matches from
+/// overwriting a custom split normal.
+pub fn supported_directions(
+    source: &[[f64; 3]],
+    output: &[[f64; 3]],
+    sizes: &[usize],
+    donors: &[Option<usize>],
+    authored: &[[f32; 3]],
+    display: &[[f32; 3]],
+    fixed_plane: bool,
+    tolerance: f64,
+) -> Result<Vec<bool>, String> {
+    let count = output.len();
+    if count == 0
+        || sizes.iter().any(|&v| v < 3)
+        || sizes.iter().try_fold(0usize, |n, &k| n.checked_add(k)) != Some(count)
+        || authored.len() != count
+        || display.len() != count
+        || donors.len() != count
+        || donors.iter().flatten().any(|&i| i >= source.len())
+        || !tolerance.is_finite()
+        || tolerance < 0.
+        || !source.iter().chain(output).flatten().all(|v| v.is_finite())
+    {
+        return Err("invalid support samples".into());
+    }
+    let mut keep = Vec::with_capacity(count);
+    for &size in sizes {
+        let start = keep.len();
+        let span = start..start + size;
+        let complete = donors[span.clone()].iter().all(Option::is_some);
+        if !complete {
+            keep.extend(span.map(|i| donors[i].is_none()));
+            continue;
+        }
+        let at = |i: usize| Vec3::from_array(source[donors[i].unwrap()]);
+        let to = |i: usize| Vec3::from_array(output[i]);
+        let normal = |p: [f32; 3]| Vec3::from_array(p.map(f64::from));
+        let translated =
+            Envelope::measure(span.clone().map(|i| to(i) - at(i)))?.longest <= tolerance;
+        let flat = || {
+            let n = normal(display[start]);
+            if !n.is_finite()
+                || (n.len() - 1.).abs() > 1e-6
+                || span.clone().any(|i| display[i] != display[start])
+            {
+                return false;
+            }
+            let same = span.clone().all(|i| authored[i] == display[i]);
+            if !same && (!fixed_plane || span.clone().any(|i| (to(i) - at(i)).dot(n) != 0.)) {
+                return false;
+            }
+            let oriented = |sample: &dyn Fn(usize) -> Vec3| {
+                let origin = sample(start);
+                span.clone().all(|i| (sample(i) - origin).dot(n) == 0.)
+                    && Vec3::from_array(crate::boundary::polygon_vector(
+                        span.clone().map(|i| sample(i).to_array()),
+                        true,
+                    ))
+                    .dot(n)
+                        > 0.
+            };
+            oriented(&at) && oriented(&to)
+        };
+        let retained = translated || flat();
+        keep.resize(start + size, retained);
+    }
+    Ok(keep)
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
@@ -5215,4 +5342,32 @@ pub fn is_assembly_connected(parts: &[(&str, &PolyMesh)], tol: Option<f64>) -> (
     roots.sort_unstable();
     roots.dedup();
     (roots.len() == 1, roots.len())
+}
+
+/// Transform unit normal samples for a positive diagonal scale. Preserve
+/// the exact original for uniform scales, including signed zeros.
+pub fn scale_unit_normals(normals: &[[f64; 3]], scale: [f64; 3]) -> Result<Vec<[f64; 3]>, String> {
+    if !scale.iter().all(|v| (1e-8..=1e8).contains(v)) {
+        return Err("invalid normal scale".into());
+    }
+    let uniform = scale == [scale[0]; 3];
+    normals
+        .iter()
+        .map(|&v| {
+            let n = Vec3::from_array(v);
+            if !n.is_finite() || (n.len() - 1.).abs() > 1e-5 {
+                return Err("expected unit corner normals".into());
+            }
+            let transformed = if uniform {
+                n
+            } else {
+                n.scaled_normal(Vec3::from_array(scale))
+            };
+            let packed = Vec3::from_array(transformed.to_array().map(|x| x as f32 as f64));
+            if (packed.len() - 1.).abs() > 1e-6 {
+                return Err("invalid packed normal".into());
+            }
+            Ok(transformed.to_array())
+        })
+        .collect()
 }
