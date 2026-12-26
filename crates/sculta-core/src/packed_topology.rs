@@ -17,20 +17,29 @@ use std::{
 /// First shortest simple path in lexicographic order, including both ends.
 /// Only sort rows actually reached from the source.
 pub fn shortest(
-    mut graph: Vec<Vec<u32>>,
+    graph: impl AsRef<[Vec<u32>]>,
     start: u32,
     end: u32,
     capacity: usize,
 ) -> Option<Vec<u32>> {
+    let graph = graph.as_ref();
     if start == end || capacity < 2 || end as usize >= graph.len() {
         return None;
     }
     let mut previous = vec![u32::MAX; graph.len()];
     *previous.get_mut(start as usize)? = start;
     let mut work = VecDeque::from([(start, 1)]);
+    let mut scratch = Vec::new();
     while let Some((head, length)) = work.pop_front() {
-        let links = &mut graph[head as usize];
-        links.sort_unstable();
+        let row = &graph[head as usize];
+        let links = if row.is_sorted() {
+            row
+        } else {
+            scratch.clear();
+            scratch.extend_from_slice(row);
+            scratch.sort_unstable();
+            &scratch
+        };
         for &target in links.iter() {
             let slot = previous.get_mut(target as usize)?;
             if *slot != u32::MAX {
@@ -470,7 +479,7 @@ impl Sides<'_> {
                 dual.get_mut(b)?.push(a as u32);
             }
         }
-        shortest(dual, start, end, limit)
+        shortest(&dual, start, end, limit)
     }
 
     pub fn across(&self, a: u32, b: u32) -> bool {
@@ -899,4 +908,80 @@ impl Polygons<'_> {
             .zip(owners)
             .all(|(n, row)| n != 0 && n == row.len())
     }
+}
+
+/// Validate first-use adjacency against canonical pairs. Sort in place only
+/// after all rows agree, so a failed read leaves the input unchanged.
+pub fn order_neighbors(pairs: &[[u32; 2]], rows: &mut [Vec<u32>]) -> Option<()> {
+    let mut cursor = vec![0usize; rows.len()];
+    for &[a, b] in pairs {
+        if a >= b {
+            return None;
+        }
+        for (u, v) in [(a, b), (b, a)] {
+            let k = u as usize;
+            if *rows.get(k)?.get(cursor[k])? != v {
+                return None;
+            }
+            cursor[k] += 1;
+        }
+    }
+    if rows.iter().zip(cursor).any(|(row, len)| row.len() != len) {
+        return None;
+    }
+    for row in rows {
+        row.sort_unstable();
+        row.dedup();
+    }
+    Some(())
+}
+
+pub enum ReductionError {
+    Degree,
+    Geometry,
+    Ambiguous,
+}
+
+/// Find the unambiguous shorter side of a straight two-valent vertex.
+pub fn reduction_target(
+    xyz: &[[f32; 3]],
+    rows: &[Vec<u32>],
+    id: u32,
+    cosine: f32,
+    relative: f32,
+) -> Result<u32, ReductionError> {
+    use ReductionError::*;
+    let &[a, b] = rows.get(id as usize).ok_or(Degree)?.as_slice() else {
+        return Err(Degree);
+    };
+    let ends = [
+        *xyz.get(a as usize).ok_or(Degree)?,
+        *xyz.get(b as usize).ok_or(Degree)?,
+    ];
+    let choice = vectors::short_side(*xyz.get(id as usize).ok_or(Degree)?, ends, cosine, relative)
+        .ok_or(Geometry)?;
+    let target = [a, b][choice];
+    if rows.get(target as usize).ok_or(Degree)?.len() <= 2 {
+        return Err(Ambiguous);
+    }
+    Ok(target)
+}
+
+/// Compare an unordered edge selection to a closed ordered vertex path.
+pub fn covers_cycle(pairs: &[[u32; 2]], selected: &[u32], path: &[u32]) -> bool {
+    if path.len() != selected.len() || path.len() < 3 {
+        return false;
+    }
+    let mut expected: HashSet<_> = (0..path.len())
+        .map(|i| {
+            let u = path[i];
+            let v = path[(i + 1) % path.len()];
+            [u.min(v), u.max(v)]
+        })
+        .collect();
+    selected.iter().all(|&id| {
+        pairs
+            .get(id as usize)
+            .is_some_and(|pair| expected.remove(pair))
+    })
 }
