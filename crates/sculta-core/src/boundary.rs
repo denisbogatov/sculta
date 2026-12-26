@@ -2849,6 +2849,33 @@ impl DirectedEdge {
 
 use crate::math::Vec3 as BoundaryPoint;
 
+/// Compare each quad's corner samples against its first directed triangle.
+/// Relative tolerance applies to the reference component, including its sign.
+pub fn flat_panel_samples(
+    panels: &[[[f64; 3]; 4]],
+    normals: &[[f64; 3]],
+    absolute: f64,
+    relative: f64,
+) -> Result<bool, String> {
+    if panels.is_empty()
+        || panels.len().checked_mul(4) != Some(normals.len())
+        || ![absolute, relative].iter().all(|t| t.is_finite() && *t >= 0.)
+    {
+        return Err("invalid panel normal samples".into());
+    }
+    for (panel, rows) in panels.iter().zip(normals.chunks_exact(4)) {
+        let axis = PolygonFrame::measure(&panel[..3], true, 1e-14)?.normal.to_array();
+        for row in rows {
+            for (&sample, expected) in row.iter().zip(axis) {
+                if !sample.is_finite() || (sample - expected).abs() > absolute + relative * expected.abs() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Polygon frame before any display split. The center is the arithmetic
 /// vertex mean, not the area centroid. Magnitude is twice projected area.
 #[derive(Clone, Copy, Debug)]
@@ -6723,4 +6750,55 @@ pub fn certify_contacts(
         }
     }
     Ok(())
+}
+
+/// Compress the vertex labels of selected loops while keeping source
+/// vertex order, face order and each directed corner. No welding.
+pub struct LocalRings {
+    pub vertices: Vec<usize>,
+    pub rings: Vec<Vec<usize>>,
+}
+impl LocalRings {
+    pub fn from_selection(vertex_count: usize, rings: &[Vec<usize>]) -> Result<Self, String> {
+        let mut vertices: Vec<_> = rings.iter().flatten().copied().collect();
+        vertices.sort_unstable();
+        vertices.dedup();
+        let pairs = vertices.iter().copied().enumerate().collect::<Vec<_>>();
+        let map = ComponentRemap::new(vertex_count, vertices.len(), &pairs)?;
+        let rings = rings
+            .iter()
+            .map(|ring| {
+                if ring.len() < 3
+                    || ring.iter().collect::<std::collections::HashSet<_>>().len() != ring.len()
+                {
+                    return Err("invalid selected polygon".into());
+                }
+                map.picks(ring)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self { vertices, rings })
+    }
+
+    /// Flattened original corner indices in selection order. A selected
+    /// face may follow unrelated polygons of a different arity.
+    pub fn original_corners(&self, sizes: &[usize], faces: &[usize]) -> Result<Vec<usize>, String> {
+        if self.rings.len() != faces.len() {
+            return Err("selection size mismatch".into());
+        }
+        let mut starts = Vec::with_capacity(sizes.len());
+        let mut cursor = 0usize;
+        for &n in sizes {
+            starts.push(cursor);
+            cursor = cursor.checked_add(n).ok_or("corner offset overflow")?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut indices = Vec::new();
+        for (ring, &id) in self.rings.iter().zip(faces) {
+            if sizes.get(id) != Some(&ring.len()) || !seen.insert(id) {
+                return Err("invalid selected face or arity".into());
+            }
+            indices.extend(starts[id]..starts[id] + ring.len());
+        }
+        Ok(indices)
+    }
 }

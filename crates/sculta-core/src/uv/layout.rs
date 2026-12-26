@@ -1031,6 +1031,8 @@ pub enum SurfaceHit {
 pub struct ShellHit {
     pub face_id: u64,
     pub point_ids: Vec<u64>,
+    /// Ephemeral face and loop offsets for this exact mesh only.
+    pub local_corners: Vec<[usize; 2]>,
     pub coordinates: Vec<[f64; 2]>,
     pub shell_face_ids: Vec<u64>,
     pub shell_bounds: Rect,
@@ -1041,6 +1043,8 @@ pub struct ShellHit {
 pub struct BoundaryHit {
     pub face_id: u64,
     pub point_ids: Vec<u64>,
+    /// In point_ids order, including a closing edge's wrap to loop zero.
+    pub local_corners: Vec<[usize; 2]>,
     pub coordinates: Vec<[f64; 2]>,
     pub shell_face_ids: Vec<u64>,
     pub distance_pixels: f64,
@@ -1126,6 +1130,7 @@ impl Atlas {
         Ok(SurfaceHit::Shell(ShellHit {
             face_id: face.polygon,
             point_ids: face.vertices.clone(),
+            local_corners: (0..ring.len()).map(|j| [i, j]).collect(),
             coordinates: ring.iter().map(|p| p.map(f64::from)).collect(),
             shell_face_ids: self.groups[chart].iter().map(|&j| keys[j]).collect(),
             shell_bounds: self.boxes[chart],
@@ -1221,6 +1226,11 @@ impl Atlas {
                 vec![f.vertices[j]]
             },
             coordinates: if edge { vec![a, b] } else { vec![a] },
+            local_corners: if edge {
+                vec![[i, j], [i, next]]
+            } else {
+                vec![[i, j]]
+            },
             shell_face_ids: group.iter().map(|&id| keys[id]).collect(),
             distance_pixels,
             outgoing_edge: [f.polygon, f.vertices[j], f.vertices[next]],

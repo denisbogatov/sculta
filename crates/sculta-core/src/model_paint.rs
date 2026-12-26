@@ -346,6 +346,9 @@ where
 pub struct Layer {
     #[serde(default)]
     pub hidden: bool,
+    /// Traverse the original gesture backwards without moving its pressure knots.
+    #[serde(default)]
+    pub reverse: bool,
     pub id: String,
     pub spans: Vec<Span>,
     #[serde(default)]
@@ -705,7 +708,22 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
     }
     let faces = index_faces(&finish.faces)?;
     let mut passes = Vec::new();
-    for layer in layers {
+    for mut layer in layers {
+        if layer.reverse {
+            if layer.fill.is_some() {
+                return Err("Reverse only a brush gesture. Use the angle for a ramp".into());
+            }
+            layer.spans.reverse();
+            for span in &mut layer.spans {
+                span.weights.reverse();
+                if let Some(samples) = &mut span.samples {
+                    samples.reverse();
+                }
+            }
+            if let Some(mirror) = &mut layer.mirror {
+                mirror.targets.reverse();
+            }
+        }
         let ink = *finish
             .palette
             .get(&layer.pigment)

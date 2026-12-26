@@ -780,6 +780,11 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    /// A face, edge or point contact has no common interior.
+    pub fn shares_interior(&self, other: &Self) -> bool {
+        ContactBounds::minimum_overlap(self.bounds, other.bounds) > 0.
+    }
+
     /// A zero-volume box can still contain an extended line or plane.
     ///
     /// ```
@@ -2692,8 +2697,7 @@ impl WitnessSampling {
                 return Err("invalid raster sample".into());
             }
             let (u, v, z) = if let Some([inverse, zoom, cx, cy, ox, oy, side]) = self.camera {
-                let d = depth / (zoom * n / side);
-                let w = 1. - inverse * d;
+                let (d, w) = Self::raster_depth(depth, zoom * n / side, inverse);
                 if w <= 0. {
                     return Err("sample beyond projection".into());
                 }
@@ -2995,6 +2999,155 @@ impl WitnessFit {
             return Err("Invalid study frame".into());
         }
         Ok([center.x, center.y, center.z, span])
+    }
+}
+
+
+impl WitnessSampling {
+    /// Survey depth is already in metres. Only the even raster samples
+    /// survived decimation, so their phase on this grid is a quarter pixel.
+    pub fn survey_winners(
+        &self,
+        samples: &[[f64; 4]],
+        output: &mut [[f64; 4]],
+    ) -> Result<[f64; 7], String> {
+        if samples.len() != output.len() || !self.center.is_finite()
+            || self.axes.iter().flatten().any(|v| !v.is_finite())
+            || self.camera.is_some() || self.crop != [0., 0.]
+            || !(self.size.is_finite() && self.size > 0. && self.span.is_finite() && self.span > 0.)
+        {
+            return Err("Invalid survey view".into());
+        }
+        let [right, up, forward] = self.axes.map(Vec3::from_array);
+        let scale = self.span / (0.92 * self.size);
+        let mm = 1000. * scale;
+        let x_axis = right / mm;
+        let y_axis = up / mm;
+        if !x_axis.is_finite() || !y_axis.is_finite() || !mm.is_finite() {
+            return Err("Invalid survey projection".into());
+        }
+        for (&[x, y, depth, reference], row) in samples.iter().zip(output) {
+            if !(x >= 0. && x < self.size && y >= 0. && y < self.size) {
+                return Err("Invalid survey pixel".into());
+            }
+            let u = (x + 0.25 - self.size / 2.) * scale;
+            let v = (self.size / 2. - y - 0.25) * scale;
+            let point = self.center + (right * u + up * v + forward * depth);
+            if !point.is_finite() {
+                return Err("Invalid survey point".into());
+            }
+            // Positive infinity is the background of an absent reference fragment.
+            if !reference.is_finite() && reference != f64::INFINITY {
+                return Err("Invalid survey reference depth".into());
+            }
+            let gap = (reference - depth).abs() > self.span * 0.015;
+            *row = [point.x, point.y, point.z, if gap { 1. } else { 0. }];
+        }
+        Ok([scale, x_axis.x, x_axis.y, x_axis.z, y_axis.x, y_axis.y, y_axis.z])
+    }
+}
+
+
+impl WitnessSampling {
+    /// Largest image displacement among observed part/view pairs. Rows hold
+    /// two pixels/mm projection vectors followed by an edit vector in mm.
+    pub fn max_step_px(rows: &[[f64; 9]]) -> Result<f64, String> {
+        if rows.is_empty() {
+            return Err("Missing survey projections".into());
+        }
+        let mut largest = 0_f64;
+        for &[a, b, c, d, e, f, x, y, z] in rows {
+            let step = Vec3::new(x, y, z);
+            let u = Vec3::new(a, b, c).dot(step);
+            let v = Vec3::new(d, e, f).dot(step);
+            let length = Vec3::new(u, v, 0.).len();
+            if !length.is_finite() {
+                return Err("Invalid survey displacement".into());
+            }
+            largest = largest.max(length);
+        }
+        Ok(largest)
+    }
+}
+
+
+impl WitnessSampling {
+    fn raster_depth(value: f64, zoom: f64, inverse: f64) -> (f64, f64) {
+        let d = value / zoom;
+        (d, 1. - inverse * d)
+    }
+
+    /// Convert a complete depth plane, or only its even winners. Dense
+    /// inspection retains background and signed depths beyond the pole.
+    pub fn metric_depth(
+        input: &[f64],
+        output: &mut [f64],
+        n: usize,
+        stride: usize,
+        span: f64,
+        camera: Option<[f64; 3]>,
+    ) -> Result<(), String> {
+        if n == 0 || !matches!(stride, 1 | 2) || n % stride != 0
+            || n.checked_mul(n) != Some(input.len()) || (n / stride).pow(2) != output.len()
+        {
+            return Err("Invalid witness raster".into());
+        }
+        let count = n / stride;
+        let rows = input.chunks_exact(n).step_by(stride).zip(output.chunks_exact_mut(count));
+        if let Some([inverse, scale, side]) = camera {
+            let zoom = scale * n as f64 / side;
+            if !inverse.is_finite() || inverse < 0. || !zoom.is_finite() || zoom <= 0. || side <= 0. {
+                return Err("Invalid witness lens".into());
+            }
+            for (row, result) in rows {
+                for (target, &value) in result.iter_mut().zip(row.iter().step_by(stride)) {
+                    let (d, w) = Self::raster_depth(value, zoom, inverse);
+                    *target = if d.is_finite() { d / w } else { f64::INFINITY };
+                }
+            }
+        } else {
+            let step = span / (0.92 * n as f64);
+            if !step.is_finite() || step <= 0. {
+                return Err("Invalid witness span".into());
+            }
+            for (row, result) in rows {
+                for (target, &value) in result.iter_mut().zip(row.iter().step_by(stride)) {
+                    *target = value * step;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+
+impl WitnessSampling {
+    /// Normalize metric depths for ridge and joint tracing. Decimated
+    /// winners carry the actual lens step, full scans the raw study span.
+    pub fn line_depth(
+        input: &[f64],
+        output: &mut [f64],
+        size: usize,
+        measure: f64,
+        full_scan: bool,
+    ) -> Result<f64, String> {
+        if size == 0 || size.checked_mul(size) != Some(input.len()) || output.len() != input.len() {
+            return Err("Invalid line depth plane".into());
+        }
+        let step = if full_scan { measure * 1000. / (0.92 * size as f64) } else { measure * 1000. };
+        if !step.is_finite() || step <= 0. {
+            return Err("Invalid line depth scale".into());
+        }
+        if full_scan {
+            for (dst, z) in output.iter_mut().zip(input) {
+                *dst = z * 1000. / step;
+            }
+        } else {
+            for (dst, z) in output.iter_mut().zip(input) {
+                *dst = z / measure;
+            }
+        }
+        Ok(step)
     }
 }
 

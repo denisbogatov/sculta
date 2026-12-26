@@ -22,6 +22,70 @@ pub struct EdgeSplit {
 /// Rejects duplicate or missing edges and cuts that cannot be represented
 /// with vertex indices alone (e.g. a lone edge on a box). The result is open.
 pub fn split_edge_fans(input: &PolyMesh, edges: &[(usize, usize)]) -> Result<EdgeSplit, String> {
+    split_fans(input, edges, None)
+}
+
+/// Split all the sides of one polygon in a single closed shell. Keep existing
+/// vertex labels on the rest of the shell. New labels follow the polygon's
+/// directed corners, even if it is the first polygon in the mesh.
+/// The second result lists the other source corners of each rim vertex in
+/// flattened face order. The caller must supply the inspected ring verbatim.
+pub fn detach_polygon(
+    input: &PolyMesh,
+    face: usize,
+    perimeter: &[(usize, usize)],
+) -> Result<(EdgeSplit, Vec<Vec<usize>>), String> {
+    let ring = &input
+        .faces
+        .get(face)
+        .ok_or("edge split: missing polygon")?
+        .verts;
+    if ring.len() < 3
+        || perimeter.len() != ring.len()
+        || !ring
+            .iter()
+            .copied()
+            .zip(ring.iter().copied().cycle().skip(1))
+            .eq(perimeter.iter().copied())
+    {
+        return Err("edge split: expected the directed polygon perimeter".into());
+    }
+    let cut = split_fans(input, perimeter, Some(face))?;
+    if crate::boolean::connected_face_groups(&cut.mesh).len() != 2 {
+        return Err("edge split: expected one polygon and one connected exterior".into());
+    }
+    let n = input.verts.len();
+    let mut slots = vec![None; n];
+    for (slot, &label) in ring.iter().enumerate() {
+        slots[label] = Some(slot);
+    }
+    let mut outside = vec![Vec::new(); ring.len()];
+    let mut index = 0;
+    for (fi, polygon) in cut.mesh.faces.iter().enumerate() {
+        for (k, &label) in polygon.verts.iter().enumerate() {
+            if fi == face {
+                if label != n + k {
+                    return Err("edge split: incomplete rim".into());
+                }
+            } else {
+                if label != input.faces[fi].verts[k] {
+                    return Err("edge split: exterior relabeled".into());
+                }
+                if let Some(slot) = slots[label] {
+                    outside[slot].push(index)
+                }
+            }
+            index += 1;
+        }
+    }
+    Ok((cut, outside))
+}
+
+fn split_fans(
+    input: &PolyMesh,
+    edges: &[(usize, usize)],
+    detached: Option<usize>,
+) -> Result<EdgeSplit, String> {
     let cuts: HashSet<_> = edges.iter().map(|&(a, b)| edge_key(a, b)).collect();
     if cuts.is_empty() || cuts.len() != edges.len() {
         return Err("edge split: select distinct edges".into());
@@ -68,6 +132,16 @@ pub fn split_edge_fans(input: &PolyMesh, edges: &[(usize, usize)]) -> Result<Edg
     let mut source_vertices: Vec<_> = (0..count).collect();
     let mut first = vec![true; count];
     let mut assigned = vec![usize::MAX; start];
+    if let Some(fi) = detached {
+        // Reserve new labels on these DSU roots before first-use numbering.
+        let base: usize = input.faces[..fi].iter().map(|p| p.verts.len()).sum();
+        for (k, &label) in input.faces[fi].verts.iter().enumerate() {
+            let root = dsu_find(&mut parent, (base + k) as u32) as usize;
+            assigned[root] = mesh.verts.len();
+            source_vertices.push(label);
+            mesh.verts.push(input.verts[label]);
+        }
+    }
     for (i, v) in mesh
         .faces
         .iter_mut()
