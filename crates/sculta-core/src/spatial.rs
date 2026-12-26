@@ -8522,6 +8522,254 @@ impl Envelope {
     }
 }
 
+/// Convert a requested span to a scale from the original definition, while
+/// checking the change against the last evaluated result.
+pub fn resize_ratio(initial: f64, current: f64, target: f64, minimum: f64) -> Result<f64, String> {
+    if ![initial, current, target]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.)
+        || !minimum.is_finite()
+        || minimum < 0.
+        || (target - current).abs() <= minimum
+        || !(target / initial).is_finite()
+    {
+        return Err("invalid or unobservable resize".into());
+    }
+    Ok(target / initial)
+}
+
+/// Measurements for two ordered rectangular solids in face contact.
+pub struct FlushResize {
+    pub prior: f64,
+    pub width: f64,
+    pub travel: f64,
+    pub anchor: Vec3,
+    pub area: f64,
+    pub plane_z: f64,
+    pub error: f64,
+}
+
+impl FlushResize {
+    /// Verify a change along X about the lower X bound. A second solid
+    /// follows a fractional anchor on the positive Z face without scaling.
+    pub fn check(
+        host: &crate::PolyMesh,
+        child: &crate::PolyMesh,
+        host_after: &[Vec3],
+        child_after: &[Vec3],
+        fraction: Vec3,
+        requested: f64,
+        tolerance: f64,
+    ) -> Result<Self, String> {
+        if fraction.z != 1.
+            || !fraction.is_finite()
+            || requested <= 0.
+            || !requested.is_finite()
+            || !tolerance.is_finite()
+            || tolerance < 0.
+        {
+            return Err("invalid size or attachment".into());
+        }
+        let bounds = |base: &crate::PolyMesh, points: &[Vec3]| {
+            let mut shape = base.clone();
+            shape.verts = points.to_vec();
+            crate::box_grid::box_panels(&shape)?;
+            Envelope::measure(points.iter().copied())
+        };
+        let contact = |a: &[Vec3], b: &[Vec3]| -> Result<_, String> {
+            let slab = bounds(host, a)?;
+            let mount = bounds(child, b)?;
+            let low = slab.bounds.min;
+            let high = slab.bounds.max;
+            let p = low
+                + Vec3::new(
+                    fraction.x * slab.size.x,
+                    fraction.y * slab.size.y,
+                    slab.size.z,
+                );
+            let u = mount.bounds.min;
+            let v = mount.bounds.max;
+            if high.z != u.z
+                || u.x < low.x
+                || u.y < low.y
+                || v.x > high.x
+                || v.y > high.y
+                || !(u.x < p.x && p.x < v.x && u.y < p.y && p.y < v.y)
+            {
+                return Err("missing face contact around anchor".into());
+            }
+            Ok((slab, mount, p))
+        };
+        let (initial, _, _) = contact(&host.verts, &child.verts)?;
+        let (result, mount, anchor) = contact(host_after, child_after)?;
+        let prior = initial.size.x;
+        let width = result.size.x;
+        let change = width - prior;
+        let left = initial.bounds.min.x;
+        let mut error = (width - requested).abs();
+        for (&p, &q) in host.verts.iter().zip(host_after) {
+            if p.y != q.y || p.z != q.z || (p.x == left && p.x != q.x) {
+                return Err("fixed side or transverse coordinate changed".into());
+            }
+            if p.x != left {
+                error = error.max((q.x - left - width).abs());
+            }
+        }
+        let mut sum = 0.;
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for (&p, &q) in child.verts.iter().zip(child_after) {
+            if p.y != q.y || p.z != q.z {
+                return Err("unexpected transverse movement".into());
+            }
+            let dx = q.x - p.x;
+            error = error.max((dx - fraction.x * change).abs());
+            low = low.min(dx);
+            high = high.max(dx);
+            sum += dx;
+        }
+        error = error.max(high - low);
+        if error > tolerance || change.abs() <= tolerance {
+            return Err("invalid resize or attachment drift".into());
+        }
+        Ok(Self {
+            prior,
+            width,
+            travel: sum / child_after.len() as f64,
+            anchor,
+            plane_z: mount.bounds.min.z,
+            area: mount.size.x * mount.size.y,
+            error,
+        })
+    }
+}
+
+/// Signed distances on the four rails of an inset, extruded quadrilateral.
+pub struct RecessChange {
+    pub walls: [usize; 4],
+    pub prior: [f64; 4],
+    pub heights: [f64; 4],
+    pub levels: [f64; 4],
+    pub error: f64,
+}
+
+impl RecessChange {
+    /// The four rim faces immediately precede the cap. The four side faces
+    /// are last, in arbitrary order. All distances use the input point units.
+    pub fn check(
+        mesh: &crate::PolyMesh,
+        after: &[Vec3],
+        cap: usize,
+        inset: f64,
+        from: f64,
+        to: f64,
+        tolerance: f64,
+    ) -> Result<Self, String> {
+        let n = mesh.faces.len();
+        if cap < 4
+            || cap >= n.saturating_sub(4)
+            || !(0. < from && from < -inset && 0. < to && to < -inset)
+            || ![inset, from, to, tolerance].iter().all(|v| v.is_finite())
+            || tolerance < 0.
+        {
+            return Err("invalid recessed cap".into());
+        }
+        let quad = |i: usize| -> Result<[usize; 4], String> {
+            mesh.faces[i]
+                .verts
+                .as_slice()
+                .try_into()
+                .map_err(|_| "expected a quad".into())
+        };
+        let top = quad(cap)?;
+        let mut outer = [0; 4];
+        let mut base = [0; 4];
+        for i in 0..4 {
+            let ring = quad(cap - 4 + i)?;
+            outer[i] = ring[0];
+            base[i] = ring[3];
+        }
+        let mut unique = std::collections::HashSet::new();
+        if outer
+            .iter()
+            .chain(&base)
+            .chain(&top)
+            .any(|&v| v >= mesh.verts.len() || !unique.insert(v))
+        {
+            return Err("ambiguous cap vertices".into());
+        }
+        for f in mesh.faces[..cap - 4]
+            .iter()
+            .chain(&mesh.faces[cap + 1..n - 4])
+        {
+            if f.verts
+                .iter()
+                .any(|id| base.contains(id) || top.contains(id))
+            {
+                return Err("shared cap vertices".into());
+            }
+        }
+        owned_changes(&mesh.verts, after, &top)?;
+        let area = Vec3::from_array(crate::boundary::polygon_vector(
+            outer.map(|v| mesh.verts[v].to_array()).into_iter(),
+            true,
+        ));
+        let magnitude = area.len();
+        if !magnitude.is_finite() || magnitude <= 1e-12 {
+            return Err("degenerate rim".into());
+        }
+        let axis = area * (1. / magnitude);
+        let origin = mesh.verts[outer[0]];
+        let level = |p: Vec3| (p - origin).dot(axis);
+        let mut result = Self {
+            walls: [0; 4],
+            prior: [0.; 4],
+            heights: [0.; 4],
+            levels: [0.; 4],
+            error: 0.,
+        };
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            if quad(cap - 4 + i)? != [outer[i], outer[j], base[j], base[i]] {
+                return Err("broken inset loop".into());
+            }
+            result.walls[i] = (n - 4..n)
+                .find(|&k| mesh.faces[k].verts.as_slice() == [base[i], base[j], top[j], top[i]])
+                .ok_or("missing side face")?;
+            let foot = mesh.verts[base[i]];
+            let a = mesh.verts[top[i]];
+            let b = after[top[i]];
+            let v = a - foot;
+            let w = b - foot;
+            let step = to - from;
+            for e in [
+                level(mesh.verts[outer[i]]),
+                level(foot) - inset,
+                level(a) - (inset + from),
+                level(b) - (inset + to),
+                (v - axis * from).len(),
+                (w - axis * to).len(),
+                (w - v - axis * step).len(),
+            ] {
+                if !e.is_finite() || e.abs() > tolerance {
+                    return Err("off-axis cap displacement".into());
+                }
+                result.error = result.error.max(e.abs());
+            }
+            result.prior[i] = v.dot(axis);
+            result.heights[i] = w.dot(axis);
+            result.levels[i] = level(b);
+            if (w - v).dot(axis) * step.signum() <= tolerance
+                || level(a).max(level(b)) >= -tolerance
+                || result.prior[i].min(result.heights[i]) <= tolerance
+            {
+                return Err("cap left the recess or did not move".into());
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// A checked cap of an axis-aligned rectangular solid.
 pub struct BoxPanel {
     pub face: usize,
