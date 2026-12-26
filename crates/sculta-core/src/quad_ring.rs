@@ -2574,3 +2574,144 @@ pub fn inspection_region(
         std::array::from_fn(|i| (v[i] / size[i].max(minimum_span)).clamp(0., 1.))
     })))
 }
+
+/// One isolated edge per cap corner. The support vertices are removed and
+/// the cap vertices move to their corresponding midpoints.
+pub struct CapCollapse {
+    pub cap: Vec<usize>,
+    pub support: Vec<usize>,
+    pub midpoints: Vec<Vec3>,
+    pub displacement: Vec3,
+}
+
+impl QuadRingIndex {
+    /// Plan equal parallel rails in the directed order of the surviving cap.
+    /// The midpoint convention follows Blender's bmo_collapse_exec for
+    /// disconnected edges (Blender Authors, GPL-2.0-or-later, fbe6228777e7).
+    ///
+    /// ```
+    /// use sculta_core::{primitives::make_box,quad_ring::{cut_quad_ring,QuadRingIndex}};
+    /// let b=make_box(2.,2.,2.,1);
+    /// let m=cut_quad_ring(&b,[4,5],&[0.4],1).unwrap().mesh;
+    /// let edge=m.build_adjacency().edge_faces.keys().copied().find(|&(a,b)|a==4 && b>=8).unwrap();
+    /// let ring=QuadRingIndex::new(m).unwrap();
+    /// let plan=ring.cap_collapse([edge.1,4],12,1e-6).unwrap();
+    /// assert_eq!(plan.cap.len(),4);
+    /// assert_eq!(plan.midpoints,ring.cap_collapse([4,edge.1],12,1e-6).unwrap().midpoints);
+    /// assert!(ring.cap_collapse([4,edge.1],3,1e-6).is_err());
+    /// ```
+    pub fn cap_collapse(
+        &self,
+        seed: [usize; 2],
+        limit: usize,
+        tolerance: f64,
+    ) -> Result<CapCollapse, String> {
+        if !tolerance.is_finite() || tolerance < 0. {
+            return Err("invalid collapse tolerance".into());
+        }
+        let rails = self.strip(seed, limit, None)?;
+        if rails.len() < 3 {
+            return Err("expected a closed band".into());
+        }
+        let mut degree = vec![0usize; self.mesh.verts.len()];
+        for &(a, b) in self.adjacency.edge_faces.keys() {
+            degree[a] += 1;
+            degree[b] += 1;
+        }
+        let mut mates = HashMap::new();
+        let mut removed = HashSet::new();
+        for [a, b] in rails {
+            let (u, v) = match (degree[a], degree[b]) {
+                (3, 4) => (a, b),
+                (4, 3) => (b, a),
+                _ => return Err("expected a cap and regular support loop".into()),
+            };
+            if mates.insert(u, v).is_some() || !removed.insert(v) {
+                return Err("repeated rail endpoint".into());
+            }
+        }
+        let mut caps = self.mesh.faces.iter().filter(|f| {
+            f.verts.len() == mates.len() && f.verts.iter().all(|i| mates.contains_key(i))
+        });
+        let cap = caps.next().ok_or("missing end cap")?.verts.to_vec();
+        if caps.next().is_some() || cap.iter().collect::<HashSet<_>>().len() != cap.len() {
+            return Err("ambiguous end cap".into());
+        }
+        let support: Vec<_> = cap.iter().map(|i| mates[i]).collect();
+        let points = &self.mesh.verts;
+        let delta = points[support[0]] - points[cap[0]];
+        let mut midpoints = Vec::new();
+        for (&a, &b) in cap.iter().zip(&support) {
+            let d = points[b] - points[a];
+            if !d.is_finite() || (d - delta).to_array().iter().any(|x| x.abs() > tolerance) {
+                return Err("expected equal parallel rails".into());
+            }
+            midpoints.push(points[a] + d * 0.5);
+        }
+        Ok(CapCollapse {
+            cap,
+            support,
+            midpoints,
+            displacement: delta * 0.5,
+        })
+    }
+}
+
+impl QuadRingIndex {
+    /// Check the cap and every stationary point against the supplied
+    /// original-to-output correspondence. Removed vertices must have no image.
+    pub fn check_cap_collapse(
+        &self,
+        seed: [usize; 2],
+        limit: usize,
+        tolerance: f64,
+        result: &PolyMesh,
+        retained: &[Option<usize>],
+        epsilon: f64,
+    ) -> Result<(), String> {
+        let plan = self.cap_collapse(seed, limit, tolerance)?;
+        validate_ring_input(result)?;
+        if !epsilon.is_finite()
+            || epsilon < 0.
+            || retained.len() != self.mesh.verts.len()
+            || result.verts.len() + plan.support.len() != retained.len()
+        {
+            return Err("invalid collapse mapping".into());
+        }
+        let mut seen = vec![false; result.verts.len()];
+        for (i, &j) in retained.iter().enumerate() {
+            if plan.support.contains(&i) {
+                if j.is_some() {
+                    return Err("support vertex survived collapse".into());
+                }
+                continue;
+            }
+            let j = j.ok_or("lost retained vertex")?;
+            if j >= seen.len() || std::mem::replace(&mut seen[j], true) {
+                return Err("invalid retained vertex index".into());
+            }
+            if let Some(k) = plan.cap.iter().position(|&id| i == id) {
+                if (result.verts[j] - plan.midpoints[k])
+                    .to_array()
+                    .iter()
+                    .any(|v| v.abs() > epsilon)
+                {
+                    return Err("cap missed rail midpoint".into());
+                }
+            } else if result.verts[j] != self.mesh.verts[i] {
+                return Err("stationary vertex moved".into());
+            }
+        }
+        let cap: Vec<_> = plan.cap.iter().map(|&i| retained[i].unwrap()).collect();
+        if !result.faces.iter().any(|f| {
+            f.verts.len() == cap.len()
+                && f.verts
+                    .iter()
+                    .position(|&i| i == cap[0])
+                    .is_some_and(|k| f.verts.iter().cycle().skip(k).take(cap.len()).eq(&cap))
+        }) {
+            return Err("retained cap lost its directed boundary".into());
+        }
+        Ok(())
+    }
+}
