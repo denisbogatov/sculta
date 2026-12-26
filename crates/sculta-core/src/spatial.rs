@@ -4323,6 +4323,324 @@ pub fn section_solid(
     Ok(result)
 }
 
+/// Parameters for bridging aligned sections. All distances in metres.
+#[derive(Clone, Copy)]
+pub struct CrossBands {
+    pub width: f64,
+    pub middle: Option<[f64; 2]>,
+}
+
+fn major_extent(env: Envelope) -> usize {
+    let span = env.size.to_array();
+    if span[0] >= span[1].max(span[2]) {
+        0
+    } else if span[1] >= span[2] {
+        1
+    } else {
+        2
+    }
+}
+
+impl CrossBands {
+    /// Recognize rectangular supports overlapping every profile at both ends.
+    /// Input supports are [center,size]. Returned indices are in station order.
+    pub fn detect(
+        profiles: &[Vec<[f64; 3]>],
+        supports: &[[[f64; 3]; 2]],
+    ) -> Result<Option<(Self, Vec<usize>)>, String> {
+        if profiles.len() < 2 || !matches!(supports.len(), 0 | 2 | 3) {
+            return Ok(None);
+        }
+        let env = Envelope::measure(profiles.iter().flatten().copied().map(Vec3::from_array))?;
+        let axis = major_extent(env);
+        let mut order = (0..supports.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| supports[a][0][axis].total_cmp(&supports[b][0][axis]));
+        let mut bands = Self {
+            width: 0.01,
+            middle: None,
+        };
+        for (i, &id) in order.iter().enumerate() {
+            let [center, size] = supports[id];
+            let at = center[axis];
+            let width = size[axis];
+            if !(0.0005..=0.1).contains(&width)
+                || size.iter().any(|d| !d.is_finite() || *d <= 0.)
+                || center.iter().any(|d| !d.is_finite())
+            {
+                return Ok(None);
+            }
+            let c = Vec3::from_array(center);
+            let d = Vec3::from_array(size) * 0.5;
+            let block = Aabb {
+                min: c - d,
+                max: c + d,
+            };
+            let last = i + 1 == order.len();
+            for row in profiles {
+                let b = Envelope::measure(row.iter().copied().map(Vec3::from_array))?.bounds;
+                let near = if i == 0 {
+                    (b.min.to_array()[axis] - at).abs() <= width
+                } else if last {
+                    (b.max.to_array()[axis] - at).abs() <= width
+                } else {
+                    row.iter().any(|p| (p[axis] - at).abs() <= 1e-6)
+                };
+                if !near || !block.overlaps(&b, 0.) {
+                    return Ok(None);
+                }
+            }
+            if i == 0 {
+                bands.width = width
+            } else if last {
+                if width != bands.width {
+                    return Ok(None);
+                }
+            } else {
+                bands.middle = Some([at, width])
+            }
+        }
+        Ok(Some((bands, order)))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !self.width.is_finite()
+            || self.width <= 0.
+            || self
+                .middle
+                .is_some_and(|[at, w]| !at.is_finite() || !w.is_finite() || w <= 0.)
+        {
+            return Err("invalid support dimensions".into());
+        }
+        Ok(())
+    }
+
+    /// Interpolate new rings without moving existing stations.
+    pub fn stations(&self, mut rows: Vec<Vec<[f64; 3]>>) -> Result<Vec<Vec<[f64; 3]>>, String> {
+        self.validate()?;
+        if rows.len() < 2
+            || rows[0].len() < 3
+            || rows
+                .iter()
+                .any(|r| r.len() != rows[0].len() || r.iter().flatten().any(|x| !x.is_finite()))
+        {
+            return Err("expected matching finite profiles".into());
+        }
+        let axis = major_extent(Envelope::measure(rows.iter().map(|r| centroid(r)))?);
+        let last = rows.len() - 1;
+        if centroid(&rows[last]).to_array()[axis] < centroid(&rows[0]).to_array()[axis] {
+            rows.reverse()
+        }
+        for (i, r) in rows.iter().enumerate() {
+            let span = Envelope::measure(r.iter().copied().map(Vec3::from_array))?
+                .size
+                .to_array()[axis];
+            let room = self.width * f64::from(u8::from(i == 1) + u8::from(i == last));
+            if span > 1e-6 || (i > 0 && r[0][axis] - rows[i - 1][0][axis] <= room) {
+                return Err(
+                    "End bridges need parallel, planar sections with room for a split".into(),
+                );
+            }
+        }
+        let split = |a: usize, b: usize, d: f64, rows: &[Vec<[f64; 3]>]| {
+            let width = (rows[b][0][axis] - rows[a][0][axis]).abs();
+            rows[a]
+                .iter()
+                .zip(&rows[b])
+                .map(|(p, q)| std::array::from_fn(|k| p[k] + (q[k] - p[k]) * d / width))
+                .collect::<Vec<_>>()
+        };
+        let left = split(0, 1, self.width, &rows);
+        let right = split(last, last - 1, self.width, &rows);
+        rows.insert(last, right);
+        rows.insert(1, left);
+        if let Some([at, w]) = self.middle {
+            let dist = |i: usize| (rows[i][0][axis] - at).abs();
+            let j = (0..rows.len())
+                .min_by(|&a, &b| dist(a).total_cmp(&dist(b)))
+                .unwrap();
+            let d = w * 0.5;
+            if j < 2
+                || j + 2 >= rows.len()
+                || dist(j) > 1e-6
+                || rows[j - 1][0][axis] >= at - d
+                || rows[j + 1][0][axis] <= at + d
+            {
+                return Err("No room for an internal support at this station".into());
+            }
+            let a = split(j, j - 1, d, &rows);
+            let b = split(j, j + 1, d, &rows);
+            rows.insert(j + 1, b);
+            rows.insert(j, a);
+        }
+        Ok(rows)
+    }
+
+    /// Join facing terminal patches through bridge_loops. The two halves of
+    /// a middle patch share a single rim, so no internal wall is created.
+    ///
+    /// ```
+    /// use sculta_core::spatial::{CrossBands,section_grid};
+    /// let bands=CrossBands{width:0.03,middle:None};
+    /// let profiles=[-0.01,0.01].map(|z| {
+    ///     let rows=[-0.045,0.045].map(|x|vec![[x,-0.005,z-0.004],[x,0.005,z-0.004],
+    ///         [x,0.005,z+0.004],[x,-0.005,z+0.004]]);
+    ///     section_grid(&bands.stations(rows.to_vec()).unwrap(),true).unwrap()
+    /// });
+    /// let out=bands.join(&profiles).unwrap();
+    /// assert_eq!((out.verts.len(),out.faces.len()),(32,32));
+    /// assert!(out.build_adjacency().cap_loops().unwrap().is_empty());
+    /// ```
+    pub fn join(&self, pieces: &[crate::mesh::PolyMesh]) -> Result<crate::mesh::PolyMesh, String> {
+        use crate::boundary::{check_solid, polygon_vector};
+        use std::collections::BTreeSet;
+        self.validate()?;
+        if pieces.len() < 2 {
+            return Err("Choose at least two rails".into());
+        }
+        let mut mesh = crate::mesh::PolyMesh::new();
+        let mut profiles = Vec::new();
+        for p in pieces {
+            check_solid(p, 1e-12)?;
+            let start = mesh.faces.len();
+            mesh.append_mesh(p);
+            profiles.push((
+                Envelope::measure(p.verts.iter().copied())?,
+                start..mesh.faces.len(),
+            ))
+        }
+        let env = Envelope::measure(mesh.verts.iter().copied())?;
+        let across = major_extent(Envelope::measure(profiles.iter().map(|(e, _)| e.center))?);
+        let lo = env.bounds.min.to_array();
+        let hi = env.bounds.max.to_array();
+        let span = env.longest;
+        let along = major_extent(env);
+        if along == across
+            || profiles.iter().any(|(e, _)| {
+                e.bounds.min.to_array()[along] - lo[along] > 1e-5
+                    || hi[along] - e.bounds.max.to_array()[along] > 1e-5
+            })
+        {
+            return Err("Rail ends are not aligned".into());
+        }
+        profiles.sort_by(|(a, _), (b, _)| {
+            a.bounds.min.to_array()[across].total_cmp(&b.bounds.min.to_array()[across])
+        });
+        let mut bands = vec![
+            vec![(lo[along], lo[along] + self.width)],
+            vec![(hi[along] - self.width, hi[along])],
+        ];
+        if let Some([at, w]) = self.middle {
+            bands.push(vec![(at - w * 0.5, at), (at, at + w * 0.5)])
+        }
+        let mut plans = Vec::new();
+        let mut used = BTreeSet::new();
+        for pair in profiles.windows(2) {
+            let gap =
+                pair[1].0.bounds.min.to_array()[across] - pair[0].0.bounds.max.to_array()[across];
+            if !(gap > 0. && gap < span * 0.25) {
+                return Err("Profiles overlap or are too far apart for end bridges".into());
+            }
+            for band in &bands {
+                let mut patches = [Vec::new(), Vec::new()];
+                for (j, (_, faces)) in pair.iter().enumerate() {
+                    for &(a, b) in band {
+                        let mut best = None;
+                        for i in faces.clone() {
+                            let row = &mesh.faces[i].verts;
+                            if row.len() != 4 || used.contains(&i) {
+                                continue;
+                            }
+                            let pts: [_; 4] =
+                                std::array::from_fn(|k| mesh.verts[row[k]].to_array());
+                            let mut stations = pts.map(|v| v[along]);
+                            stations.sort_by(f64::total_cmp);
+                            if stations
+                                .iter()
+                                .zip([a, a, b, b])
+                                .any(|(v, t)| (v - t).abs() > 1e-6)
+                            {
+                                continue;
+                            }
+                            let n = Vec3::from_array(polygon_vector(pts, true));
+                            let score = (if j == 0 { 1. } else { -1. }) * n.to_array()[across]
+                                / n.len().max(1e-14);
+                            if score > 0.75 && best.is_none_or(|(s, _)| score >= s) {
+                                best = Some((score, i))
+                            }
+                        }
+                        let (_, id) = best.ok_or("No compatible terminal faces")?;
+                        used.insert(id);
+                        patches[j].push(mesh.faces[id].verts.to_vec());
+                    }
+                }
+                plans.push(patches);
+            }
+        }
+        for [a, b] in plans {
+            let rim = |patch: &[Vec<usize>]| -> Result<Vec<usize>, String> {
+                if patch.len() == 1 {
+                    let mut row = patch[0].clone();
+                    row.rotate_right(1);
+                    return Ok(row);
+                }
+                let graph = crate::mesh::EdgeAdjacency::from_loops(patch.iter().map(Vec::as_slice));
+                let mut loops = graph.cap_loops()?;
+                if loops.len() != 1 || loops[0].vertices.len() != 6 {
+                    return Err("split support must share an edge".into());
+                }
+                let mut row = loops.remove(0).vertices;
+                row.reverse();
+                Ok(row)
+            };
+            let first = rim(&a)?;
+            let second = rim(&b)?;
+            let n = first.len();
+            let partner = |i: usize, t: usize| second[(t + n - i) % n];
+            let cost = |t| {
+                first
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (mesh.verts[v] - mesh.verts[partner(i, t)]).len_sq())
+                    .sum::<f64>()
+            };
+            let twist = (0..n).min_by(|&u, &v| cost(u).total_cmp(&cost(v))).unwrap();
+            if first.iter().enumerate().any(|(i, &v)| {
+                (mesh.verts[v] - mesh.verts[partner(i, twist)]).to_array()[along].abs() > 1e-5
+            }) {
+                return Err("Twisted end bridge".into());
+            }
+            if a.len() > 1 {
+                mesh.faces.retain(|f| {
+                    !a.iter()
+                        .chain(&b)
+                        .any(|q| q.as_slice() == f.verts.as_slice())
+                });
+            }
+            let start = mesh.faces.len() - if a.len() == 1 { 2 } else { 0 };
+            mesh = crate::bridge::bridge_loops(&mesh, &first, &second, twist as i32, 0)?.mesh;
+            // Keep the original patch order, excluding the common interior edge.
+            if a.len() > 1 {
+                let mut next = start;
+                for q in &a {
+                    for i in 0..q.len() {
+                        let edge = [q[(i + q.len() - 1) % q.len()], q[i]];
+                        if let Some(k) = (next..mesh.faces.len())
+                            .find(|&j| mesh.faces[j].verts.starts_with(&edge))
+                        {
+                            mesh.faces.swap(next, k);
+                            next += 1;
+                        }
+                    }
+                }
+                if next != mesh.faces.len() {
+                    return Err("inconsistent wall order".into());
+                }
+            }
+        }
+        Ok(mesh)
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
