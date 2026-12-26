@@ -6260,6 +6260,94 @@ impl FaceView {
     }
 }
 
+/// Centroid of an ordered set of landmark samples, in input units.
+/// The coordinate mean deliberately gives each sample the same weight.
+pub fn landmark_center(points: &[[f64; 3]]) -> Result<Vec3, String> {
+    if points.is_empty() {
+        return Err("Missing landmark samples".into());
+    }
+    let center = centroid(points);
+    if !center.is_finite() {
+        return Err("Invalid landmark samples".into());
+    }
+    Ok(center)
+}
+
+/// Geometry of a candidate crease on one mesh and a corresponding
+/// segment or polygon on another. Does not grant correspondence.
+pub struct CreaseEvidence {
+    pub projected_area: f64,
+    pub location: Vec3,
+    pub first: Option<usize>,
+    pub weight: f64,
+}
+
+impl CreaseEvidence {
+    /// Compare against an ordered list of previous samples. The first
+    /// point within the open radius wins, even if a later one is closer.
+    /// Weight is the square root of projected area times angular weight.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::CreaseEvidence,math::Vec3};
+    /// let face=[[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]];
+    /// let old=[Vec3::new(0.51,0.,0.),Vec3::new(0.5,0.,0.)];
+    /// let r=CreaseEvidence::read(&face,&face[..2],&old,0.02,2.).unwrap();
+    /// assert_eq!((r.first,r.weight),(Some(0),2.));
+    /// ```
+    pub fn read(
+        face: &[[f64; 3]],
+        peer: &[[f64; 3]],
+        samples: &[Vec3],
+        radius: f64,
+        angular_weight: f64,
+    ) -> Result<Self, String> {
+        if !radius.is_finite()
+            || radius < 0.
+            || !angular_weight.is_finite()
+            || angular_weight < 0.
+            || peer.len() < 2
+            || samples.iter().any(|p| !p.is_finite())
+        {
+            return Err("Invalid crease evidence".into());
+        }
+        let projected_area =
+            crate::boundary::PolygonFrame::measure(face, true, 1e-14)?.magnitude * 0.5;
+        let location = landmark_center(peer)?;
+        let first = samples.iter().position(|&p| (p - location).len() < radius);
+        let weight = projected_area.sqrt() * angular_weight;
+        if !weight.is_finite() {
+            return Err("Invalid crease weight".into());
+        }
+        Ok(Self {
+            projected_area,
+            location,
+            first,
+            weight,
+        })
+    }
+}
+
+impl Envelope {
+    /// Largest absolute component discrepancy from a reference size,
+    /// expressed as a fraction of that size's diagonal.
+    pub fn relative_span_error(reference: Vec3, other: Vec3, floor: f64) -> Result<f64, String> {
+        if !reference.is_finite()
+            || !other.is_finite()
+            || !floor.is_finite()
+            || floor <= 0.
+            || reference
+                .to_array()
+                .into_iter()
+                .chain(other.to_array())
+                .any(|x| x < 0.)
+        {
+            return Err("Invalid reference extent".into());
+        }
+        let delta = (reference - other).to_array().map(f64::abs);
+        Ok(delta.into_iter().fold(0., f64::max) / reference.len().max(floor))
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
