@@ -3014,6 +3014,19 @@ impl WitnessMap {
         [Vec3::new(d, 0., -s), Vec3::new(-s * t, e, -d * t)]
     }
 
+    /// Read a direction directly, or look back along a camera axis with
+    /// a lateral offset. Avoid adding zero to an axial signed direction.
+    pub fn direction_angles(
+        axis: Vec3,
+        lateral: Option<(Vec3, f64)>,
+    ) -> Result<[f64; 2], String> {
+        let eye = match lateral {
+            Some((right, offset)) => -axis + right * offset,
+            None => axis,
+        };
+        Self::surface_angles(eye)
+    }
+
     fn surface_angles(eye: Vec3) -> Result<[f64; 2], String> {
         let length = eye.len();
         if !length.is_finite() || length <= 0. {
@@ -4064,18 +4077,119 @@ impl WitnessSampling {
 }
 
 impl WitnessSampling {
-    /// Resolve orthographic witnesses against their own incident faces.
+    /// Gather faces incident to any vertex sharing a grid cell with the edit.
+    /// Subsample witnesses only after identifying the full incident patch.
+    pub fn review_patch(
+        labels: &[u32], point_count: usize, sizes: &[u32], corners: &[u32],
+        adjacent: &mut [u8], witnesses: &mut [u32; 128],
+    ) -> Result<usize, String> {
+        if labels.len() > 1_000_000 || point_count > labels.len()
+            || sizes.len() != adjacent.len()
+            || labels.iter().any(|&v| v as usize >= labels.len())
+            || corners.iter().any(|&v| v as usize >= point_count)
+        {
+            return Err("Invalid review patch".into());
+        }
+        let (vertices, edits) = labels.split_at(point_count);
+        let mut selected = vec![false; labels.len()];
+        for &label in edits {
+            selected[label as usize] = true;
+        }
+        let mut start = 0usize;
+        for (&size, flag) in sizes.iter().zip(adjacent) {
+            if size < 3 || size as usize > corners.len() - start {
+                return Err("Invalid review polygon".into());
+            }
+            let end = start + size as usize;
+            *flag = u8::from(corners[start..end].iter()
+                .any(|&v| selected[vertices[v as usize] as usize]));
+            start = end;
+        }
+        if start != corners.len() {
+            return Err("Trailing review corners".into());
+        }
+        let hits: Vec<_> = vertices.iter().enumerate()
+            .filter_map(|(i, &v)| selected[v as usize].then_some(i as u32))
+            .collect();
+        let count = hits.len().min(witnesses.len());
+        if count == hits.len() {
+            witnesses[..count].copy_from_slice(&hits);
+        } else {
+            for (i, dst) in witnesses.iter_mut().enumerate() {
+                let index = i * (hits.len() - 1) / (count - 1);
+                *dst = hits[index];
+            }
+        }
+        Ok(count)
+    }
+}
+
+impl FaceSamples<'_> {
+    /// Count raw winners per requested face. When requested, mark either each
+    /// winning sample or any selected sample in a resolved 2x2 photo pixel.
+    pub fn review_coverage(
+        &self, faces: &[i32], counts: &mut [u32], mask: &mut [u8],
+    ) -> Result<usize, String> {
+        let step = self.samples_per_pixel;
+        if !matches!(step, 1 | 2) || self.width == 0 || self.height == 0
+            || self.width % step != 0 || self.height % step != 0
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || self.labels.len() > u32::MAX as usize
+            || counts.len() != faces.len() || faces.iter().any(|&id| id < 0)
+            || (!mask.is_empty() && mask.len() != self.labels.len() / (step * step))
+        {
+            return Err("Invalid review coverage".into());
+        }
+        let mut selected: std::collections::HashMap<_, _> =
+            faces.iter().map(|&id| (id, 0u32)).collect();
+        mask.fill(0);
+        let mut hits = 0;
+        for (i, &id) in self.labels.iter().enumerate() {
+            if id < 0 {
+                continue;
+            }
+            if let Some(count) = selected.get_mut(&id) {
+                *count += 1;
+                hits += 1;
+                if !mask.is_empty() {
+                    let pixel = if step == 1 { i } else {
+                        (i / self.width / 2) * (self.width / 2) + (i % self.width / 2)
+                    };
+                    mask[pixel] = 1;
+                }
+            }
+        }
+        for (&id, count) in faces.iter().zip(counts) {
+            *count = selected[&id];
+        }
+        Ok(hits)
+    }
+}
+
+/// Visibility semantics for a projected selection on a two-sample grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReviewProbe {
+    Locator,
+    Edit,
+    Photo,
+}
+
+impl WitnessSampling {
+    /// Resolve projected witnesses against their own incident faces.
     /// Edit cameras share one support set and count five-sample cells.
     /// Locator probes rank distinct rounded rays relative to the frame centre.
+    /// Photo callouts require an in-frame centre and a two-sample radius.
     pub fn review_hits(
         width: usize,
         ids: &[i32],
         xy: &[[f64; 2]],
         counts: &[u32],
         support: &[i32],
-        edit: bool,
+        probe: ReviewProbe,
         output: &mut [[i32; 3]],
     ) -> Result<usize, String> {
+        let edit = probe == ReviewProbe::Edit;
+        let radius = if probe == ReviewProbe::Photo { 2 } else { 3 };
         if width == 0 || width % 2 != 0 || width.checked_mul(width) != Some(ids.len())
             || output.len() != xy.len() || counts.len() != if edit { 1 } else { xy.len() }
             || counts.iter().try_fold(0usize, |n, &v| n.checked_add(v as usize)) != Some(support.len())
@@ -4101,11 +4215,11 @@ impl WitnessSampling {
             };
             *hit = [0; 3];
             let [x, y] = [u as isize, v as isize];
-            if edit && (x < 0 || y < 0 || x >= width as isize || y >= width as isize) {
+            if probe != ReviewProbe::Locator && (x < 0 || y < 0 || x >= width as isize || y >= width as isize) {
                 continue;
             }
             let range = |c: isize| {
-                c.saturating_sub(3).max(0) as usize..(c.saturating_add(4).max(0) as usize).min(width)
+                c.saturating_sub(radius).max(0) as usize..(c.saturating_add(radius + 1).max(0) as usize).min(width)
             };
             let visible = range(y).any(|row| range(x).any(|col| {
                 let id = ids[row * width + col];
@@ -4115,7 +4229,9 @@ impl WitnessSampling {
                 continue;
             }
             *hit = [1, (u / 2.).floor() as i32, (v / 2.).floor() as i32];
-            if edit {
+            if probe == ReviewProbe::Photo {
+                bins.insert((x, y));
+            } else if edit {
                 bins.insert((x / 5, y / 5));
             } else {
                 let cell = |p: f64| ((p - half) / 6.).round_ties_even() as isize;
@@ -14265,6 +14381,40 @@ pub struct SampleFrame {
 }
 
 impl SampleFrame {
+    /// Report a focus centre and a padded span in the caller's units.
+    /// The centre lies on a fixed grid. Round the scalar span in decimal
+    /// after applying its independent framing factor, then enforce the floor.
+    pub fn report(
+        center: [f64; 3],
+        span: f64,
+        units: f64,
+        factor: f64,
+        floor: f64,
+    ) -> Result<([f64; 3], f64), String> {
+        if !span.is_finite() || span < 0. || !factor.is_finite() || factor <= 0.
+            || !floor.is_finite() || floor < 0.
+        {
+            return Err("invalid focus extent".into());
+        }
+        let point = quantized_landmarks(&[center], units, 1000.)?[0];
+        let extent = MotionProfile::rounded(span * factor, 3)?;
+        Ok((point, extent.max(floor)))
+    }
+
+    /// Keep the ordinary witness norm for relative focus comparisons.
+    pub fn within_span(
+        a: [f64; 4],
+        b: [f64; 4],
+        fraction: f64,
+    ) -> Result<bool, String> {
+        if [a[3], b[3], fraction].iter().any(|v| !v.is_finite() || *v < 0.) {
+            return Err("invalid relative focus extent".into());
+        }
+        let center = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
+        let gap = WitnessGap::measure(center(a), center(b), fraction * a[3].min(b[3]))?;
+        Ok(gap.within)
+    }
+
     pub fn measure(
         points: &[[f64; 3]],
         landmarks: &[[f64; 3]],

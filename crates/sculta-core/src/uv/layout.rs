@@ -377,6 +377,14 @@ impl Atlas {
             } => input.selection_mask(faces, complete)?,
             _ => vec![true; input.groups.len()],
         };
+        // Even a single requested face may scale its entire chart. Keep
+        // unselected charts out of both the input and stored density checks.
+        let selected: Vec<_> = (0..input.labels.len())
+            .filter(|&i| enabled[input.labels[i]])
+            .collect();
+        let keys: Vec<_> = (0..mesh.faces.len() as u64).collect();
+        let rings = indexed_rings(mesh);
+        input.require_mapping(mesh, data, seams, &keys, &rings, &selected)?;
         let original_area = input.area.iter().sum::<f64>();
         let desired = match goal {
             UniformScale(value) => value,
@@ -420,6 +428,7 @@ impl Atlas {
         if input.labels != measured.labels {
             return Err("density edit changed chart boundaries".into());
         }
+        measured.require_mapping(mesh, &result, seams, &keys, &rings, &selected)?;
         for (chart, group) in measured.groups.iter().enumerate() {
             let error = (measured.texels_per_unit[group[0]] - desired).abs();
             if enabled[chart] && error > desired * 1e-5 {
@@ -597,11 +606,7 @@ impl Atlas {
         let check = |atlas: &Self, data: &[[f32; 2]]| -> Result<(), String> {
             // A nonempty island can still contain a collapsed triangle.
             // Existing mirrored faces are valid if their winding is preserved.
-            for face in atlas.inspect(mesh, data, seams, &keys, &rings, faces, usize::MAX)? {
-                if let Some(reason) = face.mapping_error() {
-                    return Err(format!("cannot pack polygon {}: {reason}", face.polygon));
-                }
-            }
+            atlas.require_mapping(mesh, data, seams, &keys, &rings, faces)?;
             if let Some(Outlines(_) | Panels(_)) = restore {
                 let panels = matches!(restore, Some(Panels(_)));
                 for &id in &selected {
@@ -1460,6 +1465,26 @@ impl Facet {
 }
 
 impl Atlas {
+    fn require_mapping(
+        &self,
+        mesh: &PolyMesh,
+        data: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        rings: &[Vec<u64>],
+        faces: &[usize],
+    ) -> Result<(), String> {
+        for face in self.inspect(mesh, data, seams, keys, rings, faces, usize::MAX)? {
+            if let Some(reason) = face.mapping_error() {
+                return Err(format!(
+                    "invalid UV mapping at polygon {}: {reason}",
+                    face.polygon
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve polygon-side addresses without introducing draw diagonals.
     pub fn inspect(
         &self,

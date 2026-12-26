@@ -536,6 +536,79 @@ impl Surface<'_> {
         points.len() == out.xyz.len() && out.xyz.iter().all(|p| points.remove(&p.map(f32::to_bits)))
     }
 
+    /// Verify a four-corner strip with a triangular terminal. Contract both
+    /// ends of the strip and require every original directed loop back.
+    pub fn capped_strip(&self, out: &Self, ends: [u32; 2], strip: &[u32]) -> bool {
+        let n = self.mesh.spans.len();
+        if strip.len() != 4
+            || ends[0] == ends[1]
+            || out.xyz.len() != self.xyz.len() + 3
+            || out.mesh.spans.len() != n + 2
+            || out.row(n) != strip
+            || out.row(n + 1).len() != 3
+            || !self.two_sided(&ends)
+            || !out.two_sided(strip)
+            || !out.two_sided(out.row(n + 1))
+        {
+            return false;
+        }
+        let cap = out.row(n + 1);
+        let mut roots = cap.iter().filter(|v| !strip.contains(v));
+        let Some(&root) = roots.next() else { return false };
+        if roots.next().is_some() || !strip.iter().enumerate().any(|(i, v)| {
+            cap.contains(v) && cap.contains(&strip[(i + 1) % 4])
+        }) {
+            return false;
+        }
+        // A signed zero is still the same position. Reject ambiguous
+        // donors even when the packet stores opposite signs for zero.
+        let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() };
+        let mut source = HashMap::new();
+        for (i, p) in self.xyz.iter().enumerate() {
+            if !p.iter().all(|v| v.is_finite()) || source.insert(p.map(bits), i as u32).is_some() {
+                return false;
+            }
+        }
+        let Some(&kept) = source.get(&out.xyz[root as usize].map(bits)) else {
+            return false;
+        };
+        if !ends.contains(&kept) || (0..n).filter(|&i| self.row(i).contains(&kept)).count() != 4 {
+            return false;
+        }
+        let lost = if kept == ends[0] { ends[1] } else { ends[0] };
+        let mut map = Vec::with_capacity(out.xyz.len());
+        let mut seen = HashSet::new();
+        for (i, p) in out.xyz.iter().enumerate() {
+            let key = p.map(bits);
+            if !p.iter().all(|v| v.is_finite()) || !seen.insert(key) {
+                return false;
+            }
+            if strip.contains(&(i as u32)) {
+                if source.contains_key(&key) {
+                    return false;
+                }
+                map.push(if cap.contains(&(i as u32)) { kept } else { lost });
+            } else if let Some(&v) = source.get(&key) {
+                if v == lost {
+                    return false;
+                }
+                map.push(v);
+            } else {
+                return false;
+            }
+        }
+        let mut restored = Vec::new();
+        (0..n).all(|i| {
+            restored.clear();
+            restored.extend(out.row(i).iter().map(|&v| map[v as usize]));
+            restored.dedup();
+            if restored.len() > 1 && restored.first() == restored.last() {
+                restored.pop();
+            }
+            restored == self.row(i)
+        })
+    }
+
     pub fn has_cycle(&self, ids: &[u32]) -> bool {
         (0..self.mesh.spans.len()).any(|face| self.row(face) == ids)
     }

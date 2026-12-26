@@ -1217,6 +1217,20 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         if i > 0 && picks[i - 1].polygon != pick.polygon {
             let edge = crossing(&mesh, &picks[i - 1], pick)?;
             seam = edge.point;
+            // The BVH sweep excludes both incident panels. A moving eye can
+            // pass behind either one even with two front-facing endpoint hits.
+            // Signed distance to a planar face is linear along the eye path,
+            // so check their common endpoint at the unfolded stroke fraction.
+            let a = Vec3::from_array(input.rays[i - 1].origin) - seam;
+            let b = Vec3::from_array(input.rays[i].origin) - seam;
+            let eye = a * (1. - edge.fraction) + b * edge.fraction;
+            let tolerance = a.len().max(b.len()) * 64. * f64::EPSILON;
+            if [picks[i - 1].polygon, pick.polygon]
+                .iter()
+                .any(|&face| mesh.face_normal(face).dot(eye) <= tolerance)
+            {
+                return Err("Keep both panels in view at the seam or add closer samples".into());
+            }
             current.weights.push(edge.exit);
             let mut next = start(pick);
             next.weights.push(edge.entry);

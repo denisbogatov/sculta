@@ -1232,6 +1232,101 @@ pub fn unfold_uvs(
         .collect()
 }
 
+/// Extend a strip across its triangular end without welding a split UV fan.
+/// Source and output indices are independent. Compare the two original
+/// corners of each uncut spoke in storage precision, never by position.
+pub fn retained_chart(
+    center: usize,
+    fan: &[(usize, &[usize], &[[f32; 2]])],
+    supports: &[usize],
+    root: usize,
+    ring: &[usize],
+    uv: &[[f32; 2]],
+    triangle: &[usize],
+    position: impl Fn(usize) -> Option<crate::math::Vec3>,
+) -> Option<Vec<[f32; 2]>> {
+    if fan.len() != 4
+        || supports.len() != 2
+        || supports[0] == supports[1]
+        || ring.len() != 4
+        || uv.len() != 4
+        || triangle.len() != 3
+        || ring.iter().enumerate().any(|(i, v)| ring[..i].contains(v))
+        || ring.contains(&root)
+    {
+        return None;
+    }
+    struct Arm {
+        support: bool,
+        value: [f32; 2],
+        prev: (usize, [f32; 2]),
+        next: (usize, [f32; 2]),
+    }
+    let mut arms = Vec::with_capacity(4);
+    for (i, &(id, vertices, values)) in fan.iter().enumerate() {
+        if vertices.len() < 3
+            || vertices.len() != values.len()
+            || fan[..i].iter().any(|f| f.0 == id)
+        {
+            return None;
+        }
+        let mut hits = vertices.iter().enumerate().filter(|(_, v)| **v == center);
+        let (k, _) = hits.next()?;
+        if hits.next().is_some() || !values.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let prev = (k + vertices.len() - 1) % vertices.len();
+        let next = (k + 1) % vertices.len();
+        arms.push(Arm {
+            support: supports.contains(&id),
+            value: values[k],
+            prev: (vertices[prev], values[prev]),
+            next: (vertices[next], values[next]),
+        });
+    }
+    let mut seams = Vec::new();
+    for arm in &arms {
+        let v = arm.next.0;
+        if v == arm.prev.0 || v == center || arms.iter().filter(|a| a.next.0 == v).count() != 1 {
+            return None;
+        }
+        let neighbor = arms.iter().find(|a| a.prev.0 == v)?;
+        if neighbor.support == arm.support {
+            if neighbor.value == arm.value {
+                return None;
+            }
+            seams.push(arm.support);
+        } else if neighbor.value != arm.value || neighbor.prev.1 != arm.next.1 {
+            return None;
+        }
+    }
+    if seams.len() != 2 || seams[0] == seams[1] {
+        return None;
+    }
+    let at = triangle.iter().position(|&id| id == root)?;
+    let first = (at + 2) % 3;
+    let last = (at + 1) % 3;
+    let i = ring.iter().position(|&id| id == triangle[first])?;
+    let j = (i + 1) % 4;
+    if ring[j] != triangle[last] {
+        return None;
+    }
+    let gather = |ids: &[usize]| {
+        ids.iter()
+            .copied()
+            .map(&position)
+            .collect::<Option<Vec<_>>>()
+    };
+    let chart: Vec<_> = uv.iter().map(|p| p.map(f64::from)).collect();
+    let mut out: Vec<_> = unfold_uvs(&gather(ring)?, &chart, [i, j], &gather(triangle)?, None)?
+        .into_iter()
+        .map(|p| p.map(|x| x as f32))
+        .collect();
+    out[first] = uv[i];
+    out[last] = uv[j];
+    out.iter().flatten().all(|v| v.is_finite()).then_some(out)
+}
+
 /// Provenance and per-corner values for one seeded or newly reached polygon.
 #[derive(Clone, Debug)]
 pub struct ChartSeed {
@@ -6786,6 +6881,10 @@ pub struct LocalRings {
 }
 impl LocalRings {
     pub fn from_selection(vertex_count: usize, rings: &[Vec<usize>]) -> Result<Self, String> {
+        Self::with_remap(vertex_count, rings).map(|(local, _)| local)
+    }
+
+    fn with_remap(vertex_count: usize, rings: &[Vec<usize>]) -> Result<(Self, ComponentRemap), String> {
         let mut vertices: Vec<_> = rings.iter().flatten().copied().collect();
         vertices.sort_unstable();
         vertices.dedup();
@@ -6802,7 +6901,7 @@ impl LocalRings {
                 map.picks(ring)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self { vertices, rings })
+        Ok((Self { vertices, rings }, map))
     }
 
     /// Flattened original corner indices in selection order. A selected
@@ -7055,5 +7154,68 @@ impl ExactSeams {
             *p = crate::math::Vec3::from_array(p.to_f32_array().map(f64::from));
         }
         Ok(restored)
+    }
+}
+
+/// Local indexing for detaching a polygon from one component in a larger mesh.
+/// Component points retain increasing parent order. Edges retain direction.
+pub struct PerimeterScope {
+    pub faces: Vec<usize>,
+    pub local: LocalRings,
+    pub slot: usize,
+    pub border: Vec<[usize; 2]>,
+    pub selected: Vec<[usize; 2]>,
+    pub corners: Vec<usize>,
+    pub copies: Vec<usize>,
+    pub origins: Vec<usize>,
+    pub seam: Vec<usize>,
+}
+impl PerimeterScope {
+    pub fn collect(
+        count: usize,
+        rings: &[Vec<usize>],
+        face: usize,
+        border: &[[usize; 2]],
+        selected: &[[usize; 2]],
+    ) -> Result<Self, String> {
+        let ring = rings.get(face).ok_or("Missing source polygon")?;
+        let faces = vertex_face_groups(count, rings.iter().map(Vec::as_slice))?
+            .into_iter()
+            .find(|f| f.contains(&face))
+            .ok_or("No component for polygon")?;
+        let slot = faces
+            .iter()
+            .position(|&i| i == face)
+            .ok_or("Missing face slot")?;
+        let rows = faces.iter().map(|&i| rings[i].clone()).collect::<Vec<_>>();
+        let (local, remap) = LocalRings::with_remap(count, &rows)?;
+        let sizes = rings.iter().map(Vec::len).collect::<Vec<_>>();
+        let corners = local.original_corners(&sizes, &faces)?;
+        let project = |edges: &[[usize; 2]]| -> Result<Vec<[usize; 2]>, String> {
+            edges
+                .iter()
+                .map(|e| {
+                    remap
+                        .picks(e)?
+                        .try_into()
+                        .map_err(|_| "Selected edge outside polygon component".into())
+                })
+                .collect()
+        };
+        let copies: Vec<_> =
+            (count..count.checked_add(ring.len()).ok_or("Label overflow")?).collect();
+        let origins = (0..count).chain(ring.iter().copied()).collect();
+        let seam = ring.iter().chain(&copies).copied().collect();
+        Ok(Self {
+            faces,
+            local,
+            slot,
+            border: project(border)?,
+            selected: project(selected)?,
+            corners,
+            copies,
+            origins,
+            seam,
+        })
     }
 }
