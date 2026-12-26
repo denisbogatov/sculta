@@ -21,6 +21,15 @@ pub struct Span {
     pub vertices: Vec<u32>,
     /// Convex weights in directed polygon order, retained across atlas moves.
     pub weights: Vec<Vec<f64>>,
+    /// Optional per-knot pressure and feed. Preserve seam samples under clipping.
+    pub samples: Option<Vec<Sample>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sample {
+    pub pressure: f64,
+    pub flow: f64,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +49,8 @@ pub struct Projection {
     /// Lower-left mask edges and top-left brush coordinates.
     pub edges: Vec<[f64; 4]>,
     pub path: Vec<Point>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<Vec<Sample>>,
     pub width: f64,
 }
 
@@ -155,6 +166,8 @@ fn index_faces(recipients: &[Face]) -> Result<Atlas<'_>, String> {
 
 fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Projection>, String> {
     let mut result = Vec::new();
+    let mut samples_used = 0;
+    let mut previous_end = None;
     for (index, span) in spans.iter().enumerate() {
         let &(face, [lo, hi]) = faces.get(&span.face).ok_or("Missing paint face")?;
         if !face.writable
@@ -166,6 +179,24 @@ fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Pr
         if !(2..=128).contains(&span.weights.len()) {
             return Err("Expected 2..128 knots".into());
         }
+        let mut samples = span.samples.clone();
+        let mut first = None;
+        let mut final_sample = None;
+        if let Some(values) = samples.as_ref() {
+            samples_used += values.len();
+            if samples_used > 4096
+                || values.len() != span.weights.len()
+                || values.iter().any(|v| !unit(v.pressure) || !unit(v.flow))
+            {
+                return Err("Supply one pressure and flow pair per knot (4096 maximum)".into());
+            }
+            first = values.first().copied();
+            final_sample = values.last().copied();
+        }
+        if index > 0 && previous_end != first {
+            return Err("Keep brush pressure and flow continuous across the seam".into());
+        }
+        previous_end = final_sample;
         if faces.values().any(|(other, [a, b])| {
             face.id != other.id && (0..2).all(|k| lo[k] <= b[k] && hi[k] >= a[k])
         }) {
@@ -199,10 +230,20 @@ fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Pr
         let before = extend(start, path[1]);
         let after = extend(end, path[last - 1]);
         if index > 0 {
-            path[0] = before;
+            if let Some(values) = samples.as_mut() {
+                values.insert(0, values[0]);
+                path.insert(0, before);
+            } else {
+                path[0] = before;
+            }
         }
         if index + 1 < spans.len() {
-            path[last] = after;
+            if let Some(values) = samples.as_mut() {
+                values.push(values[values.len() - 1]);
+                path.push(after);
+            } else {
+                path[last] = after;
+            }
         }
         if !path.iter().flatten().all(|v| (-1.0..=2.0).contains(v)) {
             return Err("Brush path exceeds the supported atlas range".into());
@@ -211,6 +252,7 @@ fn project_spans(faces: &Atlas<'_>, spans: &[Span], width: f64) -> Result<Vec<Pr
             width,
             face: face.id.clone(),
             edges: outline(face)?,
+            samples,
             path,
         });
     }
@@ -229,6 +271,18 @@ pub struct Layer {
     pub flow: f64,
     pub opacity: f64,
     pub seed: u16,
+    pub brush: Option<Brush>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Brush {
+    /// Stamp spacing scale relative to the selected brush profile.
+    pub spacing: f64,
+    pub dry: f64,
+    pub grain: u16,
+    #[serde(default)]
+    pub erase: bool,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +299,8 @@ pub struct Finish {
 pub struct Pass {
     pub id: String,
     pub ink: [f64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brush: Option<Brush>,
     pub seed: u16,
     pub pressure: f64,
     pub flow: f64,
@@ -267,6 +323,17 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             > 128
     {
         return Err("Expected 1..65536 faces and up to 128 total spans".into());
+    }
+    if finish
+        .layers
+        .iter()
+        .flat_map(|l| &l.spans)
+        .filter_map(|s| s.samples.as_ref())
+        .map(Vec::len)
+        .sum::<usize>()
+        > 4096
+    {
+        return Err("At most 4096 pressure samples per finish".into());
     }
     let faces = index_faces(&finish.faces)?;
     let mut ids = HashSet::new();
@@ -295,10 +362,19 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         {
             return Err("Invalid paint layer parameters".into());
         }
+        if let Some(brush) = &layer.brush {
+            if !(0.01..=8.).contains(&brush.spacing) || !unit(brush.dry) || brush.grain > 4095 {
+                return Err("Invalid brush spacing, dryness or grain".into());
+            }
+        }
+        // Erase uses the same tip coverage as painting. Its scalar coverage
+        // selects the immutable canvas beneath every earlier pass.
+        let erase = layer.brush.as_ref().is_some_and(|b| b.erase);
         passes.push(Pass {
             spans: project_spans(&faces, &layer.spans, layer.width)?,
             id: layer.id,
-            ink,
+            ink: if erase { [1.; 3] } else { ink },
+            brush: layer.brush,
             seed: layer.seed,
             pressure: layer.pressure,
             flow: layer.flow,

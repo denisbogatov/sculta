@@ -141,6 +141,123 @@ impl ProjectedFalloff {
     }
 }
 
+/// A principal plane viewed along its closest coordinate axis.
+/// Sample the longer remaining axis, resolving equal spans in XYZ order.
+pub struct AxisSection {
+    pub normal: Vec3,
+    pub depth: usize,
+    pub along: usize,
+    pub outward: [bool; 3],
+    pub span: f64,
+    pub relief: Option<(Vec<f64>, f64)>,
+}
+
+pub struct SectionLimits {
+    pub min_width: f64,
+    pub max_thickness_ratio: f64,
+    pub min_aspect: f64,
+    pub coverage: f64,
+    pub max_step_ratio: f64,
+}
+
+impl SectionLimits {
+    /// An unsuitable aspect yields no section. An interrupted or steep
+    /// profile preserves the frame but supplies no chord measurements.
+    pub fn axis_section(
+        &self,
+        points: &[[f64; 3]],
+        facets: impl IntoIterator<Item = [Vec3; 3]>,
+        origin: Vec3,
+        count: usize,
+    ) -> Result<Option<AxisSection>, String> {
+        if !origin.is_finite()
+            || !self.min_width.is_finite()
+            || self.min_width < 0.
+            || [self.max_thickness_ratio, self.min_aspect, self.coverage, self.max_step_ratio]
+                .iter().any(|&v| !(0.0..=1.0).contains(&v))
+        {
+            return Err("Invalid section limits".into());
+        }
+        let axes = principal_extents(points)?;
+        let (width, normal) = (axes[1].0, axes[0].1);
+        if width <= self.min_width
+            || axes[0].0 > width * self.max_thickness_ratio
+            || axes[2].0 * self.min_aspect > width
+        {
+            return Ok(None);
+        }
+        let frame = crate::spatial::Envelope::measure(points.iter().copied().map(Vec3::from_array))?;
+        let outward = (frame.center - origin).to_array().map(|x| x >= 0.);
+        let strengths = normal.to_array().map(f64::abs);
+        let width = frame.size.to_array();
+        let depth = (0..3).rev().max_by(|&a, &b| strengths[a].total_cmp(&strengths[b])).unwrap();
+        let along = (0..3).rev().filter(|&k| k != depth)
+            .max_by(|&a, &b| width[a].total_cmp(&width[b])).unwrap();
+        let span = width[along] * self.coverage;
+        let rays = crate::features::SurfaceRays::sections(facets)?;
+        let direction = [Vec3::X, Vec3::Y, Vec3::Z][along];
+        let trace = rays.section_profile(depth, outward[depth], frame.center, direction, span, count)?;
+        let relief = trace.and_then(|samples| {
+            if samples.max_step? >= self.max_step_ratio * width[along] {
+                return None;
+            }
+            let values: Vec<_> = samples.offsets.into_iter().collect::<Option<_>>()?;
+            let peak = values.iter().fold(0_f64, |best, v| best.max(v.abs()));
+            Some((values, peak))
+        });
+        Ok(Some(AxisSection { normal, depth, along, outward, span, relief }))
+    }
+}
+
+/// Relief along the major principal direction, measured from the chord
+/// between the outer samples. Incomplete cross sections are omitted.
+pub struct PrincipalSection {
+    pub direction: Vec3,
+    pub span: f64,
+    pub heights: Vec<f64>,
+}
+
+impl PrincipalSection {
+    pub fn measure(
+        points: &[[f64; 3]],
+        facets: impl IntoIterator<Item = [Vec3; 3]>,
+        reference: Vec3,
+        coverage: f64,
+        minimum: f64,
+        count: usize,
+    ) -> Result<Option<Self>, String> {
+        if !reference.is_finite() || !(0.0..=1.0).contains(&coverage)
+            || !minimum.is_finite() || minimum <= 0.
+        {
+            return Err("Invalid principal section".into());
+        }
+        let [(_, mut normal), _, (length, direction)] = principal_extents(points)?;
+        if length < minimum {
+            return Ok(None);
+        }
+        let origin = crate::spatial::Envelope::measure(points.iter().copied().map(Vec3::from_array))?.center;
+        if normal.dot(origin - reference) < 0. {
+            normal = -normal;
+        }
+        let side = direction.cross(normal).normalized();
+        let local = |v: Vec3| {
+            let d = v - origin;
+            Vec3::new(d.dot(normal), d.dot(side), d.dot(direction))
+        };
+        let bounds = crate::spatial::Envelope::measure(
+            points.iter().copied().map(Vec3::from_array).map(local),
+        )?;
+        let span = coverage * length;
+        let rays = crate::features::SurfaceRays::sections(facets.into_iter().map(|t| t.map(local)))?;
+        let trace = rays.section_profile(0, true, bounds.center, Vec3::Z, span, count)?;
+        Ok(trace.and_then(|sample| Some(Self {
+            direction,
+            span,
+            heights: sample.offsets.into_iter().collect::<Option<_>>()?,
+        })))
+    }
+}
+
 /// Principal directions of equally weighted positions, ordered by increasing
 /// variance. Each row gives the extent along that direction, not its variance.
 /// Repeated values use the projected world axes as a convention only.

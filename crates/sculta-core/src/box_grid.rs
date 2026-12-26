@@ -1319,3 +1319,84 @@ impl<'a> MidpointBand<'a> {
         })
     }
 }
+
+/// Directed samples of a four-edge opening. The wall order starts at
+/// the smallest vertex, the closing polygon at the earliest donor corner.
+pub struct QuadOpening {
+    pub border: [[usize; 2]; 4],
+    pub corners: [[usize; 2]; 4],
+    pub first: usize,
+    pub cap: [usize; 4],
+}
+impl QuadOpening {
+    pub fn inspect(
+        mesh: &PolyMesh,
+        selection: &[[usize; 2]],
+        rails: bool,
+        rectangular: bool,
+    ) -> Result<Self, String> {
+        if mesh.faces.len() < 5
+            || mesh.verts.len() != mesh.faces.len() + 3
+            || selection.len() != if rails { 2 } else { 4 }
+        {
+            return Err("invalid opening size or selection".into());
+        }
+        exact_grid(mesh)?;
+        let mut used = vec![false; mesh.verts.len()];
+        for i in 0..mesh.faces.len() {
+            for v in grid_quad(mesh, i)? {
+                used[v] = true;
+            }
+        }
+        if used.contains(&false)
+            || !mesh
+                .build_adjacency()
+                .surface_report()?
+                .disconnected_fans
+                .is_empty()
+        {
+            return Err("unreferenced vertex or disconnected fan".into());
+        }
+        let rows: Vec<_> = mesh.faces.iter().map(|f| f.verts.to_vec()).collect();
+        let outline = crate::boundary::patch_outline(&rows)?;
+        let ring: [usize; 4] = outline
+            .vertices
+            .try_into()
+            .map_err(|_| "expected a four-edge opening")?;
+        let border: [[usize; 2]; 4] = std::array::from_fn(|i| [ring[i], ring[(i + 1) % 4]]);
+        let mut picked = [false; 4];
+        for &[a, b] in selection {
+            let at = border
+                .iter()
+                .position(|&e| e == [a, b] || e == [b, a])
+                .ok_or("selection outside opening")?;
+            if std::mem::replace(&mut picked[at], true) {
+                return Err("duplicate rim edge".into());
+            }
+        }
+        if rails && picked[0] != picked[2] {
+            return Err("expected opposite rails".into());
+        }
+        let mut corners = [[0; 2]; 4];
+        for (i, &wall) in outline.walls.iter().enumerate() {
+            let row = &rows[wall];
+            let j = (0..4)
+                .find(|&j| [row[j], row[(j + 1) % 4]] == border[i])
+                .ok_or("missing wall edge")?;
+            corners[i] = [4 * wall + j, 4 * wall + (j + 1) % 4];
+        }
+        let first = (0..4).min_by_key(|&i| corners[i]).unwrap();
+        let cap = std::array::from_fn(|i| ring[(first + 4 - i) % 4]);
+        if rectangular {
+            let mut closed = mesh.clone();
+            closed.add_face(cap.to_vec(), 0, None);
+            box_panels(&closed)?;
+        }
+        Ok(Self {
+            border,
+            corners,
+            first,
+            cap,
+        })
+    }
+}

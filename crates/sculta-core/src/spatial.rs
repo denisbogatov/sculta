@@ -1662,6 +1662,71 @@ impl Elevation {
     }
 }
 
+/// Describe points, undirected segments and oriented polygons in one bounding box.
+/// Coordinates use per-axis fractions. Feature lengths use the box diagonal.
+pub struct RelativeBasis {
+    origin: [f64; 3],
+    scale: [f64; 3],
+    diagonal: f64,
+}
+
+impl RelativeBasis {
+    pub fn from_points(points: &[[f64; 3]]) -> Result<Self, String> {
+        let bounds = point_bounds(points.iter().copied().map(Vec3::from_array))?;
+        let size = bounds.size();
+        let diagonal = size.len();
+        if !diagonal.is_finite() {
+            return Err("relative basis: unrepresentable diagonal".into());
+        }
+        Ok(Self {
+            origin: bounds.min.to_array(),
+            scale: size.to_array().map(|x| x.max(1e-12)),
+            diagonal: diagonal.max(1e-12),
+        })
+    }
+
+    /// Return the mean relative position, unit direction and relative length
+    /// (square root of area for polygons). A zero direction remains zero.
+    pub fn describe(
+        &self,
+        row: &[[f64; 3]],
+        window: Option<([f64; 3], f64)>,
+    ) -> Result<Option<[f64; 7]>, String> {
+        if row.is_empty() || row.iter().flatten().any(|x| !x.is_finite()) {
+            return Err("relative basis: expected finite points".into());
+        }
+        let mut center = [0.; 3];
+        for point in row {
+            for axis in 0..3 {
+                center[axis] += (point[axis] - self.origin[axis]) / self.scale[axis];
+            }
+        }
+        let center = center.map(|v| v / row.len() as f64);
+        if let Some((at, radius)) = window {
+            if !radius.is_finite() || radius < 0. || at.iter().any(|x| !x.is_finite()) {
+                return Err("relative basis: invalid search window".into());
+            }
+            if (0..3).any(|axis| (center[axis] - at[axis]).abs() > radius + 1e-10) {
+                return Ok(None);
+            }
+        }
+        let vector = match row {
+            [_] => Vec3::ZERO,
+            [a, b] => Vec3::from_array(std::array::from_fn(|i| (a[i] - b[i]).abs())),
+            _ => Vec3::from_array(crate::boundary::polygon_vector(row.iter().copied(), true)),
+        };
+        let norm = vector.len();
+        let length = if row.len() > 2 { (norm * 0.5).sqrt() } else { norm };
+        let dir = vector / norm.max(1e-15);
+        let [x, y, z] = center;
+        let values = [x, y, z, dir.x, dir.y, dir.z, length / self.diagonal];
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err("relative basis: invalid measurement".into());
+        }
+        Ok(Some(values))
+    }
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -2249,6 +2314,18 @@ pub fn grid_labels(points: &[Vec3], scale: f64) -> Result<Vec<usize>, String> {
             .iter()
             .map(|&point| grid_cell(point, scale).map(crate::import::exact_position_key)),
     )
+}
+
+/// Dense first-use labels without quantization. Signed zero has one
+/// identity, and distinct positions remain distinct even within one cell.
+pub fn exact_labels(points: &[[f64; 3]]) -> Result<Vec<usize>, String> {
+    first_labels(points.iter().map(|&xyz| {
+        let v = Vec3::from_array(xyz);
+        if !v.is_finite() {
+            return Err("Invalid coordinate".into());
+        }
+        Ok(crate::import::exact_position_key(v))
+    }))
 }
 
 /// Assign dense indices to source identifiers in order of first use. Callers
@@ -6388,6 +6465,115 @@ impl QuadSupport {
         ])
     }
 
+    fn is_folded(points: [Vec3; 4], tolerance: f64) -> bool {
+        let vector = Vec3::from_array(crate::boundary::polygon_vector(
+            points.into_iter().map(Vec3::to_array), true,
+        ));
+        let mut span = 0f64;
+        let mut error = 0f64;
+        for p in points {
+            let delta = p - points[0];
+            span = span.max(delta.len());
+            error = error.max(delta.dot(vector).abs());
+        }
+        error > span * vector.len() * tolerance
+    }
+
+    /// Recover fan or frame corner values after a uniform normal lift.
+    /// The directed perimeter fixes the identity of each inner vertex. Prove
+    /// the replacement against the original tessellation before interpolation.
+    pub fn lifted_chart_uv(
+        source: [Vec3; 4],
+        base: [usize; 4],
+        retained: (usize, &[(usize, usize)]),
+        saved: [[usize; 3]; 2],
+        uv: [[f32; 2]; 4],
+        points: &[Vec3],
+        rows: &[Vec<usize>],
+        fraction: f64,
+        tolerance: f64,
+        plane_tolerance: f64,
+    ) -> Option<Vec<Vec<[f32; 2]>>> {
+        if !matches!(rows.len(), 4 | 6) || !plane_tolerance.is_finite() || plane_tolerance < 0.
+            || (rows.len() == 4 && !Self::is_folded(source, plane_tolerance))
+            || !tolerance.is_finite() || tolerance < 0.
+            || !uv.iter().flatten().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let labels = crate::boundary::ComponentRemap::new(retained.0, points.len(), retained.1).ok()?;
+        let rim: [usize; 4] = labels.picks(&base).ok()?.try_into().ok()?;
+        let [fan, frame] = Self::charts(source, [0, 1, 2, 3], Some(saved), fraction, 1e-14, 0.).ok()?;
+        let mut ids = rim.to_vec();
+        for i in 0..4 {
+            let outer = *points.get(rim[i])? - source[i];
+            if !outer.is_finite() || outer.len() > tolerance {
+                return None;
+            }
+        }
+        let plan = if rows.len() == 4 {
+            let pole = *rows[0].iter().find(|id| !rim.contains(id))?;
+            if retained.1.iter().any(|&(v, _)| v == pole) {
+                return None;
+            }
+            ids.push(pole);
+            fan
+        } else {
+            for i in 0..4 {
+                let inner = rows.iter().filter(|row| row.len() == 4).find_map(|row| {
+                    let k = row.iter().position(|&id| id == rim[i])?;
+                    (row[(k + 1) % 4] == rim[(i + 1) % 4]).then_some(row[(k + 3) % 4])
+                })?;
+                if ids.contains(&inner) || retained.1.iter().any(|&(v, _)| v == inner) {
+                    return None;
+                }
+                ids.push(inner);
+            }
+            frame
+        };
+        let normal = Vec3::from_array(crate::boundary::quad_vector(source.map(Vec3::to_array)));
+        let lift = *points.get(ids[4])? - plan.added[0];
+        if !lift.is_finite() || lift.cross(normal).len() > tolerance * normal.len() {
+            return None;
+        }
+        for (&id, &base) in ids[4..].iter().zip(&plan.added) {
+            let drift = *points.get(id)? - base - lift;
+            if !drift.is_finite() || drift.len() > tolerance {
+                return None;
+            }
+        }
+        let mut values = uv.to_vec();
+        let diagonal: Vec<_> = saved[0].iter().filter(|k| saved[1].contains(k)).collect();
+        let [a, b] = diagonal[..] else { return None };
+        let midpoint: [f64; 2] = std::array::from_fn(|axis| {
+            (uv[*a][axis] as f64 + uv[*b][axis] as f64) * 0.5
+        });
+        if rows.len() == 4 {
+            values.push(midpoint.map(|v| v as f32));
+        } else {
+            for corner in uv {
+                values.push(std::array::from_fn(|axis| {
+                    let v = corner[axis] as f64;
+                    (v + fraction * (midpoint[axis] - v)) as f32
+                }));
+            }
+        }
+        let mut expected = plan.faces;
+        let mut out = Vec::new();
+        for row in rows {
+            let local = row.iter().map(|id| ids.iter().position(|j| j == id))
+                .collect::<Option<Vec<_>>>()?;
+            let index = expected.iter().position(|face| {
+                face.len() == local.len() && (0..face.len()).any(|start| {
+                    face.iter().cycle().skip(start).take(face.len()).eq(&local)
+                })
+            })?;
+            expected.swap_remove(index);
+            out.push(local.iter().map(|&i| values[i]).collect());
+        }
+        Some(out)
+    }
+
     /// Keep mesh and edge order on ties. Without an explicit target, prefer
     /// planar donors with planar neighbours, then larger projected areas.
     pub fn ranked(
@@ -6395,7 +6581,7 @@ impl QuadSupport {
         rows: &[&[usize]],
         query: &QuadQuery,
     ) -> Result<Vec<Self>, String> {
-        use crate::boundary::{polygon_edges, polygon_vector, quad_vector};
+        use crate::boundary::{polygon_edges, quad_vector};
         use std::collections::BTreeSet;
         if points.iter().any(|p| !p.is_finite())
             || rows.iter().any(|q| q.iter().any(|&i| i >= points.len()))
@@ -6427,18 +6613,10 @@ impl QuadSupport {
                 if q.len() != 4 {
                     continue;
                 }
-                let vector = Vec3::from_array(polygon_vector(
-                    q.iter().map(|&j| points[j].to_array()),
-                    true,
-                ));
-                let mut span = 0f64;
-                let mut error = 0f64;
-                for &j in q {
-                    let delta = points[j] - points[q[0]];
-                    span = span.max(delta.len());
-                    error = error.max(delta.dot(vector).abs());
-                }
-                folded[i] = error > span * vector.len() * query.plane_tolerance;
+                folded[i] = Self::is_folded(
+                    [points[q[0]], points[q[1]], points[q[2]], points[q[3]]],
+                    query.plane_tolerance,
+                );
             }
         }
         let mut result = Vec::new();
@@ -6888,6 +7066,70 @@ impl QuadSupport {
     }
 }
 
+/// A face selection includes all its vertices. A vertex selection only
+/// collects incident faces: it must not grow to every point on those faces.
+pub struct PolygonScope {
+    pub faces: Vec<usize>,
+    pub points: Vec<usize>,
+    pub matches: Vec<Vec<usize>>,
+}
+
+impl PolygonScope {
+    /// Resolve vertex or edge queries in original face order. A diagonal
+    /// inside a polygon is not one of its authored sides.
+    pub fn collect(
+        rows: &[Vec<usize>],
+        mut faces: Vec<usize>,
+        points: &[usize],
+        edges: &[[usize; 2]],
+        probes: &[Vec<usize>],
+    ) -> Result<Self, String> {
+        use std::collections::BTreeSet;
+        let mut selected: BTreeSet<_> = points.iter().copied().collect();
+        if faces.is_empty() && selected.is_empty() {
+            selected.extend(edges.iter().flatten().copied());
+        }
+        let expand = faces.is_empty();
+        for &face in &faces {
+            let row = rows.get(face).ok_or("Unknown polygon")?;
+            selected.extend(row.iter().copied());
+        }
+        if probes.iter().any(|q| !(1..=2).contains(&q.len())) {
+            return Err("Expected one vertex or an endpoint pair".into());
+        }
+        let mut matches = vec![Vec::new(); probes.len()];
+        for (i, row) in rows.iter().enumerate() {
+            if row.len() < 3 {
+                return Err("Incomplete polygon".into());
+            }
+            if expand && row.iter().any(|id| selected.contains(id)) {
+                faces.push(i);
+            }
+            for (query, hits) in probes.iter().zip(&mut matches) {
+                if query.len() == 1 && row.contains(&query[0]) {
+                    hits.push(i);
+                }
+            }
+        }
+        if probes.iter().any(|q| q.len() == 2) {
+            let graph = crate::boundary::polygon_edges(rows.iter().map(Vec::as_slice))?;
+            for (query, hits) in probes.iter().zip(&mut matches) {
+                if let &[a, b] = query.as_slice() {
+                    let edge = [a.min(b), a.max(b)];
+                    if let Some(i) = graph.edges.iter().position(|pair| *pair == edge) {
+                        hits.clone_from(&graph.owners[i]);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            faces,
+            points: selected.into_iter().collect(),
+            matches,
+        })
+    }
+}
+
 /// Rank unselected boxes by their best connection to a selected box.
 /// Direct links take precedence over spatial proximity. Equal surface gaps
 /// use doubled centre separation, then the original input order.
@@ -7065,13 +7307,12 @@ pub fn landmark_axis(
 pub fn patch_rim(rows: &[&[usize]], strip: bool) -> Result<Vec<usize>, String> {
     let graph = crate::mesh::EdgeAdjacency::from_loops(rows.iter().copied());
     let [border] = <[_; 1]>::try_from(graph.cap_loops()?).map_err(|_| "Expected one patch rim")?;
-    let mut rim = border.vertices;
+    let rim = border.wall_order()?.vertices;
     if rim.len() < 3
         || strip && (rows.iter().any(|q| q.len() != 4) || rim.len() != 2 * rows.len() + 2)
     {
         return Err("Invalid patch rim".into());
     }
-    rim[1..].reverse();
     Ok(rim)
 }
 
@@ -8092,6 +8333,99 @@ impl FaceView {
             near: (travel * 0.01).max(1e-5),
             isolate,
         })
+    }
+}
+
+/// Compute new positions for an isolated face without modifying geometry
+/// or cached certificates. Results use single precision storage.
+pub fn detached_positions(
+    mesh: &crate::mesh::PolyMesh,
+    face: usize,
+    distance: f64,
+) -> Result<Vec<(usize, Vec3)>, String> {
+    let ring = &mesh.faces.get(face).ok_or("Missing face")?.verts;
+    let ids: std::collections::HashSet<_> = ring.iter().copied().collect();
+    if ids.len() != ring.len() || ids.len() < 3 || ids.iter().any(|&v| v >= mesh.verts.len()) {
+        return Err("Invalid face boundary".into());
+    }
+    for (index, other) in mesh.faces.iter().enumerate() {
+        if index != face && other.verts.iter().any(|v| ids.contains(v)) {
+            return Err("Face shares a vertex".into());
+        }
+    }
+    let normal = mesh.face_normal(face);
+    if normal.len_sq() == 0. || !distance.is_finite() {
+        return Err("Invalid offset direction or distance".into());
+    }
+    let shift = normal * distance;
+    ring.iter().map(|&id| {
+        let q = (mesh.verts[id] + shift).to_array().map(|v| f64::from(v as f32));
+        let stored = Vec3::from_array(q);
+        stored.is_finite().then_some((id, stored)).ok_or_else(|| "Offset exceeds storage range".into())
+    }).collect()
+}
+
+/// Compare ordered displacements against the first pair and the requested
+/// travel. No recentering or correspondence search is permitted.
+pub fn matches_travel(
+    before: &[Vec3],
+    after: &[Vec3],
+    travel: f64,
+    tolerance: f64,
+) -> Result<bool, String> {
+    if !travel.is_finite() || travel < 0. || !tolerance.is_finite() || tolerance < 0. {
+        return Err("Invalid travel tolerance".into());
+    }
+    let offsets = ordered_offsets(before, after)?;
+    let first = *offsets.first().ok_or("Missing displacement")?;
+    Ok((first.len() - travel).abs() <= tolerance
+        && offsets.iter().all(|&d| (d - first).to_array().iter().all(|x| x.abs() <= tolerance)))
+}
+
+/// Symmetric offsets at a polygon's vertex mean. Bound the motion by both
+/// local edge length and footprint radius. All lengths are in scaled units.
+pub struct NormalOffsets {
+    pub center: Vec3,
+    pub radius: f64,
+    pub offsets: [Vec3; 2],
+}
+
+impl NormalOffsets {
+    pub fn measure(
+        ring: &[[f64; 3]],
+        scale: f64,
+        min_area_vector: f64,
+        min_radius: f64,
+        edge_fraction: f64,
+        radial_fraction: f64,
+    ) -> Result<Self, String> {
+        if ring.len() < 3 || [scale, min_area_vector, min_radius, edge_fraction, radial_fraction]
+            .iter().any(|&v| !v.is_finite() || v <= 0.)
+        {
+            return Err("Invalid normal offset parameters".into());
+        }
+        let mut points: Vec<_> = ring.iter().map(|p| p.map(|x| x * scale)).collect();
+        let center = landmark_center(&points)?;
+        let mut radius = min_radius;
+        let mut shortest = f64::INFINITY;
+        let mut previous = Vec3::from_array(points[points.len() - 1]);
+        for row in &mut points {
+            let current = Vec3::from_array(*row);
+            shortest = shortest.min(WitnessGap::measure(previous, current, 0.)?.distance);
+            let spoke = WitnessGap::measure(center, current, 0.)?;
+            radius = radius.max(spoke.distance);
+            *row = spoke.delta.to_array();
+            previous = current;
+        }
+        let frame = crate::boundary::PolygonFrame::measure(&points, false, min_area_vector)?;
+        if frame.magnitude < min_area_vector {
+            return Err("No stable face normal".into());
+        }
+        let step = frame.normal * (edge_fraction * shortest).min(radial_fraction * radius);
+        if !step.is_finite() {
+            return Err("Invalid normal offset".into());
+        }
+        Ok(Self { center, radius, offsets: [step, -step] })
     }
 }
 
@@ -11373,6 +11707,132 @@ pub fn movement_summary(
         peak = peak.max(d);
     }
     Ok((count, peak))
+}
+
+/// Ordered polygon streams with dense owner labels. Component labels, when
+/// present, belong to the whole assembly, even across a change of ownership.
+pub struct ComponentState {
+    pub points: Vec<Vec3>,
+    pub polygons: Vec<Vec<u32>>,
+    pub owners: Vec<usize>,
+    pub point_ids: Option<Vec<u64>>,
+    pub face_ids: Option<Vec<u64>>,
+}
+
+/// Changes to one owner's surviving components. A missing comparison means
+/// that the input did not provide stable labels on both sides.
+pub struct ComponentChange {
+    pub counts: [usize; 2],
+    pub same_loops: Option<bool>,
+    pub movement: Option<(usize, f64)>,
+    pub retired_points: Vec<u64>,
+    pub retired_faces: Vec<u64>,
+}
+
+#[derive(Default)]
+struct LabeledPatch {
+    positions: std::collections::BTreeMap<u64, Vec3>,
+    loops: Vec<(Option<u64>, Vec<u64>)>,
+}
+
+impl ComponentState {
+    fn labels(ids: &Option<Vec<u64>>, n: usize) -> Option<std::collections::BTreeSet<u64>> {
+        let ids = ids.as_ref().filter(|v| v.len() == n)?;
+        let unique: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        (unique.len() == n).then_some(unique)
+    }
+
+    fn patches(
+        &self,
+        count: usize,
+        points: bool,
+        faces: bool,
+    ) -> Result<Vec<LabeledPatch>, String> {
+        if self.polygons.len() != self.owners.len() {
+            return Err("Missing polygon owner".into());
+        }
+        let sizes = self
+            .polygons
+            .iter()
+            .map(|p| u32::try_from(p.len()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Polygon too large")?;
+        let corners = self.polygons.iter().flatten().copied().collect::<Vec<_>>();
+        let ids = self.point_ids.as_deref().filter(|_| points);
+        let labels = self.face_ids.as_deref().filter(|_| faces);
+        let starts = loop_origins(&self.points, ids, &sizes, &corners)?;
+        let mut patches = Vec::new();
+        patches.resize_with(count, LabeledPatch::default);
+        for (i, start) in starts.into_iter().enumerate() {
+            let Some(patch) = patches.get_mut(self.owners[i]) else {
+                continue;
+            };
+            let row = &self.polygons[i];
+            let mut keys = Vec::with_capacity(row.len());
+            for &v in row {
+                let key = ids.map_or(v as u64, |values| values[v as usize]);
+                patch.positions.insert(key, self.points[v as usize]);
+                keys.push(key);
+            }
+            keys.rotate_left(start);
+            patch.loops.push((labels.map(|values| values[i]), keys));
+        }
+        for patch in &mut patches {
+            patch.loops.sort_unstable();
+        }
+        Ok(patches)
+    }
+
+    /// Compare owners 0..count. Loop rotation and row order are immaterial.
+    /// Winding and the binding between each face ID and its cycle matter.
+    pub fn changes(
+        &self,
+        next: &Self,
+        count: usize,
+        units: f64,
+        threshold: f64,
+    ) -> Result<Vec<ComponentChange>, String> {
+        let live_points = Self::labels(&next.point_ids, next.points.len());
+        let live_faces = Self::labels(&next.face_ids, next.polygons.len());
+        let points =
+            live_points.is_some() && Self::labels(&self.point_ids, self.points.len()).is_some();
+        let faces =
+            live_faces.is_some() && Self::labels(&self.face_ids, self.polygons.len()).is_some();
+        let before = self.patches(count, points, faces)?;
+        let after = next.patches(count, points, faces)?;
+        let mut changes = Vec::with_capacity(count);
+        for (a, b) in before.into_iter().zip(after) {
+            let mut retired_points = Vec::new();
+            let mut retired_faces = Vec::new();
+            let mut pairs = Vec::new();
+            if let Some(live) = live_points.as_ref().filter(|_| points) {
+                for (&id, &p) in &a.positions {
+                    if let Some(&q) = b.positions.get(&id) {
+                        pairs.push([p, q]);
+                    } else if !live.contains(&id) {
+                        retired_points.push(id);
+                    }
+                }
+            }
+            if let Some(live) = live_faces.as_ref().filter(|_| faces) {
+                retired_faces.extend(
+                    a.loops
+                        .iter()
+                        .filter_map(|(id, _)| id.filter(|v| !live.contains(v))),
+                );
+            }
+            changes.push(ComponentChange {
+                counts: [a.loops.len(), b.loops.len()],
+                same_loops: points.then(|| a.loops == b.loops),
+                movement: (!pairs.is_empty())
+                    .then(|| movement_summary(&pairs, units, threshold))
+                    .transpose()?,
+                retired_points,
+                retired_faces,
+            });
+        }
+        Ok(changes)
+    }
 }
 
 /// Measurements for two ordered rectangular solids in face contact.

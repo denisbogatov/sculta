@@ -4152,3 +4152,172 @@ pub fn split_panel(
         corners,
     })
 }
+
+impl CapLoop {
+    /// Switch from cap to wall winding while preserving the first point and
+    /// the owner of every outgoing edge.
+    pub fn wall_order(mut self) -> Result<Self, String> {
+        if self.vertices.len() < 3 || self.vertices.len() != self.walls.len() {
+            return Err("invalid cap correspondence".into());
+        }
+        self.vertices[1..].reverse();
+        self.walls.reverse();
+        Ok(self)
+    }
+}
+
+/// One edge-connected patch with a single oriented perimeter.
+/// Vertex labels may be sparse; no positions or triangulation are required.
+pub fn patch_outline(rows: &[Vec<usize>]) -> Result<CapLoop, String> {
+    let mut patch = crate::mesh::PolyMesh::new();
+    for row in rows {
+        if row.len() < 3
+            || row.iter().any(|&v| v > u32::MAX as usize)
+            || row.iter().collect::<std::collections::HashSet<_>>().len() != row.len()
+        {
+            return Err("expected simple polygon rows".into());
+        }
+        patch.add_face(row.clone(), 0, None);
+    }
+    if crate::boolean::connected_face_groups(&patch).len() != 1 {
+        return Err("expected one connected patch".into());
+    }
+    let [border] = <[_; 1]>::try_from(patch.build_adjacency().cap_loops()?)
+        .map_err(|_| "expected one perimeter")?;
+    border.wall_order()
+}
+
+/// Verify one closed oriented surface. Evaluate the signed fan integral
+/// about a nearby vertex and bound cancellation by its absolute terms.
+/// This does not certify geometric self-intersection freedom.
+pub fn closed_fan_volume(mesh: &crate::mesh::PolyMesh, relative: f64) -> Result<f64, String> {
+    if mesh.verts.len() > u32::MAX as usize
+        || mesh.verts.is_empty()
+        || mesh.verts.iter().any(|p| !p.is_finite())
+        || !(0.0..1.0).contains(&relative)
+    {
+        return Err("invalid surface or volume tolerance".into());
+    }
+    let origin = mesh.verts[0];
+    let mut used = vec![false; mesh.verts.len()];
+    let (mut total, mut magnitude) = (0., 0.);
+    let mut seen = std::collections::HashSet::new();
+    for face in &mesh.faces {
+        let row = &face.verts;
+        seen.clear();
+        if row.len() < 3 || row.iter().any(|&v| v >= used.len() || !seen.insert(v)) {
+            return Err("invalid face in surface integral".into());
+        }
+        for &v in row {
+            used[v] = true;
+        }
+        let a = mesh.verts[row[0]] - origin;
+        for pair in row[1..].windows(2) {
+            let b = mesh.verts[pair[0]] - origin;
+            let c = mesh.verts[pair[1]] - origin;
+            let term = a.dot(b.cross(c));
+            total += term;
+            magnitude += term.abs();
+        }
+    }
+    let stats = mesh.build_adjacency().surface_report()?;
+    if stats.boundary_edges != 0
+        || stats.overused_edges != 0
+        || stats.inconsistent_edges != 0
+        || !stats.disconnected_fans.is_empty()
+        || used.contains(&false)
+        || crate::boolean::connected_face_groups(mesh).len() != 1
+    {
+        return Err("expected a single closed manifold".into());
+    }
+    if !total.is_finite() || !magnitude.is_finite() || total <= relative * magnitude {
+        return Err("expected positive oriented volume above cancellation error".into());
+    }
+    Ok(total / 6.)
+}
+/// Nominal count when a split panel is tiled with quads and the
+/// two stepped profiles (5 and 10 corners) retain their triangular ends.
+pub fn panel_tile_count(size: usize) -> Option<usize> {
+    match size {
+        5 => Some(2),
+        10 => Some(5),
+        n @ 4..=32 if n % 2 == 0 => Some((n - 2) / 2),
+        _ => None,
+    }
+}
+impl CapLoop {
+    /// Number of faces for the quad layout with two triangular ends on
+    /// a ten-corner stepped opening. Other rings use quads only.
+    pub fn tile_count(&self) -> Result<usize, String> {
+        Self::opening_count(self.vertices.len())
+    }
+    pub fn opening_count(size: usize) -> Result<usize, String> {
+        match size {
+            4 | 10..=32 => {
+                panel_tile_count(size).ok_or_else(|| "unsupported opening size".to_string())
+            }
+            _ => Err("unsupported opening size".into()),
+        }
+    }
+    /// Reconcile generated faces against the directed opening after a fill.
+    pub fn check_tiles(&self, tiles: &[Vec<usize>]) -> Result<(), String> {
+        let n = self.vertices.len();
+        if self.tile_count()? != tiles.len()
+            || (n == 4 && tiles[0] != self.vertices)
+            || tiles.iter().any(|q| {
+                !(q.len() == 4 || (n == 10 && q.len() == 3))
+                    || q.iter().any(|v| !self.vertices.contains(v))
+            })
+        {
+            return Err("unexpected opening tiles".into());
+        }
+        if patch_outline(tiles)?.vertices != self.vertices {
+            return Err("tiles do not follow the original boundary".into());
+        }
+        Ok(())
+    }
+}
+/// Select all complete openings and keep their deterministic order.
+pub fn selected_openings(
+    graph: &EdgeAdjacency,
+    edges: &[[usize; 2]],
+) -> Result<Vec<CapLoop>, String> {
+    let mut selected = std::collections::BTreeSet::new();
+    for &[a, b] in edges {
+        if !selected.insert(crate::mesh::edge_key(a, b)) {
+            return Err("duplicate edge".into());
+        }
+    }
+    let loops = graph.cap_loops()?;
+    for cap in &loops {
+        cap.tile_count()?;
+        for (i, &v) in cap.vertices.iter().enumerate() {
+            let w = cap.vertices[(i + 1) % cap.vertices.len()];
+            if !selected.remove(&crate::mesh::edge_key(v, w)) {
+                return Err("select every boundary edge".into());
+            }
+        }
+    }
+    if !selected.is_empty() || loops.is_empty() {
+        return Err("expected only complete openings".into());
+    }
+    Ok(loops)
+}
+pub fn opening_sources(
+    rows: &[Vec<usize>],
+    edges: &[[usize; 2]],
+    tiles: &[Vec<usize>],
+) -> Result<Vec<usize>, String> {
+    polygon_edges(rows.iter().map(Vec::as_slice))?;
+    let graph = EdgeAdjacency::from_loops(rows.iter().map(Vec::as_slice));
+    let mut sources = Vec::new();
+    for cap in selected_openings(&graph, edges)? {
+        let end = sources.len() + cap.tile_count()?;
+        cap.check_tiles(tiles.get(sources.len()..end).ok_or("missing tiles")?)?;
+        sources.resize(end, cap.walls[0]);
+    }
+    if sources.len() != tiles.len() {
+        return Err("unexpected additional tiles".into());
+    }
+    Ok(sources)
+}
