@@ -8145,6 +8145,210 @@ pub fn bevel_validation_mesh(
     Ok(check)
 }
 
+/// Detect planar source quads replaced by their two exact triangles.
+/// Part labels prevent coincident triangles on other instances from counting.
+/// Both diagonals count, irrespective of winding. This is a loss detector,
+/// not a validation of triangle orientation.
+///
+/// ```
+/// use sculta_core::{math::Vec3,spatial::split_planar_quads};
+/// let [a,b,c,d]=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+/// let q=[(0,[a,b,c,d])];
+/// let check=|rows:&[(usize,[Vec3;3])]|split_planar_quads(&q,rows,1e6,1e-5).unwrap();
+/// assert_eq!(check(&[(0,[a,b,d]),(0,[b,c,d])]),vec![0]);
+/// assert!(check(&[(0,[a,b,d]),(1,[b,c,d])]).is_empty());
+/// ```
+pub fn split_planar_quads(
+    quads: &[(usize, [Vec3; 4])],
+    triangles: &[(usize, [Vec3; 3])],
+    scale: f64,
+    tolerance: f64,
+) -> Result<Vec<usize>, String> {
+    use crate::import::exact_position_key;
+    if !scale.is_finite() || scale <= 0. || !tolerance.is_finite() || tolerance < 0. {
+        return Err("Invalid panel thresholds".into());
+    }
+    let tri = |a, b, c| {
+        let mut key = [a, b, c].map(exact_position_key);
+        key.sort_unstable();
+        key
+    };
+    let snap = |p| grid_cell(p, scale).map(|v| v / scale);
+    let mut set = std::collections::HashSet::with_capacity(triangles.len());
+    for &(part, [a, b, c]) in triangles {
+        set.insert((part, tri(snap(a)?, snap(b)?, snap(c)?)));
+    }
+    let mut result = Vec::new();
+    for (i, &(part, [a, b, c, d])) in quads.iter().enumerate() {
+        let [a, b, c, d] = [snap(a)?, snap(b)?, snap(c)?, snap(d)?];
+        let has = |p, q, r| set.contains(&(part, tri(p, q, r)));
+        if !(has(a, b, c) && has(c, d, a) || has(a, b, d) && has(b, c, d)) {
+            continue;
+        }
+        let normal = (b - a).cross(c - a);
+        let area = normal.len();
+        let height = normal.dot(d - a).abs();
+        if !area.is_finite() || !height.is_finite() {
+            return Err("Panel measure overflow".into());
+        }
+        if area > 0. && height <= tolerance * area {
+            result.push(i)
+        }
+    }
+    Ok(result)
+}
+
+/// Polygon layout before tessellation. Keep the nominal triangle count
+/// separate from the number of authored triangles or actual index buffer.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct FaceTally {
+    pub triangles: usize,
+    pub quads: usize,
+    pub ngons: usize,
+    pub tessellated: usize,
+}
+impl FaceTally {
+    pub fn measure(sizes: &[usize]) -> Result<Self, String> {
+        let mut t = Self::default();
+        for &n in sizes {
+            match n {
+                0..=2 => return Err("Invalid face size".into()),
+                3 => t.triangles += 1,
+                4 => t.quads += 1,
+                _ => t.ngons += 1,
+            }
+            t.tessellated = t
+                .tessellated
+                .checked_add(n - 2)
+                .ok_or("Triangle count overflow")?;
+        }
+        Ok(t)
+    }
+}
+
+/// Diagnostics over authored loops without modifying them. Rows in each
+/// issue vector are face indices, once each, in source order. The optional
+/// density uses projected polygon areas, not a particular triangulation.
+#[derive(Debug, Default)]
+pub struct FaceReview {
+    pub tally: FaceTally,
+    pub boundary: usize,
+    pub overused: usize,
+    pub inconsistent: usize,
+    pub pinches: usize,
+    pub inverted: usize,
+    pub duplicates: Vec<usize>,
+    pub collapsed: Vec<usize>,
+    pub folded: Vec<usize>,
+    pub triangles: Vec<usize>,
+    pub ngons: Vec<usize>,
+    pub transitions: Vec<usize>,
+    pub density: Option<f64>,
+}
+
+/// ```
+/// use sculta_core::{spatial::review_faces,math::Vec3};
+/// let v=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+/// let r=review_faces(&v,&[&[0,1,2,3]],Some(32.)).unwrap();
+/// assert_eq!((r.boundary,r.density),(4,Some(2.)));
+/// assert_eq!(review_faces(&v,&[&[0,1,3,2]],None).unwrap().collapsed,[0]);
+/// ```
+pub fn review_faces(
+    points: &[Vec3],
+    faces: &[&[usize]],
+    jump_ratio: Option<f64>,
+) -> Result<FaceReview, String> {
+    use crate::boundary::{polygon_vector, vertex_face_groups};
+    use std::collections::{BTreeSet, HashSet};
+    if faces.is_empty()
+        || points.is_empty()
+        || jump_ratio.is_some_and(|x| !x.is_finite() || x <= 1.)
+    {
+        return Err("Invalid face review inputs".into());
+    }
+    let sizes: Vec<_> = faces.iter().map(|q| q.len()).collect();
+    let mut out = FaceReview {
+        tally: FaceTally::measure(&sizes)?,
+        ..Default::default()
+    };
+    let mut seen = HashSet::with_capacity(faces.len());
+    let mut volumes = Vec::with_capacity(faces.len());
+    let mut areas = Vec::with_capacity(faces.len());
+    for (i, &row) in faces.iter().enumerate() {
+        let mut key = row.to_vec();
+        key.sort_unstable();
+        if key.last().is_some_and(|&v| v >= points.len()) || key.windows(2).any(|p| p[0] == p[1]) {
+            return Err("Invalid polygon indices".into());
+        }
+        if !seen.insert(key) {
+            out.duplicates.push(i)
+        }
+        let normal = Vec3::from_array(polygon_vector(
+            row.iter().map(|&v| points[v].to_array()),
+            true,
+        ));
+        let area = normal.len();
+        volumes.push((points[row[0]] - points[0]).dot(normal));
+        areas.push(area * 0.5);
+        let collapsed = area < 1e-12 || !area.is_finite();
+        if collapsed {
+            out.collapsed.push(i)
+        }
+        match row.len() {
+            3 => out.triangles.push(i),
+            4 => {
+                if !collapsed
+                    && (0..4).any(|k| {
+                        let prev = points[row[(k + 3) % 4]];
+                        let cur = points[row[k]];
+                        let next = points[row[(k + 1) % 4]];
+                        (cur - prev).cross(next - cur).dot(normal) <= 0.
+                    })
+                {
+                    out.folded.push(i)
+                }
+            }
+            _ => out.ngons.push(i),
+        }
+    }
+    let adj = crate::mesh::EdgeAdjacency::from_loops(faces.iter().copied());
+    let report = adj.surface_report()?;
+    out.boundary = report.boundary_edges;
+    out.overused = report.overused_edges;
+    out.inconsistent = report.inconsistent_edges;
+    out.pinches = report.disconnected_fans.len();
+    if out.boundary == 0 && out.overused == 0 && out.inconsistent == 0 {
+        for shell in vertex_face_groups(points.len(), faces.iter().copied())? {
+            if shell.iter().map(|&i| volumes[i]).sum::<f64>() < 0. {
+                out.inverted += 1;
+            }
+        }
+    }
+    if let Some(ratio) = jump_ratio {
+        let sum = areas.iter().sum::<f64>();
+        if sum.is_finite() && sum > 0. {
+            out.density = Some(out.tally.tessellated as f64 / sum);
+            if areas.iter().copied().fold(0., f64::max)
+                > ratio * areas.iter().copied().fold(f64::INFINITY, f64::min)
+            {
+                let mut jumps = BTreeSet::new();
+                for owners in adj.edge_faces.values() {
+                    if let &[a, b] = owners.as_slice() {
+                        if areas[a] > ratio * areas[b] {
+                            jumps.insert(b);
+                        }
+                        if areas[b] > ratio * areas[a] {
+                            jumps.insert(a);
+                        }
+                    }
+                }
+                out.transitions = jumps.into_iter().collect();
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
