@@ -4325,9 +4325,10 @@ pub fn quad_donors(
 }
 
 /// Check a band returned by FaceBand::replacement against the original
-/// split normals. On a recess the last two corners of each side touch
+/// split normals. The last two corners of each side touch
 /// the cap in reverse order. Copy their explicit directions only when
 /// the entire original chart survives and both samples face outward.
+/// Straight lifts can have a tangent cap sample on a perpendicular side.
 ///
 /// ```
 /// use sculta_core::{boundary::FaceBand, spatial::band_directions};
@@ -4338,6 +4339,12 @@ pub fn quad_donors(
 ///     &[[0.,1.,0.];4],&corners,&[false;16].into_iter().chain([true;4]).collect::<Vec<_>>(),
 ///     &[[0.,0.8,0.6];4],true).unwrap();
 /// assert_eq!(&out[..4],&[[0.,0.8,0.6],[0.,0.8,0.6],[0.,1.,0.],[0.,1.,0.]]);
+/// let mut lift=vec![[1.,0.,0.];16];
+/// lift.extend([[0.,1.,0.];4]);
+/// let side=band_directions(&band,0,&[0,4],&[0,4,8,12,16,20],&[None;20],
+///     &[[0.,1.,0.];4],&lift,&[false;16].into_iter().chain([true;4]).collect::<Vec<_>>(),
+///     &[[1.,0.,0.];4],false).unwrap();
+/// assert_eq!(&side[..4],&[[1.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,1.,0.]]);
 /// ```
 pub fn band_directions(
     band: &crate::boundary::FaceBand,
@@ -4407,10 +4414,12 @@ pub fn band_directions(
             {
                 return None;
             }
-            if recessed && k >= 2 {
+            if k >= 2 {
                 let sample = out[cap + (i + 3 - k) % n];
                 let v = Vec3::from_array(sample.map(f64::from));
-                if !v.is_finite() || (v.len() - 1.).abs() > 1e-6 || v.dot(axis) <= 1e-6 {
+                let facing = v.dot(axis);
+                let tangent = !recessed && facing.abs() <= 1e-6;
+                if !v.is_finite() || (v.len() - 1.).abs() > 1e-6 || (!tangent && facing <= 1e-6) {
                     return None;
                 }
                 out[p] = sample;
