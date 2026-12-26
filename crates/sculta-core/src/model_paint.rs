@@ -823,6 +823,8 @@ pub struct Ray {
     pub origin: [f64; 3],
     pub direction: [f64; 3],
     pub far: f64,
+    #[serde(default, deserialize_with = "supplied")]
+    pub sample: Option<Sample>,
 }
 
 #[derive(Deserialize)]
@@ -841,9 +843,16 @@ struct Pick {
     weights: Vec<f64>,
 }
 
+struct Crossing {
+    exit: Vec<f64>,
+    entry: Vec<f64>,
+    point: Vec3,
+    fraction: f64,
+}
+
 // Unfold two planar panels around their common directed edge. A crossing
 // outside the segment needs more surface picks, never an extrapolated mark.
-fn crossing(mesh: &crate::PolyMesh, a: &Pick, b: &Pick) -> Result<(Vec<f64>, Vec<f64>), String> {
+fn crossing(mesh: &crate::PolyMesh, a: &Pick, b: &Pick) -> Result<Crossing, String> {
     let left = &mesh.faces[a.polygon].verts;
     let right = &mesh.faces[b.polygon].verts;
     let mut shared = None;
@@ -877,7 +886,14 @@ fn crossing(mesh: &crate::PolyMesh, a: &Pick, b: &Pick) -> Result<(Vec<f64>, Vec
     u[j] = t;
     v[k] = t;
     v[l] = 1. - t;
-    Ok((u, v))
+    Ok(Crossing {
+        exit: u,
+        entry: v,
+        point: origin + edge * t,
+        // Across the unfolded panels both subsegments make the same
+        // angle to the edge, so their lengths are proportional to h and d.
+        fraction: h / (h + d),
+    })
 }
 
 /// Cast against all panels before checking authorization. Back-facing and
@@ -907,6 +923,7 @@ pub fn atlas_picks(input: AtlasTrace) -> Result<Vec<Span>, String> {
             origin: [u, v, 1.],
             direction: [0., 0., -1.],
             far: 2.,
+            sample: None,
         })
         .collect();
     trace_surface(
@@ -932,6 +949,19 @@ pub fn trace(input: Trace) -> Result<Vec<Span>, String> {
     trace_surface(input, None)
 }
 
+// A foreground panel can hide part of a stroke even when both endpoint
+// rays are clear. A strict separating direction must be positive on every
+// difference of a sight hull vertex and a triangle vertex. corner_separator
+// negates the second set, so supply those differences in reverse order.
+fn visible_past(sweep: [Vec3; 5], tri: [Vec3; 3], eps: f64) -> bool {
+    let relative = tri.map(|v| sweep[0] - v);
+    let mut reversed = [Vec3::ZERO; 12];
+    for (row, point) in reversed.chunks_exact_mut(3).zip(&sweep[1..]) {
+        row.copy_from_slice(&tri.map(|v| v - *point));
+    }
+    crate::spatial::corner_separator(&relative, &reversed, eps).is_some()
+}
+
 fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, String> {
     use crate::features::{RayRange, SurfaceRays};
     use crate::spatial::closest_barycentric_on_tri;
@@ -943,6 +973,16 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         return Err(format!(
             "Expected {minimum}..128 ray samples on a bounded surface"
         ));
+    }
+    let sampled = input.rays[0].sample.is_some();
+    for ray in &input.rays {
+        if ray.sample.is_some() != sampled
+            || ray
+                .sample
+                .is_some_and(|s| !unit(s.pressure) || !unit(s.flow))
+        {
+            return Err("Supply pressure and flow in 0..1 on every ray or omit all samples".into());
+        }
     }
     index_faces(&input.faces)?;
     if let Some(id) = atlas_face {
@@ -994,7 +1034,7 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     let rays = SurfaceRays::new(triangles.iter().copied())?;
     let mut picks = Vec::new();
     let adjacency = std::cell::OnceCell::new();
-    for ray in input.rays {
+    for ray in &input.rays {
         let dir = Vec3::from_array(ray.direction);
         let hit = rays
             .first(
@@ -1054,20 +1094,63 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             face: face.id.clone(),
             vertices: face.vertices.clone(),
             weights: Vec::new(),
-            samples: None,
+            samples: sampled.then(Vec::new),
         }
     };
+    let mut candidates = Vec::new();
     let mut current = start(&picks[0]);
     let mut spans = Vec::new();
     for (i, pick) in picks.iter().enumerate() {
+        let mut seam = pick.point;
         if i > 0 && picks[i - 1].polygon != pick.polygon {
-            let (exit, entry) = crossing(&mesh, &picks[i - 1], pick)?;
-            current.weights.push(exit);
+            let edge = crossing(&mesh, &picks[i - 1], pick)?;
+            seam = edge.point;
+            current.weights.push(edge.exit);
+            let mut next = start(pick);
+            next.weights.push(edge.entry);
+            if let (Some(a), Some(b)) = (input.rays[i - 1].sample, input.rays[i].sample) {
+                let at = |x: f64, y: f64| x + edge.fraction * (y - x);
+                let sample = Sample {
+                    pressure: at(a.pressure, b.pressure),
+                    flow: at(a.flow, b.flow),
+                };
+                current.samples.as_mut().unwrap().push(sample);
+                next.samples.as_mut().unwrap().push(sample);
+            }
             spans.push(current);
-            current = start(pick);
-            current.weights.push(entry);
+            current = next;
+        }
+        if i > 0 && atlas_face.is_none() {
+            let previous = &picks[i - 1];
+            // Include the unfolded stroke's seam point. The endpoints alone
+            // would cut through the fold and miss a blocker near the edge.
+            let sweep = [
+                Vec3::from_array(input.rays[i - 1].origin),
+                previous.point,
+                seam,
+                pick.point,
+                Vec3::from_array(input.rays[i].origin),
+            ];
+            let bounds = crate::spatial::point_bounds(sweep)?;
+            let eps = bounds.size().len() * 64. * f64::EPSILON;
+            rays.overlapping_triangles(&bounds, eps, &mut candidates);
+            for &id in &candidates {
+                let owner = corners[id as usize].0;
+                if owner != previous.polygon
+                    && owner != pick.polygon
+                    && !visible_past(sweep, triangles[id as usize], eps)
+                {
+                    return Err(
+                        "Possible occlusion between samples. Split the stroke at the obstruction"
+                            .into(),
+                    );
+                }
+            }
         }
         current.weights.push(pick.weights.clone());
+        if let Some(sample) = input.rays[i].sample {
+            current.samples.as_mut().unwrap().push(sample);
+        }
     }
     spans.push(current);
     Ok(spans)

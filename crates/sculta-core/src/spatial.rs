@@ -2459,10 +2459,7 @@ impl WitnessFit {
         let local = |p: Vec3| Vec3::new(right.dot(p), up.dot(p), forward.dot(p));
         let center = match target {
             Some(p) => p,
-            None => {
-                let origin = Envelope::measure(points.iter().map(|&p| local(Vec3::from_array(p))))?.center;
-                right * origin.x + up * origin.y + forward * origin.z
-            }
+            None => Self::view_bounds(points, [right, up, forward])?.0,
         };
         let mut width = span.unwrap_or(0.);
         let mut required = 1e-6_f64;
@@ -2547,8 +2544,8 @@ impl WitnessFit {
         let up = if forward.y.abs() < 0.999999 { Vec3::Y } else { Vec3::Z };
         let right = forward.cross(up).normalized();
         let axes = [right, right.cross(forward), forward].map(Vec3::to_array);
-        let scale = size / (2. * distance * (fov.to_radians() / 2.).tan());
-        if !(0. < fov && fov < 180.) || !scale.is_finite() || scale <= 0. {
+        let scale = size / (2. * distance * Self::perspective_slope(fov)?);
+        if !scale.is_finite() || scale <= 0. {
             return Err("invalid camera parameters".into());
         }
         Ok((Self {
@@ -2860,26 +2857,34 @@ impl WitnessMap {
         [Vec3::new(d, 0., -s), Vec3::new(-s * t, e, -d * t)]
     }
 
+    fn surface_angles(eye: Vec3) -> Result<[f64; 2], String> {
+        let length = eye.len();
+        if !length.is_finite() || length <= 0. {
+            return Err("Invalid surface direction".into());
+        }
+        let v = eye / length;
+        let degrees = [(-v.x).atan2(-v.z).to_degrees(), v.y.clamp(-1., 1.).asin().to_degrees()];
+        // Round the binary value directly, including half-even decimal ties.
+        Ok(degrees.map(|x| format!("{x:.2}").parse::<f64>().unwrap()))
+    }
+
+    /// Oblique assembly and grazing profile views of the same panel.
+    pub fn panel_views(normal: Vec3, along: Vec3, across: Vec3) -> Result<[[f64; 2]; 2], String> {
+        Ok([
+            Self::surface_angles(normal + across * 0.8 + along * 0.65)?,
+            Self::surface_angles(normal * 0.35 + across)?,
+        ])
+    }
+
     /// Keep the original camera order: axial and four obliques per side.
     /// The intermediate rounded view defines the tangent frame at the poles.
     pub fn surface_views(normal: Vec3) -> Result<[[f64; 2]; 10], String> {
-        fn angles(eye: Vec3) -> Result<[f64; 2], String> {
-            let length = eye.len();
-            if !length.is_finite() || length <= 0. {
-                return Err("Invalid surface direction".into());
-            }
-            let v = eye / length;
-            let degrees = [(-v.x).atan2(-v.z).to_degrees(), v.y.clamp(-1., 1.).asin().to_degrees()];
-            // Round the binary value directly, including half-even decimal ties.
-            Ok(degrees.map(|x| format!("{x:.2}").parse::<f64>().unwrap()))
-        }
-
-        let [right, up] = Self::surface_axes(angles(normal)?);
+        let [right, up] = Self::surface_axes(Self::surface_angles(normal)?);
         let offset = 38_f64.to_radians().tan();
         let mut views = [[0.; 2]; 10];
         for (row, axis) in views.chunks_exact_mut(5).zip([normal, -normal]) {
             for (view, tangent) in row.iter_mut().zip([Vec3::ZERO, right, -right, up, -up]) {
-                *view = angles(axis + tangent * offset)?;
+                *view = Self::surface_angles(axis + tangent * offset)?;
             }
         }
         Ok(views)
@@ -2925,6 +2930,71 @@ impl WitnessMap {
             return Err("Invalid surface span".into());
         }
         Ok(span.max(0.1))
+    }
+}
+
+
+impl WitnessFit {
+    /// Perspective half-angle tangent shared by fixed and fitted lenses.
+    pub fn perspective_slope(fov: f64) -> Result<f64, String> {
+        let slope = (fov.to_radians() / 2.).tan();
+        if !(0. < fov && fov < 180.) || !slope.is_finite() || slope <= 0. {
+            return Err("invalid camera parameters".into());
+        }
+        Ok(slope)
+    }
+}
+
+
+impl WitnessSampling {
+    /// Winning depth and run length are in sample units. The first sample
+    /// occupies a quarter pixel in a decimated 2x raster, half in a full one.
+    pub fn line_witness(
+        axes: [[f64; 3]; 3],
+        center: Vec3,
+        size: f64,
+        phase: f64,
+        mm: f64,
+        [col, row, depth, length]: [f64; 4],
+    ) -> Result<[f64; 4], String> {
+        if !(phase == 0.25 || phase == 0.5)
+            || !(size.is_finite() && col >= 0. && col < size && row >= 0. && row < size)
+            || !(mm > 0. && length >= 0.)
+        {
+            return Err("Invalid line sample".into());
+        }
+        let [right, up, forward] = axes.map(Vec3::from_array);
+        let u = col + phase - size / 2.;
+        let v = size / 2. - row - phase;
+        let target = center * 1000. + (right * u + up * v + forward * depth) * mm;
+        let span = length * mm * 1.5;
+        if !target.is_finite() || !span.is_finite() {
+            return Err("Invalid line witness".into());
+        }
+        Ok([target.x, target.y, target.z, span.max(10.)])
+    }
+}
+
+
+impl WitnessFit {
+    fn view_bounds(points: &[[f64; 3]], [right, up, forward]: [Vec3; 3]) -> Result<(Vec3, Vec3), String> {
+        let bounds = Envelope::measure(points.iter().map(|&row| {
+            let p = Vec3::from_array(row);
+            Vec3::new(right.dot(p), up.dot(p), forward.dot(p))
+        }))?;
+        let origin = bounds.center;
+        let center = right * origin.x + up * origin.y + forward * origin.z;
+        Ok((center, bounds.size))
+    }
+
+    /// The raw study span precedes raster padding and the fitted-lens width floor.
+    pub fn study_frame(points: &[[f64; 3]], axes: [[f64; 3]; 3]) -> Result<[f64; 4], String> {
+        let (center, size) = Self::view_bounds(points, axes.map(Vec3::from_array))?;
+        let span = size.x.max(size.y).max(1e-8);
+        if !center.is_finite() || !span.is_finite() {
+            return Err("Invalid study frame".into());
+        }
+        Ok([center.x, center.y, center.z, span])
     }
 }
 

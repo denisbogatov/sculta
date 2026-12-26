@@ -1266,6 +1266,12 @@ impl SurfaceRays {
         })
     }
 
+    /// Triangle IDs in caller order space, using the existing ray index.
+    pub(crate) fn overlapping_triangles(&self, bounds: &Aabb, eps: f64, ids: &mut Vec<u32>) {
+        self.tree.query_aabb(bounds, eps, ids);
+        ids.retain(|&id| self.facets[id as usize].aabb.overlaps(bounds, eps));
+    }
+
     /// Find a nearest intersection along a nonzero direction. Distances
     /// are lengths in model units, independent of direction magnitude.
     ///

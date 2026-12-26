@@ -2055,6 +2055,76 @@ impl EdgeAdjacency {
     }
 }
 
+/// Directed face and corner origins after disjoint triangle joins.
+pub struct PlanarReduction {
+    pub faces: Vec<Vec<usize>>,
+    pub parents: Vec<Vec<usize>>,
+    pub corners: Vec<usize>,
+}
+
+impl crate::mesh::PolyMesh {
+    /// Preserve the candidate ranking of planar_triangle_joins. A seam in
+    /// supplemental shading data vetoes that pair without selecting a new one.
+    pub fn planar_reduction(
+        &self,
+        selection: &[usize],
+        angle: f64,
+        normals: &[[f32; 3]],
+        colors: Option<&[[f32; 4]]>,
+    ) -> Result<PlanarReduction, String> {
+        let mut offsets = vec![0usize];
+        for face in &self.faces {
+            offsets.push(offsets.last().unwrap() + face.verts.len());
+        }
+        let count = offsets[self.faces.len()];
+        if normals.len() != count || normals.iter().flatten().any(|v| !v.is_finite())
+            || colors.is_some_and(|c| c.len() != count || c.iter().flatten().any(|v| !v.is_finite()))
+        {
+            return Err("invalid planar corner attributes".into());
+        }
+        let mut joins = vec![None; self.faces.len()];
+        let mut removed = vec![false; self.faces.len()];
+        for join in self.planar_triangle_joins(selection, angle)? {
+            let [a, b] = join.faces;
+            let seam = self.faces[a].verts.iter().enumerate().any(|(i, v)| {
+                self.faces[b].verts.iter().position(|w| v == w).is_some_and(|j| {
+                    let (l, r) = (offsets[a] + i, offsets[b] + j);
+                    normals[l] != normals[r] || colors.is_some_and(|c| c[l] != c[r])
+                })
+            });
+            if !seam {
+                joins[a] = Some(join);
+                removed[b] = true;
+            }
+        }
+        let mut result = PlanarReduction {
+            faces: Vec::new(),
+            parents: Vec::new(),
+            corners: Vec::with_capacity(count),
+        };
+        for (i, face) in self.faces.iter().enumerate() {
+            if removed[i] {
+                continue;
+            }
+            if let Some(join) = joins[i] {
+                for ((f, k), v) in join.corners.into_iter().zip(join.verts) {
+                    if self.faces[f].verts.get(k) != Some(&v) {
+                        return Err("invalid planar corner ancestry".into());
+                    }
+                    result.corners.push(offsets[f] + k);
+                }
+                result.faces.push(join.verts.to_vec());
+                result.parents.push(join.faces.to_vec());
+            } else {
+                result.corners.extend(offsets[i]..offsets[i + 1]);
+                result.faces.push(face.verts.to_vec());
+                result.parents.push(vec![i]);
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// Join plan for a coplanar quad pair. Corners are (face, local corner)
 /// pairs in input order, including both donors at each end of the seam.
 #[derive(Debug, PartialEq, Eq)]
@@ -6355,6 +6425,302 @@ pub fn check_sheet_positions(
     }
     if mismatch {
         return Err(E::Opposite);
+    }
+    Ok(())
+}
+
+/// Failures from strict polygon supports and conservative contact checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelFault {
+    Work,
+    Shape(usize),
+    Fold,
+    Unresolved,
+    Crossing,
+    Bounds,
+    PairBudget,
+    Duplicate,
+    Pair {
+        first: usize,
+        second: usize,
+        common: usize,
+    },
+}
+/// Check strict convexity in directed order. Unlike a chart domain with
+/// quantization slack, a straight corner is not a valid convex support.
+fn strict_panel(poly: &[BoundaryPoint], axis: BoundaryPoint) -> bool {
+    if poly.len() < 3 || !axis.is_finite() {
+        return false;
+    }
+    let base = poly[0];
+    let size = poly.iter().map(|p| (*p - base).len()).fold(0., f64::max);
+    if !size.is_finite() || size == 0. {
+        return false;
+    }
+    let side = size * size * 1e-12;
+    sides(poly).enumerate().all(|(i, (a, b))| {
+        let left = axis.cross(b - a);
+        (a - base).dot(axis).abs() <= size * 1e-10
+            && poly
+                .iter()
+                .enumerate()
+                .all(|(j, &p)| i == j || j == (i + 1) % poly.len() || (p - a).dot(left) > side)
+    })
+}
+/// Verify on a checked index stream. A positive overlap report from
+/// detached components can optionally require an independent witness on
+/// the original surface. An inconclusive overlap query always fails.
+pub fn strict_supports(
+    mesh: &crate::mesh::PolyMesh,
+    extra: Option<ContactCheck>,
+) -> Result<(), PanelFault> {
+    use crate::boolean::{OverlapCheck, SELF_INTERSECTION_BUDGET, check_overlapping_components};
+    let mut credit = SELF_INTERSECTION_BUDGET;
+    let mut axes = Vec::with_capacity(mesh.faces.len());
+    let mut sheets = crate::mesh::PolyMesh::new();
+    for (index, f) in mesh.faces.iter().enumerate() {
+        let count = f.verts.len() as u64;
+        credit = credit
+            .checked_sub(count.checked_mul(count).ok_or(PanelFault::Work)?)
+            .ok_or(PanelFault::Work)?;
+        let row: Vec<_> = f
+            .verts
+            .iter()
+            .map(|&v| mesh.verts.get(v).copied().ok_or(PanelFault::Shape(index)))
+            .collect::<Result<_, _>>()?;
+        if row.len() < 3 {
+            return Err(PanelFault::Shape(index));
+        }
+        let n = mesh.face_normal(index);
+        if !strict_panel(&row, n) {
+            return Err(PanelFault::Shape(index));
+        }
+        axes.push(n);
+        let start = sheets.verts.len();
+        sheets.verts.extend(row);
+        sheets.add_face((start..sheets.verts.len()).collect::<Vec<_>>(), 0, None);
+    }
+    for owners in mesh.build_adjacency().edge_faces.values() {
+        if let &[i, j] = owners.as_slice() {
+            if axes[i].dot(axes[j]) <= 1e-10 - 1. {
+                return Err(PanelFault::Fold);
+            }
+        }
+    }
+    match (check_overlapping_components(&sheets), extra) {
+        (OverlapCheck::Clear, _) => Ok(()),
+        (OverlapCheck::Overlap, Some(check)) => {
+            certify_contacts(mesh, &axes, check.work, check.corner)
+        }
+        _ => Err(PanelFault::Unresolved),
+    }
+}
+
+/// Optional stronger certificate for the rays of two polygons incident to
+/// one vertex. With no solver, triangular cones use their signed generators.
+pub type RayCertificate = fn(&[BoundaryPoint], &[BoundaryPoint], f64) -> Option<BoundaryPoint>;
+/// Bound the extra pair work when detached faces report an overlap.
+pub struct ContactCheck {
+    pub work: u64,
+    pub corner: Option<RayCertificate>,
+}
+struct SupportPair<'a> {
+    a: &'a [usize],
+    b: &'a [usize],
+    vertices: &'a [BoundaryPoint],
+    na: BoundaryPoint,
+    nb: BoundaryPoint,
+    shared: Vec<usize>,
+}
+impl SupportPair<'_> {
+    fn disjoint(&self, certificate: Option<RayCertificate>) -> bool {
+        use crate::math::Vec3;
+        let pivot = self.vertices[self.shared.first().copied().unwrap_or(self.a[0])];
+        let translated = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|&v| self.vertices[v] - pivot)
+                .collect::<Vec<_>>()
+        };
+        let x = translated(self.a);
+        let y = translated(self.b);
+        let gap = x.iter().chain(&y).fold(0., |m: f64, v| m.max(v.len())) * 1e-10;
+        let strict = |direction: Vec3| {
+            if direction.len_sq() < 1e-24 || !direction.is_finite() {
+                return false;
+            }
+            let axis = direction.normalized();
+            let dot = |v: &Vec3| v.dot(axis);
+            if self.shared.is_empty() {
+                let extent = |row: &[Vec3]| {
+                    row.iter()
+                        .map(dot)
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+                            (lo.min(s), hi.max(s))
+                        })
+                };
+                let (lx, hx) = extent(&x);
+                let (ly, hy) = extent(&y);
+                return lx > hy + gap || ly > hx + gap;
+            }
+            if self
+                .shared
+                .iter()
+                .any(|&v| dot(&(self.vertices[v] - pivot)).abs() > gap * 0.01)
+            {
+                return false;
+            }
+            let beyond = |row: &[Vec3], labels: &[usize], sign: f64| {
+                row.iter()
+                    .zip(labels)
+                    .all(|(p, id)| self.shared.contains(id) || sign * dot(p) > gap)
+            };
+            (beyond(&x, self.a, 1.) && beyond(&y, self.b, -1.))
+                || (beyond(&x, self.a, -1.) && beyond(&y, self.b, 1.))
+        };
+        let mean = |row: &[Vec3]| row.iter().fold(Vec3::ZERO, |m, &p| m + p) / row.len() as f64;
+        if [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            self.na,
+            self.nb,
+            mean(&x) - mean(&y),
+        ]
+        .into_iter()
+        .any(strict)
+        {
+            return true;
+        }
+        for (axis, row) in [(self.na, self.a), (self.nb, self.b)] {
+            if sides(row).any(|(a, b)| strict(axis.cross(self.vertices[b] - self.vertices[a]))) {
+                return true;
+            }
+        }
+        match self.shared.as_slice() {
+            [] if x.len() == 3 && y.len() == 3 => sides(self.a).any(|(a, b)| {
+                sides(self.b).any(|(u, v)| {
+                    strict(
+                        (self.vertices[b] - self.vertices[a])
+                            .cross(self.vertices[v] - self.vertices[u]),
+                    )
+                })
+            }),
+            &[a, b] => strict((self.na + self.nb).cross(self.vertices[b] - self.vertices[a])),
+            &[only] => {
+                let inward = |row: &[usize]| {
+                    let v = row.iter().position(|&i| i == only).unwrap();
+                    let ray = |k: usize| (self.vertices[row[k % row.len()]] - pivot).normalized();
+                    ray(v + 1) + ray(v + row.len() - 1)
+                };
+                if strict(inward(self.a) - inward(self.b)) {
+                    return true;
+                }
+                let rays = |ids: &[usize]| {
+                    ids.iter()
+                        .copied()
+                        .filter(|&v| v != only)
+                        .map(|v| self.vertices[v] - pivot)
+                        .collect::<Vec<_>>()
+                };
+                let first = rays(self.a);
+                let second = rays(self.b);
+                if let Some(prove) = certificate {
+                    return prove(&first, &second, gap).is_some_and(|axis| {
+                        axis.len_sq() <= 1. + 8. * f64::EPSILON
+                            && first.iter().all(|p| p.dot(axis) > gap)
+                            && second.iter().all(|p| p.dot(axis) < -gap)
+                    });
+                }
+                if first.len() != 2 || second.len() != 2 {
+                    return false;
+                }
+                let signed = [first[0], first[1], -second[0], -second[1]].map(|v| v.normalized());
+                (0..4).any(|i| {
+                    let [a, b, c] = [i, i + 1, i + 2].map(|j| signed[j % 4]);
+                    (b - a).cross(c - a).len_sq() > 1e-24
+                        && strict(crate::spatial::closest_pt_on_tri(Vec3::ZERO, a, b, c))
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Require a strict supporting plane for every nearby pair of convex
+/// polygons except at their actual shared labels. Input is an indexed
+/// surface with verified planar faces and their oriented unit normals.
+pub fn certify_contacts(
+    mesh: &crate::mesh::PolyMesh,
+    axes: &[BoundaryPoint],
+    mut work: u64,
+    corner: Option<RayCertificate>,
+) -> Result<(), PanelFault> {
+    use crate::boolean::{OverlapCheck, SELF_INTERSECTION_BUDGET, check_self_intersections};
+    use crate::bvh4::Bvh4;
+    use crate::math::Aabb;
+    if axes.len() != mesh.faces.len()
+        || mesh.faces.is_empty()
+        || axes.iter().any(|a| !a.is_finite())
+    {
+        return Err(PanelFault::Bounds);
+    }
+    let mut boxes = Vec::with_capacity(mesh.faces.len());
+    for face in &mesh.faces {
+        let mut b = Aabb::empty();
+        if face.verts.len() < 3 {
+            return Err(PanelFault::Bounds);
+        }
+        for &id in &face.verts {
+            b.include(*mesh.verts.get(id).ok_or(PanelFault::Bounds)?)
+        }
+        if !b.is_valid() {
+            return Err(PanelFault::Bounds);
+        }
+        boxes.push(b)
+    }
+    if check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) != OverlapCheck::Clear {
+        return Err(PanelFault::Crossing);
+    }
+    let epsilon = mesh.aabb().size().len() * 1e-10;
+    if !epsilon.is_finite() {
+        return Err(PanelFault::Bounds);
+    }
+    let index = Bvh4::build(boxes.len(), |id| boxes[id], |id| boxes[id].center());
+    let mut neighbors = Vec::new();
+    for (i, bounds) in boxes.iter().enumerate() {
+        index.query_aabb(bounds, epsilon, &mut neighbors);
+        for j in neighbors
+            .iter()
+            .map(|&id| id as usize)
+            .filter(|&j| j < i && bounds.overlaps(&boxes[j], epsilon))
+        {
+            let a = &mesh.faces[i].verts;
+            let b = &mesh.faces[j].verts;
+            let total = (a.len() + b.len()) as u64;
+            work = work
+                .checked_sub(total.checked_mul(total).ok_or(PanelFault::PairBudget)?)
+                .ok_or(PanelFault::PairBudget)?;
+            let shared: Vec<_> = a.iter().filter(|v| b.contains(v)).copied().collect();
+            if shared.len() > 2 {
+                return Err(PanelFault::Duplicate);
+            }
+            let pair = SupportPair {
+                a,
+                b,
+                vertices: &mesh.verts,
+                na: axes[i],
+                nb: axes[j],
+                shared,
+            };
+            if !pair.disjoint(corner) {
+                return Err(PanelFault::Pair {
+                    first: i,
+                    second: j,
+                    common: pair.shared.len(),
+                });
+            }
+        }
     }
     Ok(())
 }

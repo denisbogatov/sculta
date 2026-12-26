@@ -25,10 +25,11 @@ pub enum Padding {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum ChartFilter {
     FaceIds(Vec<u64>),
     Role(String),
+    Domain { role: String, slot: u32 },
 }
 
 pub struct PixelPlacement<'a> {
@@ -179,6 +180,12 @@ pub enum DensityGoal<'a> {
     UniformScale(f64),
 }
 
+pub struct DensityEdit {
+    pub coordinates: Vec<[f32; 2]>,
+    pub measurement: Atlas,
+    pub margin_preserved: Option<bool>,
+}
+
 fn enclose(rect: &mut Rect, [x, y]: [f32; 2]) {
     for (axis, value) in [f64::from(x), f64::from(y)].into_iter().enumerate() {
         rect.0[axis] = value.min(rect.0[axis]);
@@ -318,9 +325,35 @@ impl Atlas {
         pixels: u32,
         goal: DensityGoal<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
-        let output = Self::scaled_coordinates(mesh, data, seams, pixels, goal)?;
-        verify_indexed_borders(mesh, data, &output.0)?;
-        Ok(output)
+        let edit = Self::normalize_with_margin(mesh, data, seams, pixels, goal, None)?;
+        Ok((edit.coordinates, edit.measurement))
+    }
+
+    /// Certify a previous packing only for the full selection in mesh order.
+    pub fn normalize_with_margin(
+        mesh: &PolyMesh,
+        data: &[[f32; 2]],
+        seams: &[bool],
+        pixels: u32,
+        goal: DensityGoal<'_>,
+        margin: Option<f64>,
+    ) -> Result<DensityEdit, String> {
+        if let Some(value) = margin {
+            if !(0.0..=0.1).contains(&value)
+                || !matches!(goal, DensityGoal::Charts { faces, .. }
+                    if faces.iter().copied().eq(0..mesh.faces.len()))
+            {
+                return Err("check the packed margin on every face in order".into());
+            }
+        }
+        let (coordinates, measurement, input) =
+            Self::scaled_coordinates(mesh, data, seams, pixels, goal)?;
+        verify_indexed_borders(mesh, data, &coordinates)?;
+        Ok(DensityEdit {
+            margin_preserved: margin.map(|value| input.preserves_margin(&measurement, value)),
+            coordinates,
+            measurement,
+        })
     }
 
     fn scaled_coordinates(
@@ -329,7 +362,7 @@ impl Atlas {
         seams: &[bool],
         pixels: u32,
         goal: DensityGoal<'_>,
-    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+    ) -> Result<(Vec<[f32; 2]>, Self, Self), String> {
         use DensityGoal::*;
         let input = Self::analyze(mesh, data, seams, pixels)?;
         let enabled = match goal {
@@ -392,7 +425,7 @@ impl Atlas {
         {
             return Err("UV area was not conserved".into());
         }
-        Ok((result, measured))
+        Ok((result, measured, input))
     }
 
     pub fn sample_address(
@@ -764,20 +797,27 @@ impl Atlas {
             domains,
             mirrors,
         } = placement;
+        let by_role = |name: String, slot: Option<u32>| -> Result<Vec<usize>, String> {
+            let labels = domains
+                .filter(|r| r.len() == keys.len() && !name.is_empty())
+                .ok_or("missing polygon roles")?;
+            let ids: Vec<_> = keys
+                .iter()
+                .zip(labels)
+                .filter_map(|(&k, (r, s))| {
+                    (*r == name && slot.is_none_or(|id| id == *s)).then_some(k)
+                })
+                .collect();
+            if ids.is_empty() {
+                return Err("no faces in requested packing domain".into());
+            }
+            Ok(self.chart_selection(keys, &ids)?.0)
+        };
         let mut charts = match filter {
             None => (0..self.groups.len()).collect(),
             Some(ChartFilter::FaceIds(ids)) => self.chart_selection(keys, &ids)?.0,
-            Some(ChartFilter::Role(name)) => {
-                let labels = domains
-                    .filter(|r| r.len() == keys.len() && !name.is_empty())
-                    .ok_or("missing polygon roles")?;
-                let ids: Vec<_> = keys
-                    .iter()
-                    .zip(labels)
-                    .filter_map(|(&k, (r, _))| (*r == name).then_some(k))
-                    .collect();
-                self.chart_selection(keys, &ids)?.0
-            }
+            Some(ChartFilter::Role(name)) => by_role(name, None)?,
+            Some(ChartFilter::Domain { role, slot }) => by_role(role, Some(slot))?,
         };
         // A declared stack keeps its existing corner correspondence. Never
         // infer sharing from equal bounding boxes or material labels.
@@ -965,6 +1005,37 @@ pub enum BoundaryQuery {
     NearestEdge(Proximity),
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShellQuery {
+    ShellOf(u64),
+    FaceAt([f64; 2]),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum SurfaceQuery {
+    Boundary(BoundaryQuery),
+    Shell(ShellQuery),
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum SurfaceHit {
+    Boundary(BoundaryHit),
+    Shell(ShellHit),
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellHit {
+    pub face_id: u64,
+    pub point_ids: Vec<u64>,
+    pub coordinates: Vec<[f64; 2]>,
+    pub shell_face_ids: Vec<u64>,
+    pub shell_bounds: Rect,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoundaryHit {
@@ -982,6 +1053,85 @@ pub struct BoundaryHit {
 }
 
 impl Atlas {
+    /// Face selection uses authoring loops. An internal render diagonal is
+    /// part of the face interior, while a shared edge needs a directed pick.
+    pub fn pick_surface(
+        &self,
+        uv: &[[f32; 2]],
+        keys: &[u64],
+        chosen: &[usize],
+        facets: &[Facet],
+        query: SurfaceQuery,
+    ) -> Result<SurfaceHit, String> {
+        let query = match query {
+            SurfaceQuery::Boundary(target) => {
+                return self
+                    .pick_boundary(uv, keys, chosen, facets, self.resolution, target)
+                    .map(SurfaceHit::Boundary);
+            }
+            SurfaceQuery::Shell(target) => target,
+        };
+        if self.rings.last().map(|r| r.end) != Some(uv.len())
+            || self.labels.len() != keys.len()
+            || chosen.len() != facets.len()
+        {
+            return Err("invalid UV face selection".into());
+        }
+        let mut hit = None;
+        for (&i, face) in chosen.iter().zip(facets) {
+            if keys.get(i) != Some(&face.polygon) || self.rings[i].len() != face.vertices.len() {
+                return Err("stale UV face selection".into());
+            }
+            let ring = &uv[self.rings[i].clone()];
+            match query {
+                ShellQuery::ShellOf(id) if id != face.polygon => continue,
+                ShellQuery::ShellOf(_) => {}
+                ShellQuery::FaceAt([u, v]) => {
+                    if !u.is_finite() || !v.is_finite() {
+                        return Err("invalid UV position".into());
+                    }
+                    let outline: Vec<_> = ring
+                        .iter()
+                        .map(|&[x, y]| (f64::from(x), f64::from(y)))
+                        .collect();
+                    let tolerance = 1e-8 / f64::from(self.resolution);
+                    if outline
+                        .iter()
+                        .zip(outline.iter().cycle().skip(1))
+                        .any(|(&a, &b)| {
+                            crate::curves::seg_dist2_2d((u, v), a, b) <= tolerance * tolerance
+                        })
+                    {
+                        return Err(format!(
+                            "pick a directed edge or corner on face {}",
+                            face.polygon
+                        ));
+                    }
+                    if !crate::sketch2d::point_in_loop_2d((u, v), &outline) {
+                        continue;
+                    }
+                    if face.folded || face.degenerate {
+                        return Err(format!("invalid UV interior on face {}", face.polygon));
+                    }
+                }
+            }
+            if hit.replace((i, face, ring)).is_some() {
+                return Err(
+                    "ambiguous UV face, restrict the selection or specify a face ID".into(),
+                );
+            }
+        }
+        let (i, face, ring) = hit.ok_or("no UV face in selection")?;
+        let chart = self.labels[i];
+        Ok(SurfaceHit::Shell(ShellHit {
+            face_id: face.polygon,
+            point_ids: face.vertices.clone(),
+            coordinates: ring.iter().map(|p| p.map(f64::from)).collect(),
+            shell_face_ids: self.groups[chart].iter().map(|&j| keys[j]).collect(),
+            shell_bounds: self.boxes[chart],
+        }))
+    }
+
     /// Resolve within a complete, explicitly scoped face selection. Coincident
     /// UVs never select an arbitrary side by traversal order.
     pub fn pick_boundary(
@@ -2804,7 +2954,8 @@ pub fn layout_quads(
     }
     // Independent projections may temporarily coincide before placement.
     // Physical separation is verified on the first stored layout below.
-    let (even, atlas) = Atlas::scaled_coordinates(mesh, &uv, &seams, 1, DensityGoal::ConserveArea)?;
+    let (even, atlas, _) =
+        Atlas::scaled_coordinates(mesh, &uv, &seams, 1, DensityGoal::ConserveArea)?;
     let charts = atlas.selected_charts(selection)?;
     let packed = atlas.fit(
         mesh,

@@ -219,6 +219,43 @@ pub fn box_frame(input: &PolyMesh, width: f64, op_id: u32) -> Result<BoxGrid, St
     Ok(BoxGrid { mesh, source_faces })
 }
 
+impl BoxGrid {
+    /// Resolve each rail corner to the inset endpoint on its own source panel.
+    /// Check the paired inner and outer ridges before returning any donors.
+    pub fn frame_corner_origins(&self, source: &PolyMesh) -> Result<Vec<[usize; 4]>, String> {
+        box_panels(source)?;
+        let inner = source.faces.iter().map(|f| f.verts.len()).sum::<usize>();
+        let outer = inner + source.verts.len();
+        if self.mesh.verts.len() != outer + source.verts.len()
+            || self.mesh.faces.len() != 2 * inner
+            || self.source_faces.len() != self.mesh.faces.len()
+        {
+            return Err("invalid box frame dimensions".into());
+        }
+        let mut rows = Vec::with_capacity(self.mesh.faces.len());
+        for (edge, strips) in self.mesh.faces.chunks_exact(2).enumerate() {
+            let donor = edge / 4;
+            let panel = &source.faces[donor].verts;
+            for (side, strip) in strips.iter().enumerate() {
+                let [a, b, c, d] = strip.verts.as_slice() else {
+                    return Err("expected a quadrilateral rail".into());
+                };
+                let (a, b) = (*a, *b);
+                let ridge = if side == 0 { inner } else { outer };
+                let forward = if side == 0 { (a, b) } else { (b, a) };
+                if self.source_faces[rows.len()] != donor || a / 4 != donor || b / 4 != donor
+                    || forward.0 != edge || forward.1 % 4 != (edge + 1) % 4
+                    || *c != ridge + panel[b % 4] || *d != ridge + panel[a % 4]
+                {
+                    return Err("inconsistent directed rail ancestry".into());
+                }
+                rows.push([a, b, b, a]);
+            }
+        }
+        Ok(rows)
+    }
+}
+
 /// Return (scale, translation) for one volume-preserving implicit smoothing
 /// step on all eight corners of an axis-aligned box. Apply scale first.
 /// The operation is independent of units and preserves the vertex centroid.
@@ -444,6 +481,25 @@ pub struct OpenBoxShell {
     pub rim: Vec<usize>,
 }
 
+/// Select the surviving walls before an inward offset. Opposing linings
+/// must leave positive space along every axis, including the opening.
+pub fn open_box_walls(
+    source: &PolyMesh,
+    axis: usize,
+    thickness: f64,
+) -> Result<Vec<usize>, String> {
+    let planes = box_panels(source)?;
+    let spans = source.aabb().size().to_array();
+    if axis >= 3 || !thickness.is_finite() || thickness <= 0.
+        || spans.iter().any(|&span| span <= 2. * thickness)
+    {
+        return Err("expected an open box with room for an even inset".into());
+    }
+    Ok(planes.into_iter().enumerate()
+        .filter_map(|(i, plane)| (plane != (axis, 1)).then_some(i))
+        .collect())
+}
+
 /// Check the stored surface independently of the offset solver. Each wall,
 /// lining and rim is either one directed quad or two triangles on one diagonal.
 pub fn open_box_shell(
@@ -453,13 +509,11 @@ pub fn open_box_shell(
     axis: usize,
     thickness: f64,
 ) -> Result<OpenBoxShell, String> {
-    let planes = box_panels(source)?;
+    let walls = open_box_walls(source, axis, thickness)?;
     let bounds = source.aabb();
     let low = bounds.min.to_array();
     let high = bounds.max.to_array();
-    if axis >= 3 || !thickness.is_finite() || thickness <= 0.
-        || (0..3).any(|k| high[k] - low[k] <= 2. * thickness)
-        || stored.verts.len() != 16 || !matches!(stored.faces.len(), 14 | 28)
+    if stored.verts.len() != 16 || !matches!(stored.faces.len(), 14 | 28)
     {
         return Err("expected an open box with room for an even inset".into());
     }
@@ -495,11 +549,8 @@ pub fn open_box_shell(
         }
         stations.push(id);
     }
-    let mut walls = Vec::new();
     let mut panels = Vec::new();
-    for (i, plane) in planes.into_iter().enumerate() {
-        if plane == (axis, 1) { continue; }
-        walls.push(i);
+    for &i in &walls {
         let ring: [usize; 4] = source.faces[i].verts.as_slice().try_into().unwrap();
         panels.push((ring, i, false));
         let mut lining = ring.map(|v| v + 8);
