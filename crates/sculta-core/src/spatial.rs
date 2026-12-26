@@ -1952,6 +1952,127 @@ pub fn placed_corners(
     Ok((placed, ids))
 }
 
+/// Comparison of two ordered point arrays and their directed polygon loops.
+/// This is a geometric summary, not proof of persistent vertex identity.
+pub struct SurfaceDelta {
+    pub same_layout: bool,
+    pub unchanged: bool,
+    pub translated: bool,
+    pub shift: Vec3,
+    pub resize: Vec3,
+}
+
+/// Compare directed boundaries at grid precision when a source reorders
+/// faces, vertex labels or starting corners. Keep duplicate faces distinct.
+///
+/// ```
+/// use sculta_core::{PolyMesh, spatial::surface_delta, math::Vec3};
+/// let mut m=PolyMesh::new();
+/// m.verts=vec![Vec3::ZERO,Vec3::X,Vec3::Y];
+/// m.add_face(vec![0,1,2],0,None);
+/// let mut n=m.clone();
+/// n.faces[0].verts.rotate_left(1);
+/// assert!(surface_delta(&m,&n,1e6,1.1e-6,1e-6).unwrap().unchanged);
+/// n.faces[0].verts.reverse();
+/// assert!(!surface_delta(&m,&n,1e6,1.1e-6,1e-6).unwrap().unchanged);
+/// ```
+pub fn surface_delta(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    scale: f64,
+    stored: f64,
+    tolerance: f64,
+) -> Result<SurfaceDelta, String> {
+    if ![scale, tolerance].iter().all(|v| v.is_finite() && *v > 0.)
+        || !stored.is_finite()
+        || stored < 0.
+    {
+        return Err("invalid comparison thresholds".into());
+    }
+    let measure = |mesh: &PolyMesh| -> Result<Envelope, String> {
+        if mesh.faces.is_empty() {
+            return Err("expected polygon boundaries".into());
+        }
+        if mesh
+            .faces
+            .iter()
+            .any(|f| f.verts.len() < 3 || f.verts.iter().any(|&v| v >= mesh.verts.len()))
+        {
+            return Err("invalid polygon reference".into());
+        }
+        Envelope::measure(mesh.verts.iter().copied())
+    };
+    let p = measure(a)?;
+    let q = measure(b)?;
+    let shift = q.center - p.center;
+    let resize = q.size - p.size;
+    if !shift.is_finite() || !resize.is_finite() {
+        return Err("delta overflow".into());
+    }
+    let same_layout = a.verts.len() == b.verts.len()
+        && a.faces
+            .iter()
+            .map(|f| &f.verts)
+            .eq(b.faces.iter().map(|f| &f.verts));
+    let residual = |offset: Vec3| {
+        a.verts
+            .iter()
+            .zip(&b.verts)
+            .flat_map(|(&p, &q)| (q - p - offset).to_array())
+            .map(f64::abs)
+            .fold(0., f64::max)
+    };
+    let boundaries = |mesh: &PolyMesh| -> Result<Vec<Vec<_>>, String> {
+        let keys = mesh
+            .verts
+            .iter()
+            .map(|&v| grid_cell(v, scale).map(crate::import::exact_position_key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = Vec::with_capacity(mesh.faces.len());
+        for f in &mesh.faces {
+            let mut row = f.verts.iter().map(|&i| keys[i]).collect::<Vec<_>>();
+            // Several corners can fall in the same grid cell.
+            let n = row.len();
+            let (mut left, mut right, mut offset) = (0, 1, 0);
+            while left < n && right < n && offset < n {
+                let x = row[(left + offset) % n];
+                let y = row[(right + offset) % n];
+                if x == y {
+                    offset += 1;
+                    continue;
+                }
+                let (skip, other) = if x > y {
+                    (&mut left, right)
+                } else {
+                    (&mut right, left)
+                };
+                *skip += offset + 1;
+                if *skip == other {
+                    *skip += 1;
+                }
+                offset = 0;
+            }
+            row.rotate_left(left.min(right));
+            rows.push(row);
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    };
+    let unchanged = (same_layout && residual(Vec3::ZERO) <= stored)
+        || (a.faces.len() == b.faces.len() && boundaries(a)? == boundaries(b)?);
+    let translated = !unchanged
+        && same_layout
+        && shift.to_array().iter().any(|x| x.abs() > tolerance)
+        && residual(shift) < tolerance;
+    Ok(SurfaceDelta {
+        same_layout,
+        unchanged,
+        translated,
+        shift,
+        resize,
+    })
+}
+
 /// Reflect an ordered set without changing its indexing.
 pub fn reflected_points(points: &[Vec3], axis: usize, plane: f64) -> Result<Vec<Vec3>, String> {
     if axis >= 3 || !plane.is_finite() {
