@@ -1405,6 +1405,169 @@ pub fn box_gap(a: Aabb, b: Aabb) -> Result<[f64; 2], String> {
     }
 }
 
+/// Symmetry inferred from at least two labelled pairs. The geometry is a
+/// hint for inspection, never a constraint on unpaired objects.
+pub struct PairedCenters {
+    pub axis: usize,
+    pub plane: f64,
+    pub same_side: Vec<bool>,
+    pub missing: Vec<Option<[f64; 3]>>,
+}
+
+fn strongest_component(values: [f64; 3]) -> usize {
+    (1..3).fold(0, |best, k| if values[k].abs() > values[best].abs() { k } else { best })
+}
+
+impl PairedCenters {
+    pub fn inspect(
+        pairs: &[[[f64; 3]; 2]],
+        singles: &[[f64; 3]],
+    ) -> Result<Option<Self>, String> {
+        if pairs.len() < 2 || pairs.iter().flatten().chain(singles).flatten().any(|x| !x.is_finite()) {
+            return Err("expected finite centers and at least two pairs".into());
+        }
+        let median = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            let n = values.len();
+            (values[(n - 1) / 2] + values[n / 2]) * 0.5
+        };
+        let axis = strongest_component(std::array::from_fn(|k| {
+            median(pairs.iter().map(|[a, b]| a[k] - b[k]).collect())
+        }));
+        let plane = median(pairs.iter().map(|[a, b]| (a[axis] + b[axis]) * 0.5).collect());
+        let spacing = median(pairs.iter().map(|[a, b]| (a[axis] - b[axis]).abs()).collect());
+        if !plane.is_finite() || !spacing.is_finite() { return Err("pair spacing overflow".into()); }
+        if spacing < 1e-3 { return Ok(None); }
+        let same_side = pairs.iter().map(|[a, b]| {
+            (a[axis] - plane) * (b[axis] - plane) >= 0.
+                && (a[axis] - b[axis]).abs() < spacing * 0.25
+        }).collect();
+        let missing = singles.iter().map(|&p| {
+            if (p[axis] - plane).abs() <= 0.2 * spacing { return None; }
+            let mut other = p;
+            other[axis] = 2. * plane - p[axis];
+            Some(other)
+        }).collect();
+        Ok(Some(Self { axis, plane, same_side, missing }))
+    }
+}
+
+/// A view direction, crop and stable location bucket in assembly units.
+pub struct InspectionFrame {
+    pub center: [f64; 3],
+    pub direction: (usize, bool),
+    pub span: f64,
+    pub bucket: [f64; 3],
+}
+
+impl Envelope {
+    pub fn inspection_frame(&self, points: &[[f64; 3]]) -> Result<InspectionFrame, String> {
+        let local = Envelope::measure(points.iter().copied().map(Vec3::from_array))?;
+        let span = self.longest.max(1e-5);
+        let delta = (local.center - self.center).to_array();
+        let direction = std::array::from_fn(|k| delta[k] / self.size.to_array()[k].max(1.));
+        let axis = strongest_component(direction);
+        let center = local.center.to_array();
+        Ok(InspectionFrame {
+            center,
+            direction: (axis, direction[axis] > 0.),
+            span: (local.longest * 1.45).max(span * 0.08).max(0.1),
+            bucket: center.map(|x| (x / (0.03 * span)).round_ties_even()),
+        })
+    }
+
+    pub fn mount_gap(&self, child: [[f64; 3]; 2], parent: [[f64; 3]; 2]) -> Result<Option<f64>, String> {
+        let a = Envelope::measure(child.map(Vec3::from_array))?;
+        let b = Envelope::measure(parent.map(Vec3::from_array))?;
+        let gap = box_gap(a.bounds, b.bounds)?[1];
+        Ok((gap > (0.01 * self.longest.max(1e-5)).max(0.2 * a.size.len())).then_some(gap))
+    }
+}
+
+/// Stored positions in millimetres and exact one-micron cells used to
+/// compare part boundaries independently of mesh-local vertex numbers.
+pub struct SurfaceCells {
+    pub mm: Vec<[f64; 3]>,
+    pub cells: Vec<[i64; 3]>,
+    pub starts: Vec<usize>,
+    pub bounds: [[f64; 3]; 2],
+}
+
+impl SurfaceCells {
+    pub fn measure(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Self, String> {
+        let mut mm = Vec::with_capacity(points.len());
+        let mut cells = Vec::with_capacity(points.len());
+        for &p in points {
+            let at = p * 1000.;
+            let cell = grid_cell(at, 1000.)?.to_array();
+            if cell.iter().any(|&v| v < i64::MIN as f64 || v >= -(i64::MIN as f64)) {
+                return Err("surface coordinate exceeds micron grid".into());
+            }
+            mm.push(at.to_array());
+            cells.push(cell.map(|v| v as i64));
+        }
+        let bounds = point_bounds(mm.iter().copied().map(Vec3::from_array))?;
+        let mut starts = Vec::with_capacity(faces.len());
+        for ring in faces {
+            if ring.len() < 3 || ring.iter().any(|&id| id >= cells.len()) {
+                return Err("invalid surface ring".into());
+            }
+            // The first minimum determines the origin. Do not reverse a
+            // contact face or change the tie rule for rounded corners.
+            starts.push((0..ring.len()).min_by_key(|&i| cells[ring[i]]).ok_or("empty ring")?);
+        }
+        Ok(Self { mm, cells, starts, bounds: [bounds.min.to_array(), bounds.max.to_array()] })
+    }
+
+    /// Keep repeated face corners in the fit. Unlike opposite contact faces,
+    /// a shared patch must have three independent centered directions.
+    pub fn shared_bounds(cells: &[[i64; 3]]) -> Result<Option<[[f64; 3]; 2]>, String> {
+        if cells.len() < 4 { return Ok(None); }
+        let mut rows: Vec<_> = cells.iter().map(|p| p.map(|x| x as f64 / 1000.)).collect();
+        let bounds = point_bounds(rows.iter().copied().map(Vec3::from_array))?;
+        let center = centroid(&rows);
+        for p in &mut rows { *p = (Vec3::from_array(*p) - center).to_array(); }
+        let (_, lengths) = orthogonal_columns(&mut rows)?;
+        Ok(lengths.iter().all(|&x| x > 0.01).then_some([bounds.min.to_array(), bounds.max.to_array()]))
+    }
+}
+
+pub struct Terminal {
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub radius: f64,
+    pub sectors: usize,
+    pub size: Vec3,
+}
+
+impl Envelope {
+    /// Distinguish parallel mouths at one end of the assembly from a pair
+    /// on similarly sized supports. Part names and system policy stay outside.
+    pub fn terminal_alignment(&self, pair: &[Terminal; 2]) -> Result<Option<(usize, bool, bool)>, String> {
+        let [a, b] = pair;
+        if pair.iter().any(|t| !t.center.is_finite() || !t.normal.is_finite() || !t.size.is_finite()
+            || !t.radius.is_finite() || t.radius <= 0. || t.sectors < 6)
+        {
+            return Err("invalid terminal measurements".into());
+        }
+        let big = a.radius.max(b.radius);
+        let small = a.radius.min(b.radius);
+        if a.normal.dot(b.normal) < 0.94 || big > 2. * small { return Ok(None); }
+        let span = self.longest.max(1e-5);
+        let axis = strongest_component(a.normal.to_array());
+        let positive = a.normal.to_array()[axis] > 0.;
+        let end = if positive { self.bounds.max } else { self.bounds.min }.to_array()[axis];
+        let host = |t: &Terminal| t.size.to_array().iter().any(|&v| v > 0.55 * span);
+        if pair.iter().any(|t| (t.center.to_array()[axis] - end).abs() > 0.12 * span)
+            || (a.center - b.center).dot(a.normal).abs() > (3. * big).max(0.04 * span)
+            || host(a) == host(b)
+        {
+            return Ok(None);
+        }
+        Ok(Some((axis, positive, big / small > 1.16 || a.sectors != b.sectors)))
+    }
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -6279,6 +6442,408 @@ impl QuadSupport {
     }
 }
 
+/// Ordered component statistics. Do not recover the total by multiplying a
+/// rounded mean; both are independently consumed by downstream measurements.
+pub struct SampleStatistics {
+    pub envelope: Envelope,
+    pub total: Vec3,
+    pub mean: Vec3,
+}
+impl SampleStatistics {
+    pub fn measure(samples: &[[f64; 3]]) -> Result<Self, String> {
+        let mut total = Vec3::ZERO;
+        let envelope = Envelope::measure(samples.iter().map(|&p| {
+            let v = Vec3::from_array(p);
+            total += v;
+            v
+        }))?;
+        if samples.is_empty() || !total.is_finite() {
+            return Err("undefined component sum".into());
+        }
+        Ok(Self {
+            envelope,
+            total,
+            mean: total / samples.len() as f64,
+        })
+    }
+}
+
+/// Projected polygon areas and directed normal angles, using a local
+/// origin to retain precision on distant meshes.
+pub struct RingMeasure {
+    vector: Vec3,
+    pub area: f64,
+}
+impl RingMeasure {
+    pub fn read(ring: &[[f64; 3]]) -> Result<Self, String> {
+        let vector = Vec3::from_array(crate::boundary::polygon_vector(ring.iter().copied(), true));
+        let area = vector.len() / 2.;
+        if ring.len() < 3 || !area.is_finite() {
+            return Err("invalid area witness".into());
+        }
+        Ok(Self { vector, area })
+    }
+    pub fn angle(&self, other: &Self) -> Result<Option<f64>, String> {
+        let product = self.vector.len() * other.vector.len();
+        if product == 0. {
+            return Ok(None);
+        }
+        let cosine = self.vector.dot(other.vector) / product;
+        if !cosine.is_finite() {
+            return Err("invalid angle witness".into());
+        }
+        Ok(Some(cosine.clamp(-1., 1.).acos()))
+    }
+}
+
+impl Envelope {
+    /// Clip a cubic window to fractional coordinates. A flat axis has no
+    /// location within the interval, so it retains the entire unit range.
+    pub fn clipped_window(&self, center: Vec3, span: f64) -> Result<Aabb, String> {
+        if !span.is_finite() || span < 0. || !center.is_finite() {
+            return Err("invalid section window".into());
+        }
+        let half = Vec3::from_array([span / 2.; 3]);
+        let origin = self.bounds.min;
+        let size = self.size.to_array();
+        let project = |p: Vec3, flat: f64| -> Result<Vec3, String> {
+            if !p.is_finite() {
+                return Err("invalid window endpoint".into());
+            }
+            let delta = (p - origin).to_array();
+            Ok(Vec3::from_array(std::array::from_fn(|i| {
+                if size[i] > 0. {
+                    (delta[i] / size[i]).clamp(0., 1.)
+                } else {
+                    flat
+                }
+            })))
+        };
+        Ok(Aabb {
+            min: project(center - half, 0.)?,
+            max: project(center + half, 1.)?,
+        })
+    }
+}
+
+/// Characterize an ordered selection using the summed oriented area
+/// vector, or the first shortest extent with an oblique offset for a cloud.
+pub struct SelectionFrame {
+    pub center: Vec3,
+    pub diagonal: f64,
+    pub direction: Vec3,
+}
+impl SelectionFrame {
+    pub fn measure(
+        points: &[[f64; 3]],
+        sizes: &[u32],
+        oblique: Vec3,
+        floor: f64,
+    ) -> Result<Self, String> {
+        if !oblique.is_finite() || !floor.is_finite() || floor < 0. {
+            return Err("invalid selection limits".into());
+        }
+        let bounds = Envelope::measure(points.iter().copied().map(Vec3::from_array))?;
+        let diagonal = bounds.size.len();
+        if !diagonal.is_finite() {
+            return Err("selection too large".into());
+        }
+        let direction = if sizes.is_empty() {
+            let axis = bounds
+                .size
+                .to_array()
+                .iter()
+                .position(|&s| s == bounds.shortest)
+                .ok_or("missing extent")?;
+            oblique + [Vec3::X, Vec3::Y, Vec3::Z][axis]
+        } else {
+            let mut sum = Vec3::ZERO;
+            let mut tail = points;
+            for &n in sizes {
+                let (ring, next) = tail
+                    .split_at_checked(n as usize)
+                    .ok_or("missing selection corners")?;
+                sum += RingMeasure::read(ring)?.vector;
+                tail = next;
+            }
+            if !tail.is_empty() || !sum.len().is_finite() {
+                return Err("invalid selection loops".into());
+            }
+            if sum.len() <= floor { Vec3::ZERO } else { sum }
+        };
+        Ok(Self {
+            center: bounds.center,
+            diagonal,
+            direction,
+        })
+    }
+}
+
+/// Limits expressed in model units and fractions of the reference extent.
+pub struct InsetLimits {
+    pub min_extent: f64,
+    pub min_edge: f64,
+    pub width_fraction: f64,
+    pub max_travel_fraction: f64,
+    pub min_travel: f64,
+    pub min_ratio: f64,
+    pub max_ratio: f64,
+}
+impl QuadDisplacement {
+    /// Return width ratio, signed depth ratio and signed travel in model units.
+    pub fn inset(&self, extent: f64, limits: &InsetLimits) -> Result<Option<[f64; 3]>, String> {
+        let l = limits;
+        if [
+            extent,
+            self.min_edge,
+            l.min_extent,
+            l.min_edge,
+            l.width_fraction,
+            l.max_travel_fraction,
+            l.min_travel,
+            l.min_ratio,
+            l.max_ratio,
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x < 0.)
+            || !self.median.is_finite()
+            || l.min_ratio > l.max_ratio
+        {
+            return Err("invalid inset limits".into());
+        }
+        if extent == 0. || extent < l.min_extent || self.min_edge < l.min_edge {
+            return Ok(None);
+        }
+        let width = self.min_edge * l.width_fraction;
+        let ratio = width / extent;
+        let maximum = width.min(extent * l.max_travel_fraction);
+        let travel = self.median.clamp(-maximum, maximum);
+        if ratio < l.min_ratio || travel.abs() < l.min_travel {
+            return Ok(None);
+        }
+        Ok(Some([ratio.min(l.max_ratio), travel / extent, travel]))
+    }
+}
+
+/// Reconstruct a relative move before decimal storage. Preserve subtraction
+/// and addition separately so half-step cases agree with recorded moves.
+pub fn stored_offsets(
+    before: &[Vec3],
+    after: &[Vec3],
+    decimals: usize,
+    tolerance: f64,
+) -> Result<Vec<Vec3>, String> {
+    let delta = ordered_offsets(before, after)?;
+    before
+        .iter()
+        .zip(delta)
+        .map(|(&p, d)| crate::quad_ring::stored_displacement(p, p + d, decimals, tolerance))
+        .collect()
+}
+
+/// Rigid panel placement. World-space sample origins include translation,
+/// while directions use only the orthonormal basis supplied by the caller.
+pub struct QuadPlacement {
+    pub rotation: [[f64; 3]; 3],
+    pub translation: Vec3,
+}
+
+impl QuadPlacement {
+    pub fn local_direction(&self, direction: Vec3) -> Vec3 {
+        direction.mul_mat3(&std::array::from_fn(|i| self.rotation.map(|row| row[i])))
+    }
+    pub fn local_point(&self, point: Vec3) -> Vec3 {
+        self.local_direction(point - self.translation)
+    }
+    pub fn local_bounds(&self, points: &[[f64; 3]]) -> Result<Aabb, String> {
+        Ok(Envelope::measure(
+            points
+                .iter()
+                .map(|&p| self.local_point(Vec3::from_array(p))),
+        )?
+        .bounds)
+    }
+}
+
+/// Linear dimensions are in model units. All ratios use the original
+/// mesh extents or the minimum edge length of the chosen patch.
+pub struct LiftLimits {
+    pub max_travel: f64,
+    pub edge_fraction: f64,
+    pub extent_fraction: f64,
+    pub min_travel: f64,
+    pub min_width_ratio: f64,
+    pub max_width_ratio: f64,
+    pub width_fraction: f64,
+    pub default_fraction: f64,
+    pub minimum_fraction: f64,
+}
+
+pub struct LiftRange {
+    pub maximum: f64,
+    pub default: f64,
+    pub width_ratio: f64,
+    extent: f64,
+    normal: Vec3,
+}
+
+impl LiftRange {
+    pub fn displacement(&self, depth: f64) -> Result<(Vec3, f64), String> {
+        let movement = self.normal * depth;
+        let ratio = depth / self.extent;
+        if !movement.is_finite() || !ratio.is_finite() {
+            return Err("invalid lift displacement".into());
+        }
+        Ok((movement, ratio))
+    }
+}
+
+pub struct SurfaceExposure {
+    pub center: Vec3,
+    pub rays: Vec<(Vec3, Vec3)>,
+}
+
+impl QuadSupport {
+    /// Bound a target search by a fraction of the full diagonal, with
+    /// absolute slack for small models.
+    pub fn in_reach(&self, bounds: &Envelope, ratio: f64, minimum: f64) -> bool {
+        self.score <= (bounds.size.len() * ratio).max(minimum)
+    }
+    /// Return offset ray origins only for directions with sufficient
+    /// absolute projection onto the transformed surface normal.
+    pub fn exposure(
+        &self,
+        placement: &QuadPlacement,
+        directions: &[Vec3],
+        projection: f64,
+        clearance: f64,
+    ) -> Result<SurfaceExposure, String> {
+        if !(0.0..=1.0).contains(&projection) || !clearance.is_finite() || clearance < 0. {
+            return Err("invalid ray tolerances".into());
+        }
+        let center = self.center.mul_mat3(&placement.rotation) + placement.translation;
+        let normal = self.normal.mul_mat3(&placement.rotation);
+        if !center.is_finite() || !normal.is_finite() {
+            return Err("invalid world transform".into());
+        }
+        let mut rays = Vec::new();
+        for &d in directions {
+            let origin = center + d * clearance;
+            if !origin.is_finite() {
+                return Err("invalid ray direction".into());
+            }
+            if normal.dot(d).abs() > projection {
+                rays.push((origin, d));
+            }
+        }
+        Ok(SurfaceExposure { center, rays })
+    }
+    /// The projected target controls the sign. Use a positive default only
+    /// when the caller supplied no target.
+    pub fn lift_range(
+        &self,
+        bounds: &Envelope,
+        target: Option<Vec3>,
+        limits: &LiftLimits,
+    ) -> Result<Option<LiftRange>, String> {
+        let l = limits;
+        if [
+            l.max_travel,
+            l.edge_fraction,
+            l.extent_fraction,
+            l.min_travel,
+            l.min_width_ratio,
+            l.max_width_ratio,
+            l.width_fraction,
+            l.default_fraction,
+            l.minimum_fraction,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.)
+            || l.minimum_fraction > 1.
+            || l.min_width_ratio > l.max_width_ratio
+        {
+            return Err("invalid lift limits".into());
+        }
+        let extent = bounds.shortest;
+        let width = l.width_fraction * self.width;
+        let maximum = l
+            .max_travel
+            .min(self.width * l.edge_fraction)
+            .min(extent * l.extent_fraction);
+        if extent <= 0. || maximum < l.min_travel || width < extent * l.min_width_ratio {
+            return Ok(None);
+        }
+        let gap = target.map_or((maximum * l.default_fraction).max(l.min_travel), |p| {
+            (p - self.center).dot(self.normal)
+        });
+        if !gap.is_finite() {
+            return Err("invalid projected depth".into());
+        }
+        let default = gap
+            .abs()
+            .clamp(maximum * l.minimum_fraction, maximum)
+            .copysign(gap);
+        Ok(Some(LiftRange {
+            maximum,
+            default,
+            width_ratio: (width / extent).min(l.max_width_ratio),
+            extent,
+            normal: self.normal,
+        }))
+    }
+}
+
+/// An unoriented line segment represented by its midpoint and the
+/// supplied direction. Keep the original direction magnitude so rounded
+/// source observations remain on the same side of a strict cutoff.
+pub struct EdgeHint {
+    pub midpoint: Vec3,
+    pub direction: Vec3,
+}
+impl EdgeHint {
+    /// Test both angular support and separation within a reference box.
+    /// A zero-length diagonal never qualifies, even for coincident centres.
+    pub fn nearby(
+        &self,
+        other: &Self,
+        limits: [Vec3; 2],
+        alignment: f64,
+        relative: f64,
+    ) -> Result<bool, String> {
+        let dot = self.direction.dot(other.direction);
+        let separation = (self.midpoint - other.midpoint).len();
+        let diagonal = (limits[1] - limits[0]).len();
+        if !dot.is_finite()
+            || !separation.is_finite()
+            || !diagonal.is_finite()
+            || !(0.0..=1.0).contains(&alignment)
+            || !relative.is_finite()
+            || relative < 0.
+        {
+            return Err("invalid segment comparison".into());
+        }
+        Ok(dot.abs() > alignment && separation < relative * diagonal)
+    }
+}
+
+impl CloudRegion {
+    /// Derive the minimum gap in world units from a reference diagonal.
+    pub fn relative(
+        points: &[Vec3],
+        sizes: &[usize],
+        axes: &[usize],
+        diagonal: f64,
+        relative: f64,
+        fraction: f64,
+    ) -> Result<Self, String> {
+        if !diagonal.is_finite() || diagonal < 0. || !relative.is_finite() || relative < 0. {
+            return Err("invalid reference size".into());
+        }
+        Self::select(points, sizes, axes, diagonal * relative, fraction)
+    }
+}
+
 /// Traverse one oriented polygon patch from its lowest boundary label.
 /// A hole or an inconsistent interior edge makes the rim ambiguous.
 ///
@@ -6577,6 +7142,192 @@ impl PatchMeasures {
         out.draw = peak_bend(&mesh);
         Ok(out)
     }
+}
+
+/// A wire frame centered on its bounds. Polygon edges keep their first
+/// occurrence order and canonical endpoint indices.
+pub struct WireFrame {
+    pub center: Vec3,
+    pub radius: f64,
+    points: Vec<Vec3>,
+    edges: crate::boundary::PolygonEdges,
+    normals: Vec<Vec3>,
+}
+
+impl WireFrame {
+    /// Estimate each incident plane at the first corner of its polygon.
+    pub fn from_loops(points: &[Vec3], loops: &[Vec<usize>], floor: f64) -> Result<Self, String> {
+        let center = Envelope::measure(points.iter().copied())?.center;
+        if !floor.is_finite() || floor <= 0. {
+            return Err("Invalid area floor".into());
+        }
+        let edges = crate::boundary::polygon_edges(loops.iter().map(Vec::as_slice))?;
+        let mut normals = Vec::with_capacity(loops.len());
+        for row in loops {
+            if row.iter().any(|&v| v >= points.len()) {
+                return Err("Missing wire vertex".into());
+            }
+            let p = points[row[0]];
+            let n = (points[row[1]] - p).cross(points[row[row.len() - 1]] - p);
+            if !n.len().is_finite() {
+                return Err("Invalid corner plane".into());
+            }
+            normals.push(n / n.len().max(floor));
+        }
+        let points = points.to_vec();
+        let radius = points.iter().map(|&p| (p - center).len()).fold(0., f64::max);
+        if !radius.is_finite() || radius == 0. {
+            return Err("Invalid wire radius".into());
+        }
+        Ok(Self { center, radius, points, edges, normals })
+    }
+
+    /// Return centered segments with the normals of their two incident faces.
+    /// The minimum length is expressed as a fraction of the frame radius.
+    pub fn creases(&self, cosine: f64, fraction: f64) -> impl Iterator<Item = [[Vec3; 2]; 2]> + '_ {
+        let length = self.radius * fraction;
+        self.edges.edges.iter().zip(&self.edges.owners).filter_map(move |(&ends, uses)| {
+            let &[i, j] = uses.as_slice() else { return None };
+            let pair = [self.normals[i], self.normals[j]];
+            let line = ends.map(|v| self.points[v] - self.center);
+            (pair[0].dot(pair[1]) < cosine && (line[1] - line[0]).len() > length)
+                .then_some([line, pair])
+        })
+    }
+
+    /// Density is measured per radius. Sample a bounded subsequence of the vertices followed by interior
+    /// edge stations. Skip unused stations without allocating the dense cloud.
+    pub fn samples(&self, density: f64, cap: usize, budget: usize) -> Result<Vec<Vec3>, String> {
+        if !density.is_finite() || density < 0. || budget < 2 {
+            return Err("Invalid sampling budget".into());
+        }
+        let mut total = self.points.len();
+        let mut ends = Vec::with_capacity(self.edges.edges.len());
+        for &[a, b] in &self.edges.edges {
+            let count = ((self.points[b] - self.points[a]).len() * density / self.radius) as usize;
+            total = total.checked_add(count.min(cap)).ok_or("Wire sample overflow")?;
+            ends.push(total);
+        }
+        if total as u64 > 1_u64 << 53 {
+            return Err("Wire sample index exceeds precision".into());
+        }
+        let size = total.min(budget);
+        let step = (total - 1) as f64 / (size - 1) as f64;
+        let mut result = Vec::new();
+        result.try_reserve(size).map_err(|_| "Wire sample allocation failed")?;
+        for i in 0..size {
+            let k = if i + 1 == size { total - 1 } else { (i as f64 * step) as usize };
+            if let Some(&v) = self.points.get(k) {
+                result.push(v - self.center);
+            } else {
+                let edge = ends.partition_point(|&end| end <= k);
+                let start = if edge == 0 { self.points.len() } else { ends[edge - 1] };
+                let [a, b] = self.edges.edges[edge].map(|v| self.points[v]);
+                let t = (k - start + 1) as f64 / (ends[edge] - start + 1) as f64;
+                result.push(a + (b - a) * t - self.center);
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Signed exterior angles in radians for consistently oriented manifold
+/// hinges. Skip ambiguous face pairs and zero-area loops. No draw triangles.
+pub fn hinge_angles(
+    vertices: &[Vec3],
+    loops: &[Vec<usize>],
+) -> Result<Vec<([usize; 2], f64)>, String> {
+    use crate::boundary::{ordered_pairs, polygon_vector};
+    let mut normals = Vec::with_capacity(loops.len());
+    for row in loops {
+        if row.iter().any(|&v| !vertices.get(v).is_some_and(|p| p.is_finite())) {
+            return Err("Invalid hinge vertex".into());
+        }
+        let area = polygon_vector(row.iter().map(|&v| vertices[v].to_array()), true);
+        let n = Vec3::from_array(area);
+        if !n.len().is_finite() {
+            return Err("Invalid hinge area".into());
+        }
+        normals.push(n.normalized());
+    }
+    let mut owners = Vec::new();
+    // The edge ID is undirected. Recover winding from the source corner.
+    let mut corner = 0;
+    ordered_pairs(loops.iter().map(Vec::as_slice), |i, id, _| {
+        let row = &loops[i];
+        let a = row[corner];
+        corner = (corner + 1) % row.len();
+        let b = row[corner];
+        if id == owners.len() {
+            owners.push((i, a, b, None));
+        } else {
+            let (first, u, v, second) = &mut owners[id];
+            if second.is_none() && *first != i && (*v, *u) == (a, b) {
+                *second = Some(i);
+            } else {
+                *second = Some(*first);
+            }
+        }
+    })?;
+    let mut angles = std::collections::BTreeMap::new();
+    for (i, a, b, other) in owners {
+        let Some(j) = other else { continue };
+        let axis = (vertices[b] - vertices[a]).normalized();
+        let (p, q) = (normals[i], normals[j]);
+        if i == j || axis.len_sq() == 0. || p.len_sq() == 0. || q.len_sq() == 0. {
+            continue;
+        }
+        let angle = axis.dot(p.cross(q)).atan2(p.dot(q));
+        angles.entry([i, j]).and_modify(|v| *v = None).or_insert(Some(angle));
+    }
+    Ok(angles.into_iter().filter_map(|(k, v)| Some((k, v?))).collect())
+}
+
+/// Classify bends exceeding a minimum angle, including equality.
+/// The flag is true for inward folds under the incident winding.
+pub fn sharp_hinges(
+    points: &[Vec3],
+    rows: &[Vec<usize>],
+    max_cosine: f64,
+) -> Result<Vec<(usize, usize, bool)>, String> {
+    if !(-1.0..=1.0).contains(&max_cosine) {
+        return Err("Invalid hinge threshold".into());
+    }
+    let limit = max_cosine.acos();
+    Ok(hinge_angles(points, rows)?
+        .into_iter()
+        .filter(|(_, angle)| angle.abs() >= limit)
+        .map(|([i, j], angle)| (i, j, angle < 0.))
+        .collect())
+}
+
+impl Envelope {
+    /// Area of the largest axis-aligned side and whether its short edge
+    /// spans at least the requested fraction of its long edge.
+    pub fn broad_side(&self, ratio: f64) -> Result<(f64, bool), String> {
+        let mut lengths = self.size.to_array();
+        lengths.sort_by(f64::total_cmp);
+        let [_, width, height] = lengths;
+        let area = width * height;
+        if !area.is_finite() || !(0.0..=1.0).contains(&ratio) {
+            return Err("Invalid side dimensions or aspect ratio".into());
+        }
+        Ok((area, width > 0. && width >= ratio * height))
+    }
+}
+
+/// Unsigned dot products in input order. Vector magnitudes are retained.
+pub fn absolute_projections(axis: Vec3, vectors: &[Vec3]) -> Result<Vec<f64>, String> {
+    if !axis.is_finite() {
+        return Err("Nonfinite projection axis".into());
+    }
+    vectors
+        .iter()
+        .map(|&v| {
+            let value = axis.dot(v).abs();
+            value.is_finite().then_some(value).ok_or_else(|| "Invalid projection".into())
+        })
+        .collect()
 }
 
 /// Compare source and visible bends at a specified common polygon edge.

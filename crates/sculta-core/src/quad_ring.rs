@@ -2715,3 +2715,92 @@ impl QuadRingIndex {
         Ok(())
     }
 }
+
+/// A concentric lip with a returning wall on each side. All measurements
+/// use the input coordinate system, and IDs follow the traced outer ring.
+pub struct AnnularLip {
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub radius: f64,
+    pub vertices: Vec<usize>,
+}
+
+impl AnnularLip {
+    fn measure(
+        points: &[Vec3],
+        neighbours: &HashMap<usize, Vec<usize>>,
+        vertices: Vec<usize>,
+    ) -> Option<Self> {
+        let n = vertices.len();
+        if n < 6 { return None; }
+        let center = vertices.iter().fold(Vec3::ZERO, |p, &id| p + points[id]) / n as f64;
+        let offsets: Vec<_> = vertices.iter().map(|&id| points[id] - center).collect();
+        let radii: Vec<_> = offsets.iter().map(|p| p.len()).collect();
+        let radius = radii.iter().sum::<f64>() / n as f64;
+        let low = radii.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = radii.iter().copied().fold(0., f64::max);
+        if !radius.is_finite() || radius < 1e-5 || high - low > 0.15 * radius { return None; }
+        let area = Vec3::from_array(crate::boundary::polygon_vector(
+            offsets.iter().map(|p| p.to_array()), false,
+        ));
+        let length = area.len();
+        if !length.is_finite() || length < 4. * radius * radius { return None; }
+        let mut normal = area / length;
+        if offsets.iter().any(|p| p.dot(normal).abs() > 0.08 * radius) { return None; }
+        let mut inner = Vec::with_capacity(n);
+        let mut outer = Vec::with_capacity(n);
+        for id in &vertices {
+            let mut sides = neighbours.get(id)?.iter().copied().filter(|v| !vertices.contains(v));
+            let (mut a, mut b) = (sides.next()?, sides.next()?);
+            if sides.next().is_some() { return None; }
+            if (points[b] - center).len() < (points[a] - center).len() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if inner.contains(&a) { return None; }
+            inner.push(a);
+            outer.push(points[b] - center);
+        }
+        let ratio = inner.iter().map(|&v| (points[v] - center).len()).sum::<f64>() / n as f64 / radius;
+        if !(0.48 < ratio && ratio < 0.97) { return None; }
+        if outer.iter().map(|p| p.dot(normal)).sum::<f64>() > 0. { normal = -normal; }
+        let depth = -0.32 * radius;
+        if outer.iter().any(|p| p.dot(normal) > depth) { return None; }
+        for (i, &id) in inner.iter().enumerate() {
+            let fan = neighbours.get(&id)?;
+            if !fan.contains(&inner[(i + 1) % n])
+                || (points[id] - center - offsets[i] * ratio).len() > 0.10 * radius
+                || !fan.iter().any(|&v| (points[v] - center).dot(normal) <= depth)
+            {
+                return None;
+            }
+        }
+        Some(Self { center, normal, radius, vertices })
+    }
+}
+
+/// Read-only recognition follows regular rings up to 64 points, including
+/// those on a connected host. A disc or a flat through-hole lacks a return.
+pub fn annular_lips(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<AnnularLip>, String> {
+    if points.iter().any(|p| !p.is_finite()) || faces.iter().flatten().any(|&v| v >= points.len()) {
+        return Err("invalid annular inspection geometry".into());
+    }
+    let topology = crate::boundary::polygon_edges(faces.iter().map(Vec::as_slice))?;
+    let loops = QuadLoops::new(faces.iter().map(Vec::as_slice))?;
+    let mut visited = HashSet::new();
+    let mut result = Vec::new();
+    for edge in topology.edges {
+        if visited.contains(&edge) || edge.iter().any(|v| topology.neighbors[v].len() != 4) {
+            continue;
+        }
+        let Ok(path) = loops.trace(edge, 64) else { continue; };
+        let ids = path.vertices;
+        for (i, &a) in ids.iter().enumerate() {
+            let b = ids[(i + 1) % ids.len()];
+            visited.insert([a.min(b), a.max(b)]);
+        }
+        if let Some(lip) = AnnularLip::measure(points, &topology.neighbors, ids) {
+            result.push(lip);
+        }
+    }
+    Ok(result)
+}

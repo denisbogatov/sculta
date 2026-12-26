@@ -1133,3 +1133,189 @@ pub fn transfer_grid(
     let edges = grid_borders(source, stored, donors, selected)?;
     Ok(GridTransfer { original, points, faces, edges, uv })
 }
+
+/// Four pre-existing midpoints on parallel edges of a rectangular solid.
+/// Indices refer to the unconnected input, except for the support edge
+/// which addresses the reduced eight-corner mesh.
+pub struct MidpointBand<'a> {
+    split: &'a PolyMesh,
+    pub stock: PolyMesh,
+    pub edge: [usize; 2],
+    joins: Vec<[usize; 2]>,
+}
+
+pub struct BandOrigins {
+    pub points: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub faces: Vec<usize>,
+}
+
+impl<'a> MidpointBand<'a> {
+    pub fn inspect(
+        split: &'a PolyMesh,
+        mask: [usize; 4],
+        charts: Option<&[Vec<[f64; 2]>]>,
+    ) -> Result<Self, String> {
+        use crate::boundary::polygon_edges;
+        if split.verts.len() != 12
+            || split.faces.len() != 6
+            || charts.is_some_and(|c| c.len() != 6)
+            || split
+                .faces
+                .iter()
+                .any(|f| !matches!(f.verts.len(), 4 | 6) || f.verts.iter().any(|&v| v >= 12))
+        {
+            return Err("expected two end panels and four subdivided sides".into());
+        }
+        let topology = polygon_edges(split.faces.iter().map(|f| f.verts.as_slice()))?;
+        let mut stations = mask;
+        stations.sort_unstable();
+        let actual: Vec<_> = (0..12)
+            .filter(|v| topology.neighbors.get(v).is_some_and(|n| n.len() == 2))
+            .collect();
+        if actual != stations || topology.owners.iter().any(|owners| owners.len() != 2) {
+            return Err("select the four degree-two vertices of a closed ring".into());
+        }
+        let mut stock = PolyMesh::new();
+        let mut remap = [None; 12];
+        let mut joins = Vec::new();
+        for (i, f) in split.faces.iter().enumerate() {
+            let row = f.verts.as_slice();
+            if row.len() == 6 {
+                let pts = std::array::from_fn(|j| split.verts[row[j]].to_array());
+                let uv = charts
+                    .map(|c| {
+                        c[i].as_slice()
+                            .try_into()
+                            .map_err(|_| "missing midpoint chart")
+                    })
+                    .transpose()?;
+                let [a, b] =
+                    crate::spatial::half_stations(pts, uv)?.ok_or("missing opposite midpoints")?;
+                let mut pair = [row[a], row[b]];
+                if !pair.iter().all(|v| mask.contains(v)) {
+                    return Err("unexpected station".into());
+                }
+                pair.sort_unstable();
+                joins.push(pair);
+            }
+            let mut ids = Vec::new();
+            for &v in row {
+                if !mask.contains(&v) {
+                    ids.push(*remap[v].get_or_insert_with(|| {
+                        stock.verts.push(split.verts[v]);
+                        stock.verts.len() - 1
+                    }));
+                }
+            }
+            if ids.len() != 4 {
+                return Err("mask must leave four corners on each face".into());
+            }
+            stock.add_face(ids, 0, None);
+        }
+        box_panels(&stock)?;
+        joins.sort_unstable();
+        if joins.len() != 4 || joins.windows(2).any(|p| p[0] == p[1]) {
+            return Err("incomplete station ring".into());
+        }
+        let mut ends = topology.neighbors[&mask[0]].clone();
+        ends.sort_unstable();
+        let edge = [
+            remap[ends[0]].ok_or("missing start")?,
+            remap[ends[1]].ok_or("missing end")?,
+        ];
+        Ok(Self {
+            split,
+            stock,
+            edge,
+            joins,
+        })
+    }
+
+    /// Check the exact stored positions, directed side loops and all four
+    /// connections, allowing independent renumbering and cyclic corner shifts.
+    pub fn origins(
+        &self,
+        out: &PolyMesh,
+        children: &[Vec<usize>],
+        edges: &[[usize; 2]],
+    ) -> Result<BandOrigins, String> {
+        if out.verts.len() != 12 || out.faces.len() != 10 || children.len() != 6 || edges.len() != 4
+        {
+            return Err("incomplete band".into());
+        }
+        let source = exact_grid(self.split)?;
+        let stored = exact_grid(out)?;
+        let mut points = vec![0; 12];
+        for (key, index) in stored {
+            points[index] = *source.get(&key).ok_or("changed band position")?;
+        }
+        let mut actual = Vec::new();
+        for &[a, b] in edges {
+            let mut side = [
+                *points.get(a).ok_or("invalid edge")?,
+                *points.get(b).ok_or("invalid edge")?,
+            ];
+            side.sort_unstable();
+            actual.push(side);
+        }
+        actual.sort_unstable();
+        if self.joins != actual {
+            return Err("incorrect band edges".into());
+        }
+        let mut faces = vec![usize::MAX; 10];
+        let mut corners = vec![0; 40];
+        let mut base = 0;
+        for (i, group) in children.iter().enumerate() {
+            let ring = self.split.faces[i].verts.as_slice();
+            if group.len() != ring.len() / 2 - 1 {
+                return Err("incorrect child count".into());
+            }
+            let mut rows = Vec::new();
+            for &j in group {
+                if j >= 10 || faces[j] != usize::MAX {
+                    return Err("invalid or duplicate band child".into());
+                }
+                faces[j] = i;
+                let q = grid_quad(out, j)?.map(|v| points[v]);
+                for (k, v) in q.iter().enumerate() {
+                    corners[4 * j + k] = base
+                        + ring
+                            .iter()
+                            .position(|x| x == v)
+                            .ok_or("wrong corner donor")?;
+                }
+                rows.push(q);
+            }
+            let mut rim = crate::spatial::patch_rim(
+                &rows.iter().map(|q| q.as_slice()).collect::<Vec<_>>(),
+                true,
+            )?;
+            let start = rim
+                .iter()
+                .position(|&v| v == ring[0])
+                .ok_or("missing corner")?;
+            rim.rotate_left(start);
+            if rim != ring {
+                return Err("changed face winding".into());
+            }
+            if rows.len() == 2 {
+                let mut common: Vec<_> = rows[0]
+                    .iter()
+                    .copied()
+                    .filter(|v| rows[1].contains(v))
+                    .collect();
+                common.sort_unstable();
+                if !self.joins.iter().any(|e| common == *e) {
+                    return Err("wrong midpoint diagonal".into());
+                }
+            }
+            base += ring.len();
+        }
+        Ok(BandOrigins {
+            points,
+            corners,
+            faces,
+        })
+    }
+}
