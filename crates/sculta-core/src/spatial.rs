@@ -2005,6 +2005,13 @@ impl SupportSpread {
     }
 }
 
+/// Visibility percentages are reported over the same non-background samples.
+pub struct OwnerExposure {
+    pub samples: usize,
+    pub visible: f64,
+    pub blocked: Vec<(usize, f64)>,
+}
+
 /// Face labels sampled on a regular grid, with negative labels for background.
 pub struct FaceSamples<'a> {
     pub width: usize,
@@ -2041,6 +2048,149 @@ impl FaceSamples<'_> {
             }
         }
         Ok(pixels)
+    }
+
+    /// Measure the frontmost owners inside a separately projected footprint.
+    /// Equal counts follow the first visible face index, not the first pixel.
+    pub fn owner_exposure(
+        &self,
+        target: &[i32],
+        owners: &[u32],
+        active: &[u8],
+        mut hidden: Option<&mut [u8]>,
+        limit: usize,
+        places: usize,
+    ) -> Result<OwnerExposure, String> {
+        if self.width == 0 || self.height == 0 || self.samples_per_pixel != 1
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || self.labels.len() != target.len() || hidden.as_ref().is_some_and(|m| m.len() != target.len())
+            || owners.iter().any(|&id| id as usize >= active.len())
+        {
+            return Err("invalid exposure grid".into());
+        }
+        let mut samples = 0usize;
+        let mut visible = 0usize;
+        let mut counts = vec![(0usize, usize::MAX); active.len()];
+        for (i, (&hit, &face)) in target.iter().zip(self.labels).enumerate() {
+            let owner = if face < 0 {
+                None
+            } else {
+                Some(*owners.get(face as usize).ok_or("missing front owner")? as usize)
+            };
+            if let Some(mask) = hidden.as_mut() {
+                mask[i] = u8::from(owner.is_some_and(|id| active[id] == 0));
+            }
+            if hit >= 0 {
+                if let Some(id) = owner {
+                    samples += 1;
+                    if active[id] != 0 {
+                        visible += 1;
+                    } else {
+                        counts[id].0 += 1;
+                        counts[id].1 = counts[id].1.min(face as usize);
+                    }
+                }
+            }
+        }
+        if samples == 0 {
+            return Ok(OwnerExposure { samples, visible: 0., blocked: Vec::new() });
+        }
+        let percent = |n: usize| MotionProfile::rounded(100. * n as f64 / samples as f64, places);
+        let mut ranked: Vec<_> = (0..counts.len()).filter(|&id| counts[id].0 != 0).collect();
+        ranked.sort_unstable_by_key(|&id| (std::cmp::Reverse(counts[id].0), counts[id].1));
+        let mut blocked = Vec::new();
+        for id in ranked.into_iter().take(limit) {
+            blocked.push((id, percent(counts[id].0)?));
+        }
+        Ok(OwnerExposure { samples, visible: percent(visible)?, blocked })
+    }
+
+    /// Rank visible owners around a subject in a square neighbourhood.
+    /// Each hit contributes once, even when several subject samples surround it.
+    /// Output masks are planar in rank order, with the subject first.
+    pub fn focus_owners(
+        &self,
+        owners: &[u32],
+        priority: &[u32],
+        subject: usize,
+        support: Option<usize>,
+        radius: usize,
+        minimum: usize,
+        opacity: &[u8],
+        masks: &mut [u8],
+    ) -> Result<Vec<usize>, String> {
+        let n = self.labels.len();
+        let k = priority.len();
+        if self.width == 0 || self.height == 0 || self.samples_per_pixel != 1
+            || self.width.checked_mul(self.height) != Some(n)
+            || n.checked_mul(opacity.len()) != Some(masks.len())
+            || subject >= k || support.is_some_and(|id| id >= k)
+            || minimum == 0 || opacity.is_empty() || owners.iter().any(|&id| id as usize >= k)
+        {
+            return Err("invalid owner grid".into());
+        }
+        let mut visible = vec![0usize; k];
+        let mut horizontal = vec![false; n];
+        for (i, &face) in self.labels.iter().enumerate() {
+            if face < 0 {
+                continue;
+            }
+            let id = *owners.get(face as usize).ok_or("missing face owner")? as usize;
+            visible[id] += 1;
+            if id == subject {
+                let x = i % self.width;
+                let start = i - x.min(radius);
+                let end = i + radius.min(self.width - 1 - x);
+                horizontal[start..=end].fill(true);
+            }
+        }
+        if visible[subject] == 0 {
+            return Ok(Vec::new());
+        }
+        let mut border = vec![0usize; k];
+        let mut columns = vec![0usize; self.width];
+        let mut next = 0;
+        for y in 0..self.height {
+            let last = y.saturating_add(radius).min(self.height - 1);
+            while next <= last {
+                let start = next * self.width;
+                for (col, &hit) in columns.iter_mut().zip(&horizontal[start..start + self.width]) {
+                    *col += usize::from(hit);
+                }
+                next += 1;
+            }
+            for (x, count) in columns.iter_mut().enumerate() {
+                if y > radius {
+                    *count -= usize::from(horizontal[(y - radius - 1) * self.width + x]);
+                }
+                let face = self.labels[y * self.width + x];
+                if *count > 0 && face >= 0 {
+                    let id = owners[face as usize] as usize;
+                    if id != subject {
+                        border[id] += 1;
+                    }
+                }
+            }
+        }
+        let mut selected: Vec<_> = (0..k).filter(|&id| {
+            id != subject && visible[id] >= minimum && (border[id] > 0 || priority[id] != u32::MAX)
+        }).collect();
+        selected.sort_by_key(|&id| (Some(id) != support, std::cmp::Reverse(border[id]), priority[id]));
+        selected.truncate(opacity.len() - 1);
+        selected.insert(0, subject);
+        let mut slots = vec![None; k];
+        for (rank, &id) in selected.iter().enumerate() {
+            slots[id] = Some(rank);
+        }
+        masks[..selected.len() * n].fill(0);
+        for (i, &face) in self.labels.iter().enumerate() {
+            if face >= 0 {
+                if let Some(rank) = slots[owners[face as usize] as usize] {
+                    masks[rank * n + i] = opacity[rank];
+                }
+            }
+        }
+        Ok(selected)
     }
 
     /// Prefer four-direction neighbour hits, measuring distance to the centre
@@ -4145,9 +4295,14 @@ pub struct PhotoWindow {
 impl PhotoWindow {
     pub const CLOSE: &'static str = "Geometry too close to the camera";
 
-    fn screen(&self, point: [f64; 3], min_w: f64) -> Result<[f64; 3], String> {
+    /// Signed camera coordinates before perspective, near clipping or pixel scaling.
+    pub fn camera_local(&self, point: [f64; 3]) -> [f64; 3] {
         let q = Vec3::from_array(point) - self.center;
-        let [x, y, z] = self.axes.map(|axis| q.dot(Vec3::from_array(axis)));
+        self.axes.map(|axis| q.dot(Vec3::from_array(axis)))
+    }
+
+    fn screen(&self, point: [f64; 3], min_w: f64) -> Result<[f64; 3], String> {
+        let [x, y, z] = self.camera_local(point);
         let w = 1. + self.inverse * z;
         if w < min_w {
             return Err(Self::CLOSE.into());
@@ -4955,6 +5110,145 @@ impl FaceSamples<'_> {
             }
         }
         Ok(hits)
+    }
+}
+
+impl FaceSamples<'_> {
+    /// Resolve a displayed probe using the most frequent of its four signed
+    /// winners. Equal counts prefer the smaller ID, including background.
+    /// The local evidence window extends nine pixels past the picked cell.
+    pub fn probe_face(&self, x: usize, y: usize) -> Result<[i32; 5], String> {
+        if self.samples_per_pixel != 2 || self.width % 2 != 0 || self.height % 2 != 0
+            || self.width > i32::MAX as usize || self.height > i32::MAX as usize
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || x >= self.width / 2 || y >= self.height / 2
+        {
+            return Err("Invalid face probe".into());
+        }
+        let (u, v) = (2 * x, 2 * y);
+        let i = v * self.width + u;
+        let j = i + self.width;
+        let ids = [self.labels[i], self.labels[i + 1], self.labels[j], self.labels[j + 1]];
+        let mut winner = ids[0];
+        let mut best = 0;
+        for id in ids {
+            let count = ids.iter().filter(|&&other| other == id).count();
+            if count > best || (count == best && id < winner) {
+                winner = id;
+                best = count;
+            }
+        }
+        Ok([winner, u.saturating_sub(18) as i32, v.saturating_sub(18) as i32,
+            (u + 20).min(self.width) as i32, (v + 20).min(self.height) as i32])
+    }
+}
+
+impl FaceSamples<'_> {
+    /// Compare each sample to its upper and left neighbors. Wire marks only
+    /// the later endpoint. Contours mark both and prioritize part boundaries.
+    pub fn review_contours(
+        &self, surfaces: Option<(&[[f64; 3]], &[i32], f64)>, out: &mut [u8],
+    ) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.labels.len() != out.len()
+            || self.width.checked_mul(self.height) != Some(out.len())
+        {
+            return Err("Invalid contour grid".into());
+        }
+        if let Some((normals, owners, cosine)) = surfaces {
+            if normals.len() != owners.len() || !(-1.0..=1.0).contains(&cosine)
+                || self.labels.iter().any(|&v| v < -1 || (v >= 0 && v as usize >= owners.len()))
+            {
+                return Err("Invalid contour labels".into());
+            }
+        }
+        out.fill(0);
+        let mut mark = |i: usize, j: usize| {
+            let (a, b) = (self.labels[i], self.labels[j]);
+            if a == b {
+                return;
+            }
+            if let Some((normals, owners, cosine)) = surfaces {
+                let code = if a < 0 || b < 0 || owners[a as usize] != owners[b as usize] {
+                    2
+                } else {
+                    let p = Vec3::from_array(normals[a as usize]);
+                    let q = Vec3::from_array(normals[b as usize]);
+                    u8::from(p.dot(q) <= cosine)
+                };
+                out[i] = out[i].max(code);
+                out[j] = out[j].max(code);
+            } else {
+                out[i] = 255;
+            }
+        };
+        for i in 0..self.labels.len() {
+            if i >= self.width {
+                mark(i, i - self.width);
+            }
+            if i % self.width != 0 {
+                mark(i, i - 1);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FaceSamples<'_> {
+    /// Use the signed bend of the source edge, independent of screen order.
+    /// For equal quantized strengths retain the first incident transition.
+    pub fn review_curvature(
+        &self, owners: &[i32], keys: &[i64], angles: &[f64], out: &mut [[u8; 2]],
+    ) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.labels.len() != out.len()
+            || self.width.checked_mul(self.height) != Some(out.len())
+            || self.labels.iter().any(|&v| v < -1 || (v >= 0 && v as usize >= owners.len()))
+            || owners.len() > i32::MAX as usize || keys.len() != angles.len()
+            || !keys.is_sorted() || !angles.iter().all(|v| v.is_finite())
+        {
+            return Err("Invalid curvature grid".into());
+        }
+        out.fill([0, 0]);
+        if keys.is_empty() {
+            return Ok(());
+        }
+        for (i, dst) in out.iter_mut().enumerate() {
+            let a = self.labels[i];
+            if a < 0 {
+                continue;
+            }
+            let mut visit = |j: usize| {
+                let b = self.labels[j];
+                if b < 0 || b == a || owners[a as usize] != owners[b as usize] {
+                    return;
+                }
+                let pair = i64::from(a.min(b)) * owners.len() as i64 + i64::from(a.max(b));
+                let k = keys.partition_point(|&key| key < pair);
+                if keys.get(k) != Some(&pair) {
+                    return;
+                }
+                let angle = angles[k];
+                if angle.abs() >= 1. {
+                    let strength = (90. + 5. * angle.abs()).min(255.) as u8;
+                    if strength > dst[1] {
+                        *dst = [if angle > 0. { 1 } else { 2 }, strength];
+                    }
+                }
+            };
+            // Row transitions before column transitions, first endpoint first.
+            if i + self.width < self.labels.len() {
+                visit(i + self.width);
+            }
+            if i >= self.width {
+                visit(i - self.width);
+            }
+            if i % self.width + 1 < self.width {
+                visit(i + 1);
+            }
+            if i % self.width != 0 {
+                visit(i - 1);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -13152,7 +13446,7 @@ pub fn resized_strip_selection(
     resized_face_selection(prefix, totals, &old, &new, selected)
 }
 
-fn follows_strip(a: &[usize], b: &[usize]) -> bool {
+pub(crate) fn follows_strip(a: &[usize], b: &[usize]) -> bool {
     a.len() == 4 && b.len() == 4 && [a[1], a[2]] == [b[0], b[3]]
 }
 

@@ -7661,6 +7661,21 @@ impl RetainedSource {
     }
 }
 
+/// Both boundaries follow the wall winding. The second runs backwards.
+pub struct StripRails {
+    pub source: [usize; 4],
+    pub outer: [usize; 4],
+    pub lines: [Vec<usize>; 2],
+    pub caps: [Option<usize>; 2],
+}
+
+impl StripRails {
+    /// Traverse both ends from the first profile sample to the last.
+    pub fn forward(&self) -> [Vec<usize>; 2] {
+        [self.lines[0].clone(), self.lines[1].iter().rev().copied().collect()]
+    }
+}
+
 impl TrimmedSides {
     pub fn inspect(
         old: &[&[usize]],
@@ -7869,6 +7884,78 @@ impl TrimmedSides {
         Ok(RetainedSource { incident, corners, children, terminal })
     }
 
+    /// Find a complete sequence of multi-step strips before any vertex patches.
+    pub fn profile_prefix(&self, rows: &[&[usize]], limit: usize) -> Result<(usize, Vec<StripRails>), String> {
+        let Some(end) = rows.iter().position(|q| {
+            q.len() == 4 && self.rim.contains_key(&(q[1], q[2]))
+        }) else { return Ok((0, Vec::new())) };
+        let segments = end + 1;
+        if !(2..=limit).contains(&segments) {
+            return Ok((0, Vec::new()));
+        }
+        let profiles = rows.chunks_exact(segments)
+            .take_while(|run| self.connected_run(run))
+            .map(|run| self.connected_profile(run))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((segments, profiles))
+    }
+
+    fn connected_run(&self, run: &[&[usize]]) -> bool {
+        let (Some(first), Some(last)) = (run.first(), run.last()) else { return false };
+        first.len() == 4 && last.len() == 4
+            && self.rim.contains_key(&(first[3], first[0]))
+            && self.rim.contains_key(&(last[1], last[2]))
+            && run.windows(2).all(|p| crate::spatial::follows_strip(p[0], p[1]))
+    }
+
+    fn connected_profile(&self, run: &[&[usize]]) -> Result<StripRails, String> {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        let source = self.across(first, last).ok_or("Unbound bevel profile")?;
+        let outer = [first[0], first[3], last[1], last[2]];
+        let mut lines = [Vec::with_capacity(run.len()+1), Vec::with_capacity(run.len()+1)];
+        lines[0].push(first[0]);
+        lines[0].extend(run.iter().map(|q| q[1]));
+        lines[1].push(last[2]);
+        lines[1].extend(run.iter().rev().map(|q| q[3]));
+        let mut caps = [None; 2];
+        for (line, cap) in lines.iter().zip(&mut caps) {
+            let at = |p: &[usize]| self.rim.get(&(p[0], p[1])).copied();
+            *cap = at(line);
+            if line.windows(2).any(|p| at(p) != *cap)
+                || line.iter().collect::<std::collections::HashSet<_>>().len() != line.len()
+            {
+                return Err("Ambiguous bevel profile border".into());
+            }
+        }
+        Ok(StripRails { source, outer, lines, caps })
+    }
+
+    /// Keep the original selection index even when its endpoints run in reverse.
+    pub fn selected_profiles(
+        &self,
+        faces: &[&[usize]],
+        strips: &[usize],
+        segments: usize,
+        selected: &[[usize; 5]],
+    ) -> Result<Vec<(usize, StripRails)>, String> {
+        if segments < 2 || segments.checked_mul(selected.len()) != Some(strips.len()) {
+            return Err("Missing or incomplete bevel profiles".into());
+        }
+        let mut pending = self.pending(selected)?;
+        strips.chunks_exact(segments).map(|indices| {
+            let run = indices.iter()
+                .map(|&i| faces.get(i).copied().ok_or("Missing strip face"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !self.connected_run(&run) {
+                return Err("Discontinuous bevel profile".into());
+            }
+            let profile = self.connected_profile(&run)?;
+            let [_,_,i,j] = profile.source;
+            let index = pending.remove(&crate::mesh::edge_key(i,j)).ok_or("Unbound or duplicated bevel profile")?;
+            Ok((index,profile))
+        }).collect()
+    }
+
     /// Identify a quad's unique pair of opposite support edges. The returned
     /// start indexes the first outgoing edge, even when the quad was rotated.
     /// The filter takes directed parent face indices, not vertex indices.
@@ -7935,13 +8022,7 @@ impl TrimmedSides {
         Ok((fans, walls))
     }
 
-    fn wall_rows(
-        &self,
-        rows: &[&[usize]],
-        strips: &[usize],
-        selected: &[[usize; 5]],
-        mut visit: impl FnMut(usize, &[usize], [usize; 2], usize) -> Result<(), String>,
-    ) -> Result<Vec<(usize, [Option<usize>; 4])>, String> {
+    fn pending(&self, selected: &[[usize; 5]]) -> Result<std::collections::HashMap<(usize, usize), usize>, String> {
         use crate::mesh::edge_key;
         let mut remaining = std::collections::HashMap::new();
         for (index, &[a, b, i, j, _]) in selected.iter().enumerate() {
@@ -7951,6 +8032,18 @@ impl TrimmedSides {
                 return Err("Invalid bevel wall selection".into());
             }
         }
+        Ok(remaining)
+    }
+
+    fn wall_rows(
+        &self,
+        rows: &[&[usize]],
+        strips: &[usize],
+        selected: &[[usize; 5]],
+        mut visit: impl FnMut(usize, &[usize], [usize; 2], usize) -> Result<(), String>,
+    ) -> Result<Vec<(usize, [Option<usize>; 4])>, String> {
+        use crate::mesh::edge_key;
+        let mut remaining = self.pending(selected)?;
         let mut result = Vec::with_capacity(strips.len());
         for &face in strips {
             let q = *rows.get(face).ok_or("Missing bevel wall")?;

@@ -100,6 +100,58 @@ pub enum TranslationSnap {
     Free,
 }
 
+/// Reference segment used to measure displacement along a face or rim.
+pub const REFERENCE_SPAN_MM: f64 = 10.;
+
+pub fn reference_span_metres() -> f32 {
+    millimetres_to_metres(REFERENCE_SPAN_MM) as f32
+}
+
+/// Recover a length from a ratio of the reference segment. Round in
+/// single-precision micrometres before converting back to millimetres.
+pub fn reference_offset_mm(numerator: f32, denominator: f32) -> f64 {
+    let ticks = REFERENCE_SPAN_MM as f32 * 1_000.;
+    f64::from((ticks * numerator / denominator).round()) / 1_000.
+}
+
+/// Pack a polygon stroke angle after converting from radians in f64.
+pub fn stroke_degrees(radians: f64) -> f32 {
+    radians.to_degrees() as f32
+}
+
+/// Test the original angle before narrowing a nearly collinear reference.
+pub fn reference_degrees(radians: f64) -> Option<f32> {
+    (radians > 0.0005).then(|| stroke_degrees(radians))
+}
+
+/// The right-angle band is measured in packed degrees.
+pub fn perpendicular_turn(degrees: f32) -> bool {
+    (degrees - 90.).abs() <= 0.01
+}
+
+fn rounded_ticks(value: f64, ticks: f64) -> f64 {
+    (value * ticks).round() / ticks
+}
+
+/// With no prior radius the signed offset measures from the centre.
+/// Keep the preview in single precision until the length is committed.
+pub fn influence_radius_mm(base: Option<f32>, offset: f32, mm_per_unit: f32) -> f32 {
+    let delta = offset * mm_per_unit;
+    base.map_or_else(|| delta.abs(), |r| r + delta)
+        .clamp(0.01, 1_000_000.)
+}
+
+/// Round a packed length in millimetres to the nearest micrometre.
+pub fn stored_length_mm(mm: f32) -> f64 {
+    rounded_ticks(f64::from(mm), 1_000.)
+}
+
+/// Store a transform triple in millionths of its current unit. Multiply
+/// before rounding: division by the reciprocal can change half-step ties.
+pub fn transform_channels<T: Into<f64>>(values: [T; 3]) -> [f64; 3] {
+    values.map(|value| rounded_ticks(value.into(), 1_000_000.))
+}
+
 fn quantized(value: f64, interval: f64) -> f64 {
     (value / interval).round() * interval
 }
@@ -153,6 +205,23 @@ pub fn packed_translation(
     finite(world_offset(frame, amount))
 }
 
+const SCALE_FACTORS: std::ops::RangeInclusive<f64> = 0.05..=10.;
+pub const TURN_DEGREES: f32 = 360.;
+
+pub fn within_scale(factor: f64) -> bool {
+    SCALE_FACTORS.contains(&factor)
+}
+
+pub fn within_turn(degrees: f64) -> bool {
+    degrees.abs() <= f64::from(TURN_DEGREES)
+}
+
+/// A world-axis turn preserves its signed winding instead of choosing
+/// the principal Euler decomposition of the equivalent matrix.
+pub fn axis_channels(axis: usize, degrees: f32) -> Triple {
+    from_fn(|i| if i == axis { degrees } else { 0. })
+}
+
 pub fn scale_factor(change: f32, increment: Option<f64>) -> f32 {
     match increment {
         None => change + 1.,
@@ -163,7 +232,7 @@ pub fn scale_channels(bits: u32, ratio: f32) -> Triple {
     let mut result = [1.; 3];
     for (k, c) in result.iter_mut().enumerate() {
         if bits >> k & 1 == 1 {
-            *c = ratio.clamp(0.05, 10.);
+            *c = ratio.clamp(*SCALE_FACTORS.start() as f32, *SCALE_FACTORS.end() as f32);
         }
     }
     result
@@ -208,11 +277,11 @@ pub fn ring_angle(start: [f32; 2], end: [f32; 2], reference: f32, increment: Opt
     let a = V([start[0], start[1], 0.]);
     let b = V([end[0], end[1], 0.]);
     let principal = a.perpendicular(b).0[2].atan2(a.inner(b)).to_degrees();
-    let turns = ((reference - principal) / 360.).round();
-    let theta = principal + turns * 360.;
+    let turns = ((reference - principal) / TURN_DEGREES).round();
+    let theta = principal + turns * TURN_DEGREES;
     increment
         .map_or(theta, |h| quantized(theta.into(), h) as f32)
-        .clamp(-360., 360.)
+        .clamp(-TURN_DEGREES, TURN_DEGREES)
 }
 
 pub fn preview_point(
