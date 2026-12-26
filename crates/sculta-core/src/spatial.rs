@@ -2053,6 +2053,78 @@ impl DecimalCoordinate {
     }
 }
 
+/// Expand directed polygon matches to (destination, source) corner pairs.
+/// Each match names the destination and source polygons, the final source
+/// label of the leading corner and a suggested rotation (MAX if unknown).
+/// A shared vertex may have been reassigned since the match was made.
+pub fn corner_sources(
+    source: &[u32], labels: &[u32], target: &[u32], capacity: usize, matches: &[[u32; 4]],
+) -> Result<Vec<[u32; 2]>, String> {
+    let valid = |offsets: &[u32], n: usize| {
+        offsets.first() == Some(&0)
+            && offsets.last().is_some_and(|&v| v as usize == n)
+            && offsets.windows(2).all(|p| p[1].saturating_sub(p[0]) >= 3)
+    };
+    if !valid(source, labels.len()) || !valid(target, capacity) {
+        return Err("Invalid polygon boundaries".into());
+    }
+    let mut used = vec![false; target.len() - 1];
+    let mut pairs = Vec::new();
+    for &[dst, src, first, hint] in matches {
+        let (d, s) = (dst as usize, src as usize);
+        if d >= used.len() || s >= source.len() - 1 || used[d] {
+            return Err("Invalid polygon match".into());
+        }
+        used[d] = true;
+        let ring = &labels[source[s] as usize..source[s + 1] as usize];
+        if ring.len() != (target[d + 1] - target[d]) as usize {
+            return Err("Mismatched polygon corner counts".into());
+        }
+        let start = if ring.get(hint as usize) == Some(&first) {
+            hint as usize
+        } else {
+            ring.iter().position(|&label| label == first).ok_or("Missing leading corner")?
+        };
+        let order = (start..ring.len()).chain(0..start);
+        for (to, local) in (target[d]..target[d + 1]).zip(order) {
+            pairs.push([to, source[s] + local as u32]);
+        }
+    }
+    Ok(pairs)
+}
+
+/// Stable draw order by polygon slot. Ranges contain the slot, first index
+/// and index count; triangle order is retained inside each nonempty slot.
+pub struct DrawRanges {
+    pub order: Vec<u32>,
+    pub ranges: Vec<[u32; 3]>,
+}
+
+impl DrawRanges {
+    pub fn from_polygons(
+        sizes: &[u32],
+        corners: usize,
+        triangles: &[[u32; 3]],
+        slots: &[u32],
+    ) -> Result<Self, String> {
+        if slots.len() != sizes.len() || triangles.len() > u32::MAX as usize / 3 {
+            return Err("Invalid triangle slot binding".into());
+        }
+        let owners = crate::boundary::triangle_owners(sizes, corners, triangles)?;
+        let slot = |i: u32| slots[owners[i as usize]];
+        let mut order: Vec<_> = (0..triangles.len() as u32).collect();
+        order.sort_by_key(|&i| slot(i));
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for group in order.chunk_by(|&a, &b| slot(a) == slot(b)) {
+            let count = group.len() as u32 * 3;
+            ranges.push([slot(group[0]), start, count]);
+            start += count;
+        }
+        Ok(Self { order, ranges })
+    }
+}
+
 /// Convert contiguous metric measurements without changing their order.
 /// Squared metres are for comparisons against squared spatial query distances.
 #[derive(Clone, Copy)]
@@ -2341,9 +2413,8 @@ impl WitnessMap {
             ((target - Vec3::from_array(axes[2]) * d) * 1000.).to_array()
         });
         let fov_degrees = distance.map(|d| (2. * (size / (2. * d * scale)).atan()).to_degrees());
-        let target_mm = (target * 1000.).to_array();
+        let (target_mm, span_mm) = Self::dimensions_mm(target, size, scale);
         let near_mm = near.map(|v| v * 1000.);
-        let span_mm = 1000. * size / scale;
         if rows.iter().flatten().chain(&target_mm).chain(eye_mm.iter().flatten())
             .chain(&near_mm).chain(&fov_degrees).any(|x| !x.is_finite()) || !span_mm.is_finite()
         {
@@ -2507,6 +2578,41 @@ impl WitnessFit {
         section_mm: Option<f64>,
         flip: bool,
     ) -> Result<WitnessVisibility, String> {
+        self.scan(points, axes, origin, tile, section_mm, flip, None).map(|row| row.0)
+    }
+
+    /// Fraction of the original subject inside the displayed half-open rows.
+    /// Clipped points still contribute to the denominator.
+    pub fn covered_fraction(
+        &self,
+        points: &[[f64; 3]],
+        axes: [[f64; 3]; 3],
+        origin: [f64; 2],
+        tile: f64,
+        top: f64,
+        height: f64,
+    ) -> Result<f64, String> {
+        let bottom = top + height;
+        if points.is_empty() || !top.is_finite() || !bottom.is_finite()
+            || top < 0. || height <= 0. || bottom > tile
+        {
+            return Err("invalid camera crop".into());
+        }
+        let (_, hits) = self.scan(points, axes, origin, tile, None, false, Some([top, bottom]))?;
+        Ok(hits as f64 / points.len() as f64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        &self,
+        points: &[[f64; 3]],
+        axes: [[f64; 3]; 3],
+        origin: [f64; 2],
+        tile: f64,
+        section_mm: Option<f64>,
+        flip: bool,
+        rows: Option<[f64; 2]>,
+    ) -> Result<(WitnessVisibility, usize), String> {
         let inverse = self.inverse_distance;
         if !self.center.is_finite() || !inverse.is_finite() || inverse < 0.
             || !self.scale.is_finite() || self.scale <= 0. || !tile.is_finite() || tile <= 0.
@@ -2526,6 +2632,7 @@ impl WitnessFit {
         let min_w = near.map_or(0.12, |depth| depth * inverse * (1. - 1e-8));
         let mut cropped = false;
         let mut clipped = 0;
+        let mut hits = 0;
         for &point in points {
             let p = Vec3::from_array(point) - self.center;
             let z = p.dot(forward);
@@ -2542,9 +2649,12 @@ impl WitnessFit {
             if w < min_w || w <= 0. || !w.is_finite() || !x.is_finite() || !y.is_finite() {
                 return Err("Geometry too close to the camera".into());
             }
+            if let Some([top, bottom]) = rows {
+                hits += usize::from(x >= 0. && x < tile && y >= top && y < bottom);
+            }
             cropped |= x < 0. || x > tile || y < 0. || y > tile;
         }
-        Ok(WitnessVisibility { horizontal, near, cropped: cropped || clipped > 0, clipped })
+        Ok((WitnessVisibility { horizontal, near, cropped: cropped || clipped > 0, clipped }, hits))
     }
 }
 
@@ -2655,6 +2765,166 @@ impl CircularWitness {
             return Err("invalid section span".into());
         }
         Ok(span)
+    }
+}
+
+/// Bounds of one mounted child and a measured child/support witness pair.
+/// Points on the support do not contribute if they are not witnesses.
+pub struct MountSample {
+    pub bounds_m: [[f64; 3]; 2],
+    pub witnesses_mm: [[f64; 3]; 2],
+    pub separated: bool,
+}
+
+impl MountSample {
+    /// One frame across revisions. Prefer the longest real separation. A seated
+    /// part uses the offset from its centre to the contact midpoint instead.
+    pub fn comparison(
+        samples: &[Self],
+        axes: [[f64; 3]; 3],
+    ) -> Result<(usize, Vec3, f64), String> {
+        if samples.is_empty() || axes.iter().flatten().any(|x| !x.is_finite()) {
+            return Err("invalid mount comparison".into());
+        }
+        let mut points = Vec::with_capacity(samples.len() * 4);
+        let mut best = Vec3::ZERO;
+        let mut longest = -1.;
+        let separated = samples.iter().any(|s| s.separated);
+        for sample in samples {
+            let bounds = sample.bounds_m.map(Vec3::from_array);
+            let child = Envelope::measure(bounds)?;
+            let [a, b] = sample.witnesses_mm.map(|p| Vec3::from_array(p) / 1000.);
+            points.extend(bounds);
+            points.extend([a, b]);
+            if sample.separated != separated {
+                continue;
+            }
+            let direction = if separated { b - a } else { (a + b) / 2. - child.center };
+            let length = direction.len();
+            if length > longest {
+                longest = length;
+                best = direction;
+            }
+        }
+        let union = Envelope::measure(points)?;
+        let mut index = 0;
+        let mut depth = f64::INFINITY;
+        for (i, axis) in axes.into_iter().enumerate() {
+            let z = Vec3::from_array(axis).dot(best).abs();
+            if z < depth {
+                index = i;
+                depth = z;
+            }
+        }
+        let span = (union.longest * 1.38).max(1e-4);
+        if !depth.is_finite() || !span.is_finite() {
+            return Err("unrepresentable mount comparison".into());
+        }
+        Ok((index, union.center, span))
+    }
+}
+
+impl WitnessMap {
+    fn dimensions_mm(target: Vec3, size: f64, scale: f64) -> ([f64; 3], f64) {
+        ((target * 1000.).to_array(), 1000. * size / scale)
+    }
+
+    /// Unrounded camera parameters for replay. Preserve division by the
+    /// stored inverse distance rather than multiplying by its reciprocal.
+    pub fn redraw(
+        center: Vec3,
+        forward: Vec3,
+        inverse: f64,
+        scale: f64,
+        size: f64,
+    ) -> Result<([f64; 3], f64, Option<[f64; 3]>), String> {
+        if !forward.is_finite() || !inverse.is_finite() || inverse < 0.
+            || !scale.is_finite() || scale <= 0. || !size.is_finite() || size <= 0.
+        {
+            return Err("invalid stored view".into());
+        }
+        let (target, span) = Self::dimensions_mm(center, size, scale);
+        let eye = (inverse > 0.).then(|| ((center - forward / inverse) * 1000.).to_array());
+        if !span.is_finite() || target.iter().chain(eye.iter().flatten()).any(|x| !x.is_finite()) {
+            return Err("stored view overflow".into());
+        }
+        Ok((target, span, eye))
+    }
+}
+
+
+impl WitnessMap {
+    fn surface_axes([yaw, elevation]: [f64; 2]) -> [Vec3; 2] {
+        let (s, d) = yaw.to_radians().sin_cos();
+        let (t, e) = (-elevation).to_radians().sin_cos();
+        [Vec3::new(d, 0., -s), Vec3::new(-s * t, e, -d * t)]
+    }
+
+    /// Keep the original camera order: axial and four obliques per side.
+    /// The intermediate rounded view defines the tangent frame at the poles.
+    pub fn surface_views(normal: Vec3) -> Result<[[f64; 2]; 10], String> {
+        fn angles(eye: Vec3) -> Result<[f64; 2], String> {
+            let length = eye.len();
+            if !length.is_finite() || length <= 0. {
+                return Err("Invalid surface direction".into());
+            }
+            let v = eye / length;
+            let degrees = [(-v.x).atan2(-v.z).to_degrees(), v.y.clamp(-1., 1.).asin().to_degrees()];
+            // Round the binary value directly, including half-even decimal ties.
+            Ok(degrees.map(|x| format!("{x:.2}").parse::<f64>().unwrap()))
+        }
+
+        let [right, up] = Self::surface_axes(angles(normal)?);
+        let offset = 38_f64.to_radians().tan();
+        let mut views = [[0.; 2]; 10];
+        for (row, axis) in views.chunks_exact_mut(5).zip([normal, -normal]) {
+            for (view, tangent) in row.iter_mut().zip([Vec3::ZERO, right, -right, up, -up]) {
+                *view = angles(axis + tangent * offset)?;
+            }
+        }
+        Ok(views)
+    }
+}
+
+
+impl WitnessMap {
+    /// Recenter a private corner buffer and bound all probe directions in metres.
+    pub fn surface_probe(points: &mut [[f64; 3]], center: Vec3) -> Result<f64, String> {
+        if points.is_empty() {
+            return Err("Missing surface corners".into());
+        }
+        let mut radius = 0_f64;
+        for row in points {
+            let gap = WitnessGap::measure(center, Vec3::from_array(*row), 0.)?;
+            *row = gap.delta.to_array();
+            radius = radius.max(gap.distance);
+        }
+        Ok((2. * radius / 0.76).max(0.0001))
+    }
+
+    /// Common crop in millimetres for two visible views of the same centered patch.
+    pub fn surface_crop(points: &[[f64; 3]], views: [[f64; 2]; 2]) -> Result<f64, String> {
+        if points.is_empty() || views.iter().any(|[yaw, elevation]| {
+            !(yaw.abs() <= 360. && elevation.abs() <= 90.)
+        }) {
+            return Err("Invalid surface crop".into());
+        }
+        let [[a, b], [c, d]] = views.map(Self::surface_axes);
+        let mut extent = 0_f64;
+        for row in points {
+            let point = Vec3::from_array(*row);
+            if !point.is_finite() {
+                return Err("Invalid surface corner".into());
+            }
+            for axis in [a, b, c, d] {
+                extent = extent.max(point.dot(axis).abs());
+            }
+        }
+        let span = 2000. * extent / 0.74;
+        if !span.is_finite() {
+            return Err("Invalid surface span".into());
+        }
+        Ok(span.max(0.1))
     }
 }
 
@@ -15816,6 +16086,42 @@ impl CopyReceipt {
             retained_points: (0..n).map(|i| (i, i)).collect(),
             retained_faces: (0..m).map(|i| (i, i)).collect(),
         })
+    }
+}
+
+impl CopyReceipt {
+    /// Recover the full attribute lineage of evaluated copies. Persistent IDs
+    /// are kept separately. A reflected shell may reorder its local points.
+    pub fn attribute_origins(
+        source: &crate::mesh::PolyMesh,
+        output: &crate::mesh::PolyMesh,
+        reflection_axis: Option<usize>,
+    ) -> Result<(Vec<usize>, Vec<usize>), String> {
+        let n = source.verts.len();
+        if n == 0 {
+            return Err("Missing source vertices".into());
+        }
+        let count = output.verts.len() / n;
+        let receipt = Self::verify(source, output, count)?;
+        let mut points = Vec::with_capacity(output.verts.len());
+        if let Some(axis) = reflection_axis {
+            if count != 2 || axis > 2 {
+                return Err("Expected one reflected shell".into());
+            }
+            let mut other = crate::mesh::PolyMesh::new();
+            other.verts.extend_from_slice(&output.verts[n..]);
+            for face in &output.faces[source.faces.len()..] {
+                // verify guarantees that every index belongs to this shell.
+                let local: Vec<_> = face.verts.iter().map(|&v| v - n).collect();
+                other.add_face(local, 0, None);
+            }
+            let (reflected, _) = ReflectionChannels::between(source, &other, axis)?;
+            points.extend(0..n);
+            points.extend(reflected);
+        } else {
+            points.extend((0..n).cycle().take(output.verts.len()));
+        }
+        Ok((points, receipt.parents))
     }
 }
 

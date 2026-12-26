@@ -331,6 +331,16 @@ fn project_spans(
 }
 
 /// A layer is one editable brush gesture, potentially crossing multiple charts.
+// Omitting an optional control selects the default. An explicit null must
+// never widen a local stroke to a face or turn an eraser into a paint brush.
+fn supplied<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
@@ -342,10 +352,12 @@ pub struct Layer {
     pub width: f64,
     pub fill: Option<Fill>,
     /// Convex local mask in the same directed surface coordinates as a stroke.
+    #[serde(default, deserialize_with = "supplied")]
     pub clip: Option<Vec<Vec<f64>>>,
     /// Target coverage for the entire filled region, independent of RGB opacity.
     pub alpha: Option<f64>,
     pub pigment: String,
+    #[serde(default, deserialize_with = "supplied")]
     pub mirror: Option<Mirror>,
     #[serde(default = "full")]
     pub pressure: f64,
@@ -354,6 +366,7 @@ pub struct Layer {
     pub opacity: f64,
     #[serde(default)]
     pub seed: u16,
+    #[serde(default, deserialize_with = "supplied")]
     pub brush: Option<Brush>,
 }
 

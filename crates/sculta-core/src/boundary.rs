@@ -6205,3 +6205,156 @@ impl PatchRun {
             .collect()
     }
 }
+
+/// Structural faults are separate from shading and caller metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceFault {
+    Size,
+    Arity(usize),
+    Index(usize),
+    Area(usize),
+    Unused,
+    Marks,
+    Opposite,
+    Contact,
+    Coincident,
+}
+/// Limits in mesh units. The area threshold is inclusive.
+pub struct SurfaceLimits {
+    pub elements: usize,
+    pub arity: usize,
+    pub min_area: f64,
+}
+impl SurfaceLimits {
+    /// Check the index stream before invoking area or incidence queries.
+    pub fn check(&self, mesh: &crate::mesh::PolyMesh) -> Result<(), SurfaceFault> {
+        use SurfaceFault as E;
+        let n = mesh.verts.len();
+        if self.min_area < 0.
+            || !self.min_area.is_finite()
+            || n == 0
+            || n > self.elements
+            || mesh.faces.is_empty()
+            || mesh.faces.len() > self.elements
+            || mesh.verts.iter().any(|v| !v.is_finite())
+        {
+            return Err(E::Size);
+        }
+        let mut visited = vec![None; n];
+        for (id, face) in mesh.faces.iter().enumerate() {
+            if !(3..=self.arity).contains(&face.verts.len()) {
+                return Err(E::Arity(id));
+            }
+            for &point in &face.verts {
+                if visited.get_mut(point).ok_or(E::Index(id))?.replace(id) == Some(id) {
+                    return Err(E::Index(id));
+                }
+            }
+            let area = mesh.face_area(id);
+            if !area.is_finite() || area < self.min_area {
+                return Err(E::Area(id));
+            }
+        }
+        if visited.iter().any(Option::is_none) {
+            return Err(E::Unused);
+        }
+        Ok(())
+    }
+}
+/// Use after SurfaceLimits::check. Closed sets must also pass the solid checks.
+pub fn manifold_or_open(mesh: &crate::mesh::PolyMesh) -> bool {
+    let report = crate::MeshInvariants::compute(mesh);
+    report.consistent_winding
+        && (
+            report.non_manifold_edges,
+            report.non_manifold_verts,
+            report.degenerate_faces,
+        ) == (0, 0, 0)
+        && (report.boundary_edges != 0 || report.is_valid_solid())
+}
+/// Validate directed edge data and point uniqueness at single precision.
+/// No welding or coordinate edits. With a cut mask, duplicate positions
+/// across components may occur only on marked borders. Marking every
+/// edge permits arbitrary contact between independent sheets.
+pub fn check_sheet_positions(
+    mesh: &crate::mesh::PolyMesh,
+    marks: &[&[u8]],
+    cut_mask: Option<u8>,
+    max_abs: f32,
+) -> Result<(), SurfaceFault> {
+    use crate::invariants::{dsu_find, dsu_union};
+    use SurfaceFault as E;
+    use std::collections::{BTreeMap, BTreeSet};
+    let n = mesh.verts.len();
+    if n > u32::MAX as usize || !max_abs.is_finite() || max_abs < 0. {
+        return Err(E::Size);
+    }
+    if marks.len() != mesh.faces.len() {
+        return Err(E::Marks);
+    }
+    let mask = cut_mask.unwrap_or(0);
+    let mut components: Vec<_> = (0..n as u32).collect();
+    let mut edges = BTreeMap::new();
+    let mut split_all = mask != 0 && !mesh.faces.is_empty();
+    let mut mismatch = false;
+    for (id, (face, &row)) in mesh.faces.iter().zip(marks).enumerate() {
+        let vertices = &face.verts;
+        if !row.is_empty() && row.len() != vertices.len() {
+            return Err(E::Marks);
+        }
+        split_all &= !row.is_empty() && row.iter().all(|v| v & mask != 0);
+        for (i, (a, b)) in sides(vertices).enumerate() {
+            if a >= n || b >= n {
+                return Err(E::Index(id));
+            }
+            if mask != 0 {
+                dsu_union(&mut components, a as u32, b as u32)
+            }
+            if let Some(&bits) = row.get(i) {
+                let (uses, first) = edges
+                    .entry(crate::mesh::edge_key(a, b))
+                    .or_insert((0usize, bits));
+                *uses += 1;
+                mismatch |= *first != bits;
+            }
+        }
+    }
+    let mut eligible = vec![split_all; n];
+    if !split_all && mask != 0 && marks.iter().all(|r| !r.is_empty()) {
+        for ((u, v), (uses, bits)) in edges {
+            if uses == 1 && bits & mask != 0 {
+                eligible[u] = true;
+                eligible[v] = true;
+            }
+        }
+    }
+    let separated = eligible.iter().any(|&v| v);
+    let mut occupied = BTreeMap::new();
+    let mut locations = BTreeSet::new();
+    for (i, &p) in mesh.verts.iter().enumerate() {
+        let xyz = p.to_array().map(|x| x as f32);
+        if !p.is_finite() || xyz.iter().any(|x| x.abs() > max_abs) {
+            return Err(E::Coincident);
+        }
+        let key = xyz.map(|x| if x == 0. { 0 } else { x.to_bits() });
+        if separated
+            && occupied
+                .insert(key, eligible[i])
+                .is_some_and(|prior| !(prior && eligible[i]))
+        {
+            return Err(E::Contact);
+        }
+        let owner = if separated {
+            dsu_find(&mut components, i as u32)
+        } else {
+            0
+        };
+        if !locations.insert((key, owner)) {
+            return Err(E::Coincident);
+        }
+    }
+    if mismatch {
+        return Err(E::Opposite);
+    }
+    Ok(())
+}

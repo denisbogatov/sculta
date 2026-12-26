@@ -4,7 +4,7 @@
 //! Coordinates are stored as f32, while placement and statistics use f64.
 
 use crate::{PolyMesh, curves::poly_area_2d};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 pub type Rect = ([f64; 2], [f64; 2]);
@@ -737,7 +737,8 @@ impl Atlas {
         pixels: u32,
         placement: PixelPlacement<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
-        let packed = self.place_pixels(mesh, coordinates, seams, keys, corners, pixels, placement)?;
+        let packed =
+            self.place_pixels(mesh, coordinates, seams, keys, corners, pixels, placement)?;
         verify_physical_change(coordinates, &packed.0, keys, corners, None)?;
         Ok(packed)
     }
@@ -782,10 +783,8 @@ impl Atlas {
         // infer sharing from equal bounding boxes or material labels.
         let mut copies = Vec::new();
         if !mirrors.is_empty() {
-            let domains = domains
-                .filter(|d| d.len() == keys.len())
-                .ok_or("missing polygon domains")?;
-            let input = self.coverage(mesh, coordinates, keys, mirrors, pixels, gap)?;
+            let input =
+                self.domain_coverage(mesh, coordinates, keys, mirrors, domains, pixels, gap)?;
             if let Some(pair) = input.first_conflict {
                 return Err(format!("undeclared sharing at {pair:?}"));
             }
@@ -797,13 +796,8 @@ impl Atlas {
                 };
                 let (i, j) = (locate(a)?, locate(b)?);
                 let (left, right) = (self.labels[i], self.labels[j]);
-                if domains[i] != domains[j]
-                    || domains[i].0.is_empty()
-                    || self.groups[left].len() != 1
-                    || self.groups[right].len() != 1
-                    || charts.contains(&left) != charts.contains(&right)
-                {
-                    return Err(format!("incompatible mirror domains or selection {a}/{b}"));
+                if charts.contains(&left) != charts.contains(&right) {
+                    return Err(format!("incomplete mirror selection {a}/{b}"));
                 }
                 if charts.contains(&left) {
                     let p = self.rings[i].clone();
@@ -846,7 +840,7 @@ impl Atlas {
             return Err("packing changed UV cuts".into());
         }
         let measured = Self::analyze(mesh, &stored, seams, pixels)?;
-        measured.validate_edit(mesh, &stored, keys, pixels, gap, mirrors)?;
+        measured.validate_edit(mesh, &stored, keys, pixels, gap, mirrors, domains)?;
         Ok((stored, measured))
     }
 
@@ -979,8 +973,12 @@ pub struct BoundaryHit {
     pub coordinates: Vec<[f64; 2]>,
     pub shell_face_ids: Vec<u64>,
     pub distance_pixels: f64,
+    pub outgoing_edge: [u64; 3],
     pub outgoing_cut: bool,
+    pub physical_cut: bool,
     pub opposite_face_id: Option<u64>,
+    pub opposite_edge: Option<[u64; 3]>,
+    pub opposite_coordinates: Option<[[f64; 2]; 2]>,
 }
 
 impl Atlas {
@@ -1025,6 +1023,8 @@ impl Atlas {
                 || n != self.rings[i].len()
                 || n != f.neighbors.len()
                 || n != f.cuts.len()
+                || n != f.physical_cuts.len()
+                || n != f.opposite_coordinates.len()
             {
                 return Err("stale UV pick selection".into());
             }
@@ -1073,9 +1073,87 @@ impl Atlas {
             coordinates: if edge { vec![a, b] } else { vec![a] },
             shell_face_ids: group.iter().map(|&id| keys[id]).collect(),
             distance_pixels,
+            outgoing_edge: [f.polygon, f.vertices[j], f.vertices[next]],
             outgoing_cut: f.cuts[j],
+            physical_cut: f.physical_cuts[j],
             opposite_face_id: f.neighbors[j],
+            opposite_edge: f.neighbors[j].map(|id| [id, f.vertices[next], f.vertices[j]]),
+            opposite_coordinates: f.opposite_coordinates[j]
+                .map(|pair| pair.map(|p| p.map(f64::from))),
         })
+    }
+}
+
+/// Only page faces contribute to bounds and density. Check ownership
+/// against the full island so a narrow page cannot hide another domain.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainSummary {
+    role: String,
+    slot: u32,
+    page_face_ids: Vec<u64>,
+    total_faces: usize,
+    islands: BTreeSet<usize>,
+    shared_islands: BTreeSet<usize>,
+    bounds: Rect,
+    texels_per_unit: Option<[f64; 2]>,
+    invalid_face_ids: Vec<u64>,
+}
+
+impl Atlas {
+    pub fn domain_summary(
+        &self,
+        domains: &[(String, u32)],
+        keys: &[u64],
+        chosen: &[usize],
+        facets: &[Facet],
+    ) -> Result<Vec<DomainSummary>, String> {
+        if domains.len() != self.labels.len()
+            || keys.len() != domains.len()
+            || chosen.len() != facets.len()
+        {
+            return Err("missing UV domain assignments".into());
+        }
+        let mut pages = BTreeMap::new();
+        for (&i, face) in chosen.iter().zip(facets) {
+            if keys.get(i) != Some(&face.polygon) || domains[i].0.is_empty() {
+                return Err("invalid UV domain address".into());
+            }
+            let key = &domains[i];
+            let row = pages.entry(key).or_insert_with(|| DomainSummary {
+                role: key.0.clone(),
+                slot: key.1,
+                page_face_ids: Vec::new(),
+                total_faces: 0,
+                islands: BTreeSet::new(),
+                shared_islands: BTreeSet::new(),
+                bounds: EMPTY,
+                texels_per_unit: None,
+                invalid_face_ids: Vec::new(),
+            });
+            row.page_face_ids.push(face.polygon);
+            let c = self.labels[i];
+            if row.islands.insert(c) && self.groups[c].iter().any(|&p| domains[p] != *key) {
+                row.shared_islands.insert(c);
+            }
+            for axis in 0..2 {
+                row.bounds.0[axis] = row.bounds.0[axis].min(face.bounds.0[axis]);
+                row.bounds.1[axis] = row.bounds.1[axis].max(face.bounds.1[axis]);
+            }
+            if let Some(rate) = face.local_texels_per_unit {
+                let span = row.texels_per_unit.get_or_insert([rate; 2]);
+                span[0] = span[0].min(rate);
+                span[1] = span[1].max(rate);
+            } else {
+                row.invalid_face_ids.push(face.polygon);
+            }
+        }
+        for key in domains {
+            if let Some(row) = pages.get_mut(key) {
+                row.total_faces += 1;
+            }
+        }
+        Ok(pages.into_values().collect())
     }
 }
 
@@ -1085,6 +1163,7 @@ pub struct Facet {
     pub polygon: u64,
     pub vertices: Vec<u64>,
     pub neighbors: Vec<Option<u64>>,
+    opposite_coordinates: Vec<Option<[[f32; 2]; 2]>>,
     pub cuts: Vec<bool>,
     pub physical_cuts: Vec<bool>,
     pub signed_area: f64,
@@ -1148,6 +1227,7 @@ impl Atlas {
             let ring = &mesh.faces[i].verts;
             let start = self.rings[i].start;
             let mut opposite_face_ids = Vec::new();
+            let mut opposite_coordinates = Vec::new();
             let mut cuts = Vec::new();
             let mut physical_cuts = Vec::new();
             let mut bounds = EMPTY;
@@ -1160,6 +1240,7 @@ impl Atlas {
                 );
                 let mate = lookup.get(&(key.1, key.0));
                 opposite_face_ids.push(mate.map(|m| m.owner));
+                opposite_coordinates.push(mate.map(|m| [uv[m.from], uv[m.to]]));
                 cuts.push(lookup[&key].cut(mate, uv, seams));
                 physical_cuts.push(lookup[&key].separated(mate, uv));
                 enclose(&mut bounds, uv[start + j]);
@@ -1203,6 +1284,7 @@ impl Atlas {
                 polygon: polygons[i],
                 vertices: vertices_by_face[i].clone(),
                 neighbors: opposite_face_ids,
+                opposite_coordinates,
                 cuts,
                 physical_cuts,
                 signed_area,
@@ -1300,12 +1382,15 @@ fn reflection(p: &[[f32; 2]], q: &[[f32; 2]]) -> Option<usize> {
 }
 
 impl Atlas {
-    pub fn coverage(
+    /// Honor reflected pairs only for independent whole faces of the same
+    /// nonempty material domain. This does not grant permission to paint.
+    pub fn domain_coverage(
         &self,
         mesh: &PolyMesh,
         uv: &[[f32; 2]],
         keys: &[u64],
         mirrors: &[[u64; 2]],
+        domains: Option<&[(String, u32)]>,
         pixels: u32,
         required: f64,
     ) -> Result<Coverage, String> {
@@ -1331,6 +1416,16 @@ impl Atlas {
             let (Some(&i), Some(&j)) = (index.get(a), index.get(b)) else {
                 return Err("unknown mirror polygon".into());
             };
+            let domains = domains
+                .filter(|d| d.len() == keys.len())
+                .ok_or("missing polygon domains")?;
+            if domains[i] != domains[j]
+                || domains[i].0.is_empty()
+                || self.groups[self.labels[i]].len() != 1
+                || self.groups[self.labels[j]].len() != 1
+            {
+                return Err(format!("incompatible mirror domains {a}/{b}"));
+            }
             let p = &uv[self.rings[i].clone()];
             let q = &uv[self.rings[j].clone()];
             if peers[i].is_some()
@@ -1779,7 +1874,7 @@ impl Atlas {
                     {
                         return Err("straightening changed a cut".into());
                     }
-                    after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[])?;
+                    after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[], None)?;
                     return Ok((out, after));
                 }
                 MatchDensity(key) => {
@@ -1872,7 +1967,7 @@ impl Atlas {
                 ));
             }
         }
-        after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[])?;
+        after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[], None)?;
         Ok((out, after))
     }
 
@@ -1884,8 +1979,9 @@ impl Atlas {
         pixels: u32,
         clearance: f64,
         mirrors: &[[u64; 2]],
+        domains: Option<&[(String, u32)]>,
     ) -> Result<(), String> {
-        let check = self.coverage(mesh, uv, keys, mirrors, pixels, clearance)?;
+        let check = self.domain_coverage(mesh, uv, keys, mirrors, domains, pixels, clearance)?;
         if let Some(pair) = check.first_conflict {
             return Err(format!("UV overlap at polygons {pair:?}"));
         }
@@ -2260,7 +2356,7 @@ impl Atlas {
             return Err("sewing altered another directed boundary".into());
         }
         verify_physical_change(uv, &out, keys, ids, Some((join.fixed, false)))?;
-        after.validate_edit(mesh, &out, keys, pixels, join.clearance, &[])?;
+        after.validate_edit(mesh, &out, keys, pixels, join.clearance, &[], None)?;
         Ok((out, after))
     }
 }
@@ -2451,7 +2547,7 @@ impl Atlas {
             }
         }
         verify_physical_change(uv, &result, keys, ids, None)?;
-        after.validate_edit(mesh, &result, keys, pixels, edit.clearance, &[])?;
+        after.validate_edit(mesh, &result, keys, pixels, edit.clearance, &[], None)?;
         Ok((result, after))
     }
 }
@@ -2907,7 +3003,94 @@ fn box_planes(mesh: &PolyMesh, cuts: &mut [bool]) -> Result<Vec<[f32; 2]>, Strin
     Ok(result)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectionRegion {
+    pub face_ids: Vec<u64>,
+    pub region_pixels: [u32; 3],
+}
+
+/// Reproject complete, detached islands into a square on the existing tile.
+/// A selection may contain collapsed faces, so do not require a valid source
+/// area. The surrounding atlas must still be usable after the repair.
 pub fn project(
+    mesh: &PolyMesh,
+    uv: &[[f32; 2]],
+    seams: &[bool],
+    keys: &[u64],
+    corners: &[Vec<u64>],
+    pixels: u32,
+    method: Projection,
+    gap: f64,
+    rotate: bool,
+    repair: Option<ProjectionRegion>,
+) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    let Some(scope) = repair else {
+        return project_into(
+            mesh, seams, keys, corners, pixels, method, gap, rotate, None,
+        );
+    };
+    if !gap.is_finite() || gap <= 0. {
+        return Err("a repair requires positive final pixel clearance".into());
+    }
+    let input = Atlas::analyze(mesh, uv, seams, pixels)?;
+    let (charts, _) = input.chart_selection(keys, &scope.face_ids)?;
+    if charts.len() == input.groups.len() {
+        return Err("select a proper subset of the atlas for repair".into());
+    }
+    let mut selected: Vec<_> = charts
+        .iter()
+        .flat_map(|&c| input.groups[c].iter().copied())
+        .collect();
+    selected.sort_unstable();
+    let facets = input.inspect(mesh, uv, seams, keys, corners, &selected, usize::MAX)?;
+    let targets: HashSet<_> = scope.face_ids.iter().copied().collect();
+    for face in facets {
+        for (j, neighbor) in face.neighbors.iter().enumerate() {
+            if neighbor.is_some_and(|id| !targets.contains(&id)) && !face.physical_cuts[j] {
+                return Err(format!(
+                    "cut the repair boundary at polygon {}, point {} first",
+                    face.polygon, face.vertices[j]
+                ));
+            }
+        }
+    }
+    let mut patch = PolyMesh::new();
+    patch.verts.clone_from(&mesh.verts);
+    patch.faces = selected.iter().map(|&i| mesh.faces[i].clone()).collect();
+    patch.compact_unused_verts();
+    let slots: Vec<_> = selected
+        .iter()
+        .flat_map(|&i| input.rings[i].clone())
+        .collect();
+    let local_keys: Vec<_> = selected.iter().map(|&i| keys[i]).collect();
+    let local_ids: Vec<_> = selected.iter().map(|&i| corners[i].clone()).collect();
+    let local_seams: Vec<_> = slots.iter().map(|&i| seams[i]).collect();
+    let (rows, _) = project_into(
+        &patch,
+        &local_seams,
+        &local_keys,
+        &local_ids,
+        pixels,
+        method,
+        gap,
+        rotate,
+        Some(scope.region_pixels),
+    )?;
+    let mut output = uv.to_vec();
+    if slots.len() != rows.len() {
+        return Err("repair changed the number of corners".into());
+    }
+    for (slot, row) in slots.into_iter().zip(rows) {
+        output[slot] = row;
+    }
+    let after = Atlas::analyze(mesh, &output, seams, pixels)?;
+    after.chart_selection(keys, &scope.face_ids)?;
+    after.validate_edit(mesh, &output, keys, pixels, gap, &[], None)?;
+    Ok((output, after))
+}
+
+fn project_into(
     mesh: &PolyMesh,
     seams: &[bool],
     keys: &[u64],
@@ -2916,6 +3099,7 @@ pub fn project(
     method: Projection,
     gap: f64,
     rotate: bool,
+    region: Option<[u32; 3]>,
 ) -> Result<(Vec<[f32; 2]>, Atlas), String> {
     let mut cuts = seams.to_vec();
     let (coords, initial) = match method {
@@ -2943,7 +3127,7 @@ pub fn project(
         PixelPlacement {
             rotate,
             gap,
-            region: None,
+            region,
             filter: None,
             domains: None,
             mirrors: &[],
@@ -3014,6 +3198,6 @@ pub fn auto_layout(
     if atlas.groups.len() != stats.charts {
         return Err("automatic charts split after storage".into());
     }
-    atlas.validate_edit(mesh, &out, keys, pixels, gap, &[])?;
+    atlas.validate_edit(mesh, &out, keys, pixels, gap, &[], None)?;
     Ok((out, atlas))
 }
