@@ -5061,15 +5061,7 @@ impl SupportRemoval {
                 .as_slice()
                 .try_into()
                 .map_err(|_| "Expected two adjacent faces")?;
-            let adjacent = crate::mesh::EdgeAdjacency::from_loops(
-                pair.iter().map(|&i| mesh.faces[i].verts.as_slice()),
-            );
-            let mut loops = adjacent.cap_loops()?;
-            if loops.len() != 1 || loops[0].vertices.len() != 6 {
-                return Err("Expected one six-corner perimeter".into());
-            }
-            let mut rim = loops.pop().unwrap().vertices;
-            rim[1..].reverse();
+            let rim = patch_rim(&pair.map(|i| mesh.faces[i].verts.as_slice()), true)?;
             if rim.iter().filter(|&v| mask.contains(v)).count() != 2 {
                 return Err("Support meets another edge of the patch".into());
             }
@@ -5408,6 +5400,100 @@ pub fn profile_offsets(
         if offset.abs() >= minimum {
             out.push((i, unit * offset))
         }
+    }
+    Ok(out)
+}
+
+/// Traverse one oriented polygon patch from its lowest boundary label.
+/// A hole or an inconsistent interior edge makes the rim ambiguous.
+///
+/// ```
+/// use sculta_core::spatial::patch_rim;
+/// let rows:&[&[usize]]=&[&[0,1,4,3], &[1,2,5,4]];
+/// assert_eq!(patch_rim(rows,true).unwrap(), [0,1,2,5,4,3]);
+/// assert!(patch_rim(&[rows[0], &[4,5,2,1]],true).is_err());
+/// ```
+pub fn patch_rim(rows: &[&[usize]], strip: bool) -> Result<Vec<usize>, String> {
+    let graph = crate::mesh::EdgeAdjacency::from_loops(rows.iter().copied());
+    let [border] = <[_; 1]>::try_from(graph.cap_loops()?).map_err(|_| "Expected one patch rim")?;
+    let mut rim = border.vertices;
+    if rim.len() < 3
+        || strip && (rows.iter().any(|q| q.len() != 4) || rim.len() != 2 * rows.len() + 2)
+    {
+        return Err("Invalid patch rim".into());
+    }
+    rim[1..].reverse();
+    Ok(rim)
+}
+
+/// Local corner numbers of each incident polygon in source winding.
+/// Restricting the face list makes boundary status relative to that subset.
+pub struct ElementSides {
+    pub uses: Vec<(usize, Vec<usize>)>,
+    pub length: Option<f64>,
+}
+
+/// Read point or edge uses in request order. Reversing the requested
+/// endpoints never swaps the corner channels of the two polygons.
+///
+/// ```
+/// use sculta_core::{spatial::element_sides, math::Vec3};
+/// let points=[Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::Z];
+/// let rows:&[&[usize]]=&[&[0,1,2], &[0,3,1]];
+/// let result=element_sides(&points,rows,&[vec![1,0],vec![0]]).unwrap();
+/// assert_eq!(result[0].length,Some(1.));
+/// assert_eq!(result[0].uses,[(0,vec![0,1]),(1,vec![2,0])]);
+/// assert_eq!(result[1].uses,[(0,vec![0]),(1,vec![0])]);
+/// ```
+pub fn element_sides(
+    points: &[Vec3],
+    rows: &[&[usize]],
+    requests: &[Vec<usize>],
+) -> Result<Vec<ElementSides>, String> {
+    use std::collections::BTreeMap;
+    let (edges, indices) = crate::boundary::directed_edges(rows)?;
+    let mut wanted = BTreeMap::new();
+    let mut out = Vec::new();
+    for (i, pick) in requests.iter().enumerate() {
+        let (key, length) = match pick.as_slice() {
+            &[a] => ((a, a), None),
+            &[a, b] if a != b => {
+                let x = points.get(a).ok_or("Missing endpoint")?;
+                let y = points.get(b).ok_or("Missing endpoint")?;
+                let d = (*x - *y).len();
+                if !d.is_finite() {
+                    return Err("Invalid edge length".into());
+                }
+                ((a.min(b), a.max(b)), Some(d))
+            }
+            _ => return Err("Expected point or edge".into()),
+        };
+        if wanted.insert(key, i).is_some() {
+            return Err("Repeated element".into());
+        }
+        out.push(ElementSides {
+            uses: Vec::new(),
+            length,
+        });
+    }
+    let mut offset = 0;
+    for (face, row) in rows.iter().enumerate() {
+        for (k, &a) in row.iter().enumerate() {
+            if !points.get(a).is_some_and(|p| p.is_finite()) {
+                return Err("Invalid polygon point".into());
+            }
+            if let Some(&j) = wanted.get(&(a, a)) {
+                out[j].uses.push((face, vec![k]))
+            }
+            let [u, v] = edges[indices[offset + k]].ends;
+            if let Some(&j) = wanted.get(&(u, v)) {
+                out[j].uses.push((face, vec![k, (k + 1) % row.len()]))
+            }
+        }
+        offset += row.len()
+    }
+    if out.iter().any(|x| x.uses.is_empty()) {
+        return Err("Missing element".into());
     }
     Ok(out)
 }
