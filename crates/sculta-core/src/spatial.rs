@@ -7678,6 +7678,212 @@ pub fn affine_channels<const N: usize>(
     Ok(result)
 }
 
+/// One source face and the corresponding trimmed face in local corner order.
+/// Indices refer to their respective meshes. Include only the fan of the
+/// selected vertex, not the complete meshes.
+pub struct TrimFace {
+    pub source: Vec<(usize, Vec3)>,
+    pub child: Vec<(usize, Vec3)>,
+}
+
+/// Reconstruct the unselected gaps around the central vertex. A projected
+/// weld spans two consecutive gaps. Other gaps must be isolated spokes.
+pub struct TrimFan<'a> {
+    faces: &'a [TrimFace],
+    gaps: Vec<Vec<usize>>,
+    origin: Vec3,
+}
+
+impl<'a> TrimFan<'a> {
+    pub fn inspect(
+        center: usize,
+        edges: &[[usize; 2]],
+        faces: &'a [TrimFace],
+    ) -> Result<Self, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut chosen = BTreeSet::new();
+        for &[a, b] in edges {
+            if a == b {
+                return Err("Invalid bevel edge".into());
+            }
+            if a == center || b == center {
+                chosen.insert(if a == center { b } else { a });
+            }
+        }
+        let mut gaps = Vec::new();
+        let mut source = BTreeMap::new();
+        let mut child = BTreeMap::new();
+        let mut count = BTreeMap::new();
+        for row in faces {
+            for (ring, table) in [(&row.source, &mut source), (&row.child, &mut child)] {
+                let mut ids = BTreeSet::new();
+                for &(i, p) in ring {
+                    if !p.is_finite()
+                        || !ids.insert(i)
+                        || table
+                            .insert(i, p)
+                            .is_some_and(|q: Vec3| q.to_array() != p.to_array())
+                    {
+                        return Err("Inconsistent bevel support".into());
+                    }
+                }
+                if ids.len() < 3 {
+                    return Err("Incomplete bevel support".into());
+                }
+            }
+            let n = row.source.len();
+            let k = row
+                .source
+                .iter()
+                .position(|&(v, _)| v == center)
+                .ok_or("Missing bevel vertex")?;
+            let adjacent = [row.source[(k + n - 1) % n].0, row.source[(k + 1) % n].0];
+            for v in adjacent {
+                *count.entry(v).or_insert(0usize) += 1;
+            }
+            gaps.push(
+                adjacent
+                    .into_iter()
+                    .filter(|v| !chosen.contains(v))
+                    .collect(),
+            );
+        }
+        if chosen.len() < 2
+            || chosen.iter().any(|v| !count.contains_key(v))
+            || count.values().any(|&n| n != 2)
+        {
+            return Err("Incomplete bevel fan".into());
+        }
+        Ok(Self {
+            faces,
+            gaps,
+            origin: source[&center],
+        })
+    }
+
+    pub fn projects(&self) -> bool {
+        self.faces.len() == 4 && self.gaps.iter().any(|g| g.len() == 2)
+    }
+
+    /// Verify the two trimmed faces meet strictly inside their shared leg.
+    pub fn check_spokes(&self, bounds: &[usize]) -> Result<(), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut seen = BTreeSet::new();
+        let mut pairs = BTreeMap::new();
+        for (i, gap) in self.gaps.iter().enumerate() {
+            if gap.len() > 1 {
+                return Err("Multiple unselected spokes in a bevel sector".into());
+            }
+            if let Some(&v) = gap.first() {
+                pairs.entry(v).or_insert_with(Vec::new).push(i);
+            }
+        }
+        let bound: BTreeSet<_> = bounds.iter().copied().collect();
+        for (v, pair) in pairs {
+            let &[left, right] = pair.as_slice() else {
+                return Err("Missing bevel spoke face".into());
+            };
+            let a = &self.faces[left];
+            let b = &self.faces[right];
+            let mut matches = a
+                .child
+                .iter()
+                .filter(|(p, _)| bound.contains(p) && b.child.iter().any(|q| q.0 == *p));
+            let &(i, p) = matches.next().ok_or("Missing shared bevel support")?;
+            if matches.next().is_some() || !seen.insert(i) {
+                return Err("Ambiguous shared bevel support".into());
+            }
+            let ray = a
+                .source
+                .iter()
+                .find(|q| q.0 == v)
+                .ok_or("Missing bevel spoke")?
+                .1
+                - self.origin;
+            let d = p - self.origin;
+            let len = ray.len_sq();
+            if !len.is_finite() || len <= 1e-24 {
+                return Err("Degenerate bevel spoke".into());
+            }
+            let t = d.dot(ray) / len;
+            if !(t > 0. && t < 1. && (d - ray * t).len() <= 2e-6) {
+                return Err("Bevel moved a support off the intermediate spoke".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Project the three triangular supports and share only the new common sample.
+    pub fn projected_samples(
+        &self,
+        uv: &[Vec<[f64; 2]>],
+    ) -> Result<(usize, Vec<(usize, [[f64; 2]; 3])>), String> {
+        let region: Vec<_> = self
+            .gaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| (!g.is_empty()).then_some(i))
+            .collect();
+        if !self.projects() || region.len() != 3 || uv.len() != self.faces.len() {
+            return Err("Projected bevel needs three continuous UV trims".into());
+        }
+        let mut shared = self.faces[region[0]].child.iter().filter(|q| {
+            region
+                .iter()
+                .all(|&i| self.faces[i].child.iter().any(|p| p.0 == q.0))
+        });
+        let p = shared
+            .next()
+            .ok_or("Missing projected bevel intersection")?
+            .0;
+        if shared.next().is_some() {
+            return Err("Ambiguous projected bevel intersection".into());
+        }
+        let mut result = Vec::new();
+        let mut mean = [0.; 2];
+        let mut slots = Vec::new();
+        for i in region {
+            let row = &self.faces[i];
+            if row.source.len() != 3 || row.child.len() != 3 || uv[i].len() != 3 {
+                return Err("Projected bevel requires triangular supports".into());
+            }
+            let src = std::array::from_fn(|k| row.source[k].1);
+            let dst: [Vec3; 3] = std::array::from_fn(|k| row.child[k].1);
+            let mut samples = [[0.; 2]; 3];
+            for (k, (w, residual)) in leg_coordinates(src, &dst)?.into_iter().enumerate() {
+                let common = row.child[k].0 == p;
+                let side = self.gaps[i].len() == 1;
+                if (residual.len() > 2e-6) != (common && side)
+                    || (common && !side && w.iter().any(|&x| x < -2e-5))
+                {
+                    return Err("Projected bevel missed the intermediate face".into());
+                }
+                for (t, x) in samples[k].iter_mut().enumerate() {
+                    *x = (0..3).map(|j| w[j] * uv[i][j][t]).sum();
+                    if !x.is_finite() {
+                        return Err("Invalid projected sample".into());
+                    }
+                    if common {
+                        mean[t] += *x;
+                    }
+                }
+                if common {
+                    slots.push(k);
+                }
+            }
+            result.push((i, samples));
+        }
+        let mean = mean.map(|x| x / 3.);
+        if !mean.iter().all(|x| x.is_finite()) {
+            return Err("Invalid projected mean".into());
+        }
+        for ((_, samples), k) in result.iter_mut().zip(slots) {
+            samples[k] = mean;
+        }
+        Ok((p, result))
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
