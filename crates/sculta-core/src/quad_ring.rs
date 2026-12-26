@@ -1555,6 +1555,77 @@ pub struct EdgeTurn {
     pub basis: [[f64; 3]; 3],
 }
 
+/// Find the single opposing quadrilateral seated strictly inside a host
+/// quad. Both meshes must already be in the same coordinate system. This
+/// only verifies support on one side of the plane, not solid interference.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::seated_quad,math::Vec3};
+/// let panel=make_box(6.,6.,2.,1);
+/// let mut fitting=make_box(2.,2.,2.,1);
+/// let top=panel.faces.iter().position(|f| f.verts.iter().all(|&i| panel.verts[i].z>0.)).unwrap();
+/// for v in &mut fitting.verts {*v=*v+Vec3::Z*2.;}
+/// assert!(seated_quad(&panel,top,&fitting,1e-6).is_ok());
+/// for v in &mut fitting.verts {*v=*v+Vec3::X*2.;}
+/// assert!(seated_quad(&panel,top,&fitting,1e-6).is_err());
+/// ```
+pub fn seated_quad(
+    panel: &PolyMesh,
+    face: usize,
+    fitting: &PolyMesh,
+    tolerance: f64,
+) -> Result<usize, String> {
+    let anchor = crate::spatial::FaceAnchor::measure(panel, face, 1e-10)?;
+    let normal = Vec3::from_array(anchor.basis.map(|row| row[2]));
+    let ids = &panel.faces[face].verts;
+    if ids.len() != 4 || !tolerance.is_finite() || tolerance < 0. {
+        return Err("expected quad support and finite tolerance".into());
+    }
+    let rim: [Vec3; 4] = std::array::from_fn(|i| panel.verts[ids[i]]);
+    let depth = |v: Vec3| (v - rim[0]).dot(normal);
+    if rim.iter().any(|&v| depth(v).abs() > tolerance) {
+        return Err("nonplanar support".into());
+    }
+    let mut raised = false;
+    let mut flush = Vec::with_capacity(fitting.verts.len());
+    for &v in &fitting.verts {
+        let d = depth(v);
+        if !d.is_finite() || d < -tolerance {
+            return Err("fitting crosses support plane".into());
+        }
+        raised |= d > tolerance;
+        flush.push(d.abs() <= tolerance);
+    }
+    if !raised {
+        return Err("fitting has no height".into());
+    }
+    let mut seat = None;
+    for (i, f) in fitting.faces.iter().enumerate() {
+        if f.verts.len() < 3 || f.verts.iter().any(|&j| j >= flush.len()) {
+            return Err("invalid fitting polygon".into());
+        }
+        if f.verts.iter().all(|&j| flush[j]) && (f.verts.len() != 4 || seat.replace(i).is_some()) {
+            return Err("expected a single seated quad".into());
+        }
+    }
+    let index = seat.ok_or("no flush face")?;
+    let bottom: [Vec3; 4] = std::array::from_fn(|i| fitting.verts[fitting.faces[index].verts[i]]);
+    let contains = |ring: &[Vec3; 4], axis: Vec3, samples: &[Vec3]| {
+        (0..4).all(|i| {
+            let inward = axis.cross(ring[(i + 1) % 4] - ring[i]);
+            let margin = tolerance * inward.len();
+            let inside = |&p: &Vec3| (p - ring[i]).dot(inward) > margin;
+            inside(&ring[(i + 2) % 4]) && inside(&ring[(i + 3) % 4]) && samples.iter().all(inside)
+        })
+    };
+    if !contains(&rim, normal, &bottom)
+        || !contains(&bottom, -normal, &[fitting.face_centroid(index)])
+    {
+        return Err("expected a convex opposing seat strictly inside the support".into());
+    }
+    Ok(index)
+}
+
 impl EdgeTurn {
     /// Verify a packed transform against a second endpoint buffer.
     /// Recheck the incident polygons with the ordered edge used for the turn.
