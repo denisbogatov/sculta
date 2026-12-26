@@ -5777,14 +5777,14 @@ pub fn edge_bends(
 /// fit. Suggestions do not prove identity or authorize an edit.
 ///
 /// ```
-/// use sculta_core::{spatial::{peer_points,peer_polygon},math::Vec3};
+/// use sculta_core::{spatial::{peer_points,peer_polygons},math::Vec3};
 /// let a=[Vec3::ZERO, Vec3::X, Vec3::X+Vec3::Y, Vec3::Y];
 /// let b=a.map(|p|p+Vec3::X*4.);
 /// let f=peer_points(&a,&b,true).unwrap().unwrap();
 /// let r=peer_points(&b,&a,true).unwrap().unwrap();
 /// assert_eq!(f,[Some(1),Some(0),Some(3),Some(2)]);
-/// assert_eq!(peer_polygon(&[0,1,2,3], &[&[0,1,2,3]], &f,&r).unwrap().unwrap().0,0);
-/// assert!(peer_polygon(&[0,1,2,3], &[&[0,2,1,3]], &f,&r).unwrap().is_none());
+/// assert_eq!(peer_polygons(&[&[0,1,2,3]], &[&[0,1,2,3]], &f,&r).unwrap(),[Some(0)]);
+/// assert!(peer_polygons(&[&[0,1,2,3]], &[&[0,2,1,3]], &f,&r).unwrap()[0].is_none());
 /// ```
 pub fn peer_points(
     source: &[Vec3],
@@ -5847,42 +5847,6 @@ pub fn peer_points(
             .map(|(i, d)| (d < large).then_some(i))
             .collect(),
     ))
-}
-
-/// Find a unique matching cycle in either winding. Every target vertex
-/// must return to the same source corner under the independent reverse fit.
-pub fn peer_polygon(
-    row: &[usize],
-    faces: &[&[usize]],
-    forward: &[Option<usize>],
-    reverse: &[Option<usize>],
-) -> Result<Option<(usize, Vec<usize>)>, String> {
-    let mut ids = Vec::with_capacity(row.len());
-    for &i in row {
-        let Some(j) = *forward.get(i).ok_or("Missing source label")? else {
-            return Ok(None);
-        };
-        if *reverse.get(j).ok_or("Missing peer label")? != Some(i) {
-            return Ok(None);
-        }
-        ids.push(j);
-    }
-    let key = patch_key(&(0..ids.len()).collect::<Vec<_>>(), &ids)?;
-    let mut other = key.clone();
-    other[1..].reverse();
-    let mut found = None;
-    for (j, &target) in faces.iter().enumerate() {
-        if target.len() != ids.len() || !target.contains(&key[0]) {
-            continue;
-        }
-        let candidate = patch_key(&(0..target.len()).collect::<Vec<_>>(), target)?;
-        if candidate == key || candidate == other {
-            if found.replace(j).is_some() {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(found.map(|j| (j, ids)))
 }
 
 /// Display folds for every quad and incident bend angles for interior
@@ -5954,6 +5918,222 @@ impl SurfaceBends {
         }
         Ok(out)
     }
+}
+
+/// Index both surfaces once. Match unique cycles (either winding) only
+/// where each target corner maps back to its source. Results follow source rows.
+pub fn peer_polygons(
+    rows: &[&[usize]],
+    faces: &[&[usize]],
+    forward: &[Option<usize>],
+    reverse: &[Option<usize>],
+) -> Result<Vec<Option<usize>>, String> {
+    use crate::mesh::DirectedFaceIndex;
+    fn cycle(row: &[usize], labels: &[usize]) -> Result<Vec<usize>, String> {
+        let mut key = patch_key(row, labels)?;
+        if key[1] > key[key.len() - 1] {
+            key[1..].reverse()
+        }
+        Ok(key)
+    }
+    fn cycles(rows: &[&[usize]], count: usize) -> Result<Vec<Vec<usize>>, String> {
+        let labels = (0..count).collect::<Vec<_>>();
+        rows.iter().map(|row| cycle(row, &labels)).collect()
+    }
+    let source = cycles(rows, forward.len())?;
+    let target = cycles(faces, reverse.len())?;
+    let mut left = DirectedFaceIndex::new(source.iter().map(Vec::as_slice));
+    let mut right = DirectedFaceIndex::new(target.iter().map(Vec::as_slice));
+    let mut out = vec![None; rows.len()];
+    for (i, key) in source.iter().enumerate() {
+        if left.take(key).is_none() {
+            continue;
+        }
+        let Some(ids) = key
+            .iter()
+            .map(|&v| forward[v].filter(|&j| reverse.get(j) == Some(&Some(v))))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let mapped = cycle(&(0..ids.len()).collect::<Vec<_>>(), &ids)?;
+        out[i] = right.take(&mapped).map(|p| p.0);
+    }
+    Ok(out)
+}
+/// Single-axis correction suggested by a four-point surface pick.
+/// The caller still has to validate the full edited mesh and its attachments.
+pub struct CornerLevel {
+    pub picks: [usize; 4],
+    pub vertex: usize,
+    pub axis: usize,
+    pub displacement: f64,
+    pub checked: usize,
+    pub neighbors: usize,
+    pub worst: Option<usize>,
+    pub increase: f64,
+    pub before: f64,
+    pub after: f64,
+}
+
+/// Try the plane through the other three picked points and measure how
+/// the edit affects neighboring folds. Lengths are metres, angles radians.
+/// Restrict perpendicular returns to convex, consistently oriented corners.
+///
+/// ```
+/// use sculta_core::{spatial::level_corner, math::Vec3};
+/// let p=[Vec3::ZERO,Vec3::X,Vec3::new(1.,1.,0.05),Vec3::Y];
+/// let result=level_corner(&p,&[&[0,1,2,3]],&[0],[1,2,3]).unwrap().unwrap();
+/// assert_eq!(result.axis,2);
+/// assert!(result.after<1e-6 && result.before>0.01);
+/// ```
+pub fn level_corner(
+    points: &[Vec3],
+    rows: &[&[usize]],
+    region: &[usize],
+    axes: [i8; 3],
+) -> Result<Option<CornerLevel>, String> {
+    use crate::boundary::{CornerTriangulator, PolygonFrame, quad_fold};
+    use std::collections::BTreeSet;
+    if !(1..=2).contains(&region.len()) || region.iter().any(|&i| i >= rows.len()) {
+        return Err("Expected one picked quad or a triangle pair".into());
+    }
+    let ring = region
+        .iter()
+        .flat_map(|&i| rows[i].iter().copied())
+        .collect::<BTreeSet<_>>();
+    if (region.len() == 1 && rows[region[0]].len() != 4) || ring.len() != 4 {
+        return Ok(None);
+    }
+    if let &[i, j] = region {
+        if i == j
+            || rows[i].len() != 3
+            || rows[j].len() != 3
+            || patch_rim(&[rows[i], rows[j]], false)?.len() != 4
+        {
+            return Ok(None);
+        }
+    }
+    let size = Envelope::measure(points.iter().copied())?.size.len();
+    let mut support = Vec::new();
+    let coords = |row: &[usize], v: &[Vec3]| {
+        row.iter()
+            .map(|&id| v.get(id).map(|p| p.to_array()).ok_or("Unknown corner"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let frame = |row: &[usize]| PolygonFrame::measure(&coords(row, points)?, true, 1e-14);
+    let main = frame(rows[region[0]])?.normal;
+    let mut panel = Vec::new();
+    let mut adjacent = Vec::new();
+    let fold = |v: &[Vec3], row: &[usize]| -> Result<f64, String> {
+        let q: [usize; 4] = row.try_into().map_err(|_| "Expected four corners")?;
+        let p = signed_axes(&q.map(|j| v[j]), axes)?;
+        let split = CornerTriangulator::default()
+            .triangles(&p.iter().map(|x| x.to_array()).collect::<Vec<_>>())?;
+        Ok(quad_fold(
+            &q.map(|j| v[j].to_array()),
+            split
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Missing diagonal")?,
+        )?
+        .1)
+    };
+    for (i, &row) in rows.iter().enumerate() {
+        if !row.iter().any(|v| ring.contains(v)) {
+            continue;
+        }
+        let info = frame(row)?;
+        if info.normal.dot(main) > 0.82 {
+            panel.push(row)
+        }
+        if row.len() == 4 && !region.contains(&i) {
+            adjacent.push((i, fold(points, row)?))
+        }
+        support.push((row, info));
+    }
+    if panel.is_empty() || panel.len() > 40 {
+        return Ok(None);
+    }
+    let measures = |v: &[Vec3]| PatchMeasures::read(v, &panel, axes, 0.00025);
+    let before = measures(points)?;
+    let deg = |r: f64| (r.to_degrees() * 100.).round_ties_even() / 100.;
+    let mut best = None;
+    let mut edited = points.to_vec();
+    for &id in &ring {
+        let mut fixed = ring.iter().filter(|&&v| v != id).map(|&v| points[v]);
+        let a = fixed.next().unwrap();
+        let normal = (fixed.next().unwrap() - a).cross(fixed.next().unwrap() - a);
+        let n = normal.to_array();
+        let mut axis = 0;
+        for i in 1..3 {
+            if n[i].abs() > n[axis].abs() {
+                axis = i
+            }
+        }
+        if n[axis].abs() < 1e-12 {
+            continue;
+        }
+        let d = (a - points[id]).dot(normal) / n[axis];
+        if !(d.abs() > 1e-5 && d.abs() < size * 0.1) {
+            continue;
+        }
+        let d = (d * 1e6).round_ties_even() / 1e6;
+        edited[id] = points[id] + [Vec3::X, Vec3::Y, Vec3::Z][axis] * d;
+        let mut valid = true;
+        for (row, info) in &support {
+            if row.contains(&id) && info.minimum_turn(&coords(row, &edited)?, 0.00025) <= 0. {
+                valid = false;
+                break;
+            }
+        }
+        let candidate = if valid { measures(&edited).ok() } else { None };
+        let mut worst = None;
+        let mut increase = 0f64;
+        if candidate.is_some() {
+            for &(i, old) in &adjacent {
+                if !rows[i].contains(&id) {
+                    continue;
+                }
+                let Ok(next) = fold(&edited, rows[i]) else {
+                    valid = false;
+                    break;
+                };
+                let change = deg(next) - deg(old);
+                if change > 0. && change >= increase {
+                    increase = change;
+                    worst = Some(i)
+                }
+            }
+        }
+        edited[id] = points[id];
+        let Some(after) = candidate else { continue };
+        if !valid
+            || deg(after.draw) >= deg(before.draw) - 1.
+            || deg(after.fold) > deg(before.fold) + 1.
+        {
+            continue;
+        }
+        let score = ((deg(after.draw) * 10.).round_ties_even(), increase, d.abs());
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((
+                score,
+                CornerLevel {
+                    picks: ring.iter().copied().collect::<Vec<_>>().try_into().unwrap(),
+                    vertex: id,
+                    axis,
+                    displacement: d,
+                    checked: panel.len(),
+                    neighbors: adjacent.len(),
+                    worst,
+                    increase: increase.to_radians(),
+                    before: before.draw,
+                    after: after.draw,
+                },
+            ));
+        }
+    }
+    Ok(best.map(|(_, proposal)| proposal))
 }
 
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
