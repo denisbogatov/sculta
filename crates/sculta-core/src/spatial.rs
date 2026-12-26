@@ -1879,15 +1879,77 @@ pub fn grid_labels(points: &[Vec3], scale: f64) -> Result<Vec<usize>, String> {
     if !scale.is_finite() || scale <= 0. {
         return Err("Expected positive finite grid scale".into());
     }
-    let mut cells = std::collections::HashMap::new();
-    points
-        .iter()
-        .map(|&point| {
-            let key = crate::import::exact_position_key(grid_cell(point, scale)?);
-            let next = cells.len();
-            Ok(*cells.entry(key).or_insert(next))
+    first_labels(
+        points
+            .iter()
+            .map(|&point| grid_cell(point, scale).map(crate::import::exact_position_key)),
+    )
+}
+
+/// Assign dense indices to source identifiers in order of first use. Callers
+/// can include a node identifier to keep equal local labels distinct.
+pub fn first_labels<K: std::hash::Hash + Eq>(
+    keys: impl IntoIterator<Item = Result<K, String>>,
+) -> Result<Vec<usize>, String> {
+    let mut labels = std::collections::HashMap::new();
+    keys.into_iter()
+        .map(|key| {
+            let next = labels.len();
+            Ok(*labels.entry(key?).or_insert(next))
         })
         .collect()
+}
+
+/// Recover a missing translation from independently rounded box endpoints.
+/// Match only exact positions within this one node. Reject scale changes
+/// outside absolute + relative * measured span, per axis.
+///
+/// ```
+/// use sculta_core::{spatial::placed_corners,math::Vec3};
+/// let (points,ids)=placed_corners(&[Vec3::X,Vec3::ZERO,Vec3::X],Vec3::Y,Vec3::X+Vec3::Y,0.,0.).unwrap();
+/// assert_eq!(ids,[0,1,0]);
+/// assert_eq!(points[1],Vec3::Y);
+/// ```
+pub fn placed_corners(
+    points: &[Vec3],
+    low: Vec3,
+    high: Vec3,
+    absolute: f64,
+    relative: f64,
+) -> Result<(Vec<Vec3>, Vec<usize>), String> {
+    if !low.is_finite()
+        || !high.is_finite()
+        || ![absolute, relative]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+    {
+        return Err("invalid placement bounds or tolerance".into());
+    }
+    let source = Envelope::measure(points.iter().copied())?;
+    for (want, have) in (high - low)
+        .to_array()
+        .into_iter()
+        .zip(source.size.to_array())
+    {
+        let tolerance = absolute + relative * have;
+        if !want.is_finite()
+            || want < 0.
+            || !tolerance.is_finite()
+            || (want - have).abs() > tolerance
+        {
+            return Err("incompatible coordinate spans".into());
+        }
+    }
+    let shift = (low + high - source.bounds.min - source.bounds.max) * 0.5;
+    let placed: Vec<_> = points.iter().map(|&p| p + shift).collect();
+    let ids = first_labels(placed.iter().map(|&p| {
+        if p.is_finite() {
+            Ok(crate::import::exact_position_key(p))
+        } else {
+            Err("invalid translated position".into())
+        }
+    }))?;
+    Ok((placed, ids))
 }
 
 /// Reflect an ordered set without changing its indexing.
