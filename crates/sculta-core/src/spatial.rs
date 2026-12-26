@@ -10,6 +10,11 @@ use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
+#[path = "fbx_frame.rs"]
+pub mod fbx_frame;
+#[path = "interchange.rs"]
+pub mod interchange;
+
 /// Whether a clearance evaluation used exact analytic cylinder surfaces or fell back to mesh triangles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2733,6 +2738,46 @@ pub fn signed_axes(points: &[Vec3], axes: [i8; 3]) -> Result<Vec<Vec3>, String> 
             })))
         })
         .collect()
+}
+
+/// Translate an import seed before the worker welds equal positions.
+/// Signed zero must compare equal, just as in the native importer.
+pub fn exchange_seed(points: &[[f64; 3]], pivot: Vec3) -> Result<Vec<Vec3>, String> {
+    let mut keys = std::collections::HashSet::with_capacity(points.len());
+    points.iter().map(|&p| {
+        let placed = Vec3::from_array(p) + pivot;
+        if !placed.is_finite() || !keys.insert(crate::import::exact_position_key(placed)) {
+            return Err("unrepresentable or coincident control points".into());
+        }
+        Ok(placed)
+    }).collect()
+}
+
+impl Envelope {
+    /// Recover fractions from actual placed samples. On a collapsed axis
+    /// inspect the original local offsets: rounding the placed positions can
+    /// hide a nonzero offset. With no offsets, validate saved fractions.
+    pub fn exchange_pivot(&self, value: Vec3, local: Option<&[[f64; 3]]>) -> Result<Vec3, String> {
+        let mut result = value.to_array();
+        let delta = (value - self.bounds.min).to_array();
+        for (i, span) in self.size.to_array().into_iter().enumerate() {
+            if span == 0. {
+                if local.map_or(result[i] != 0., |rows| rows.iter().any(|p| p[i] != 0.)) {
+                    return Err("ambiguous planar pivot".into());
+                }
+                if local.is_some() {
+                    result[i] = 0.;
+                }
+            } else if local.is_some() {
+                result[i] = delta[i] / span;
+            }
+        }
+        let pivot = Vec3::from_array(result);
+        if !value.is_finite() || !pivot.is_finite() {
+            return Err("invalid pivot".into());
+        }
+        Ok(pivot)
+    }
 }
 
 fn oriented_fraction(local: Vec3, axes: [i8; 3]) -> Result<Vec3, String> {
