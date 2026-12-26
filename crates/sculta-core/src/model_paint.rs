@@ -797,6 +797,15 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
     }
     if let Some(old) = &finish.transfer {
         require_ancestry(old, &finish.faces, &layers)?;
+        // Reflections must use the same geometry that passed transfer validation.
+        if layers.iter().any(|layer| layer.mirror.is_some())
+            && finish
+                .points
+                .as_ref()
+                .is_some_and(|points| points != &old.after)
+        {
+            return Err("Reflected paint points differ from the transfer geometry".into());
+        }
     }
     let faces = index_faces(&finish.faces)?;
     let mut passes = Vec::new();

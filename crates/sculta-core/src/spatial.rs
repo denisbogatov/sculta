@@ -2871,6 +2871,55 @@ impl DrawRanges {
     }
 }
 
+/// Round signed lengths after converting the complete row to millimetres.
+fn metric_lengths<const N: usize>(raw: [f64; N], places: usize) -> Result<[f64; N], String> {
+    let mut mm = [0.; N];
+    MetricConversion::MetresToMillimetres.convert(&raw, &mut mm)?;
+    for v in &mut mm {
+        *v = crate::packed_decimal::decimal_value(*v, places, crate::packed_decimal::DecimalTie::Even)
+            .ok_or("invalid metric precision")?;
+    }
+    Ok(mm)
+}
+
+/// Z-up section to a Y-up XZ profile: height, area, perimeter, two
+/// bounding corners and two widths. Native minimum Y maps to maximum Z.
+pub fn metric_section(row: [f64; 9], places: usize) -> Result<[f64; 9], String> {
+    let [height, area, perimeter, x0, y0, x1, y1, width, depth] = row;
+    let mut out = metric_lengths([height, 0., perimeter, x0, -y1, x1, -y0, width, depth], places)?;
+    out[1] = crate::packed_decimal::decimal_value(
+        area * 1_000_000., places, crate::packed_decimal::DecimalTie::Even,
+    ).ok_or("invalid section area")?;
+    Ok(out)
+}
+
+/// Compare the raw solid distance, never its rounded presentation value.
+pub fn meets_gap(distance: f64, minimum_mm: f64) -> Result<bool, String> {
+    if !minimum_mm.is_finite() || minimum_mm < 0. {
+        return Err("invalid minimum gap".into());
+    }
+    let mut mm = [0.];
+    MetricConversion::MetresToMillimetres.convert(&[distance], &mut mm)?;
+    Ok(mm[0] >= minimum_mm)
+}
+
+/// A solid gap, signed axis separations and two ordered Z-up witnesses.
+/// Report both witnesses and their difference in Y-up axes. Subtract
+/// before rounding and retain solid gaps below the report resolution.
+pub fn metric_clearance(row: [f64; 10], places: usize) -> Result<[f64; 13], String> {
+    let [distance, gx, gy, gz, ax, ay, az, bx, by, bz] = row;
+    let points = signed_axes(&[Vec3::new(ax, ay, az), Vec3::new(bx, by, bz)], [1, 3, -2])?;
+    let (a, b) = (points[0], points[1]);
+    let d = b - a;
+    let mut out = metric_lengths([
+        distance, gx, gz, gy, a.x, a.y, a.z, b.x, b.y, b.z, d.x, d.y, d.z,
+    ], places)?;
+    if out[0] == 0. {
+        MetricConversion::MetresToMillimetres.convert(&[distance], &mut out[..1])?;
+    }
+    Ok(out)
+}
+
 /// Convert contiguous metric measurements without changing their order.
 /// Squared metres are for comparisons against squared spatial query distances.
 #[derive(Clone, Copy)]
@@ -6078,6 +6127,190 @@ pub fn flow_runs(
         }
     }
     Ok(())
+}
+
+/// Median pitch of internal edges in millimetres and, when defined, the
+/// ratio of supporting to internal pitch. Zero outside pitch is a real ratio.
+pub fn flow_spacing(
+    selected: &[u32], edges: &[[u32; 2]], lengths: &[f64],
+) -> Result<(f64, Option<f64>), String> {
+    if selected.is_empty() || edges.len() != lengths.len() {
+        return Err("Invalid flow selection".into());
+    }
+    let chosen: std::collections::HashSet<_> = selected.iter().copied().collect();
+    let (mut inside, mut outside) = (Vec::new(), Vec::new());
+    for (&[a, b], &length) in edges.iter().zip(lengths) {
+        if a >= b || !length.is_finite() || length < 0. {
+            return Err("Invalid incident edge".into());
+        }
+        match (chosen.contains(&a), chosen.contains(&b)) {
+            (true, true) => inside.push(length),
+            (false, false) => return Err("Unrelated flow edge".into()),
+            _ => outside.push(length),
+        }
+    }
+    let pitch = if inside.is_empty() { 0. } else { pair_median(inside) };
+    let ratio = (pitch > 0. && !outside.is_empty()).then(|| pair_median(outside) / pitch);
+    let mm = pitch * 1000.;
+    if !mm.is_finite() || ratio.is_some_and(|v| !v.is_finite()) {
+        return Err("Invalid flow spacing".into());
+    }
+    Ok((mm, ratio))
+}
+
+/// Measure a supplied principal frame without changing its reported signs.
+/// Only the station traversal chooses a canonical forward direction.
+pub fn flow_sections(
+    points: &[[f64; 3]], axes: [[f64; 3]; 3], counts: &mut [u32],
+) -> Result<(f64, bool, Option<(usize, f64)>), String> {
+    if points.len() != counts.len() || points.len() > 4_000_000 {
+        return Err("Invalid flow sections".into());
+    }
+    let (_, bounds) = WitnessFit::view_bounds(points, axes.map(Vec3::from_array))?;
+    let span = bounds.size.x;
+    if span <= 4. * bounds.size.y.max(bounds.size.z) {
+        return Ok((span, false, None));
+    }
+    let mut forward = Vec3::from_array(axes[0]);
+    if axes[0][strongest_component(axes[0])] < 0. {
+        forward = -forward;
+    }
+    let mut stations: Vec<_> = points.iter().map(|&p| forward.dot(Vec3::from_array(p))).collect();
+    stations.sort_unstable_by(f64::total_cmp);
+    let mut previous = None;
+    let mut gaps = Vec::new();
+    let mut n = 0;
+    for band in stations.chunk_by(|a, b| b - a <= 0.03 * span) {
+        if band.len() < 2 {
+            return Ok((span, true, None));
+        }
+        let center = band.iter().sum::<f64>() / band.len() as f64;
+        if let Some(start) = previous {
+            gaps.push(center - start);
+        }
+        previous = Some(center);
+        counts[n] = band.len() as u32;
+        n += 1;
+    }
+    if n < 3 {
+        return Ok((span, true, None));
+    }
+    let pitch = pair_median(gaps) * 1000.;
+    if !pitch.is_finite() {
+        return Err("Invalid flow station pitch".into());
+    }
+    Ok((span, true, Some((n, pitch))))
+}
+
+/// Ordered path measurements. Directed-edge lengths include the closing
+/// segment of each ring. Its zero chord is not an oriented ring normal.
+pub fn flow_measures(
+    ends: &[[[f64; 3]; 2]], sizes: &[u32], lengths: &[f64], out: &mut [[f64; 4]],
+) -> Result<(), String> {
+    if ends.len() != sizes.len() || sizes.len() != out.len()
+        || lengths.iter().any(|&v| !v.is_finite() || v < 0.)
+    {
+        return Err("Invalid flow measurements".into());
+    }
+    let mut remaining = lengths;
+    for ((pair, &n), row) in ends.iter().zip(sizes).zip(out) {
+        let n = n as usize;
+        if n < 2 || n > remaining.len() {
+            return Err("Invalid segment range".into());
+        }
+        let [a, b] = pair.map(Vec3::from_array);
+        let gap = WitnessGap::measure(a, b, 0.)?;
+        let axis = gap.delta / gap.distance.max(1e-12);
+        let (segments, next) = remaining.split_at(n);
+        remaining = next;
+        let pitch = pair_median(segments.to_vec()) * 1000.;
+        if !pitch.is_finite() {
+            return Err("Invalid flow pitch".into());
+        }
+        *row = [axis.x, axis.y, axis.z, pitch];
+    }
+    if !remaining.is_empty() {
+        return Err("Unclaimed flow lengths".into());
+    }
+    Ok(())
+}
+
+/// Measure a connected rail group from its distinct incident polygons.
+/// Each supporting edge contributes once per rail use of its polygon,
+/// without expanding the repeated polygon rows.
+pub fn flow_support(
+    run: &[[u32; 2]], sizes: &[u32], edges: &[[u32; 2]], lengths: &[f64],
+) -> Result<Option<[f64; 2]>, String> {
+    if run.len() < 3 || run.len() > edges.len() || edges.len() != lengths.len()
+        || edges.len() > 4_000_000 || lengths.iter().any(|&v| !v.is_finite() || v < 0.)
+    {
+        return Err("Invalid flow support".into());
+    }
+    let mut rails = std::collections::HashMap::new();
+    let mut vertices = std::collections::HashSet::new();
+    for &[a, b] in run {
+        if a >= b || rails.insert([a, b], None).is_some() {
+            return Err("Invalid flow rail".into());
+        }
+        vertices.extend([a, b]);
+    }
+    let mut offset = 0;
+    let mut cross = Vec::new();
+    let mut total = 0u64;
+    for &size in sizes {
+        let n = size as usize;
+        if n < 3 || n > edges.len() - offset {
+            return Err("Invalid support polygon".into());
+        }
+        let row = &edges[offset..offset + n];
+        let begin = cross.len();
+        let mut weight = 0u64;
+        for (edge, &span) in row.iter().zip(&lengths[offset..offset + n]) {
+            if edge[0] >= edge[1] {
+                return Err("Invalid support edge".into());
+            }
+            if let Some(length) = rails.get_mut(edge) {
+                if length.replace(span).is_some_and(|prior| prior != span) {
+                    return Err("Inconsistent rail length".into());
+                }
+                weight += 1;
+            } else if edge.iter().all(|i| vertices.contains(i)) {
+                cross.push((span, 0u64));
+            }
+        }
+        if weight == 0 {
+            return Err("Unrelated support polygon".into());
+        }
+        for item in &mut cross[begin..] {
+            item.1 = weight;
+            total += weight;
+        }
+        offset += n;
+    }
+    if offset != edges.len() || rails.values().any(Option::is_none) {
+        return Err("Incomplete flow support".into());
+    }
+    if total == 0 {
+        return Ok(None);
+    }
+    cross.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut rank = 0;
+    let mut lower = None;
+    for (length, weight) in cross {
+        rank += weight;
+        if rank > (total - 1) / 2 {
+            lower.get_or_insert(length);
+        }
+        if rank > total / 2 {
+            let pitch = (lower.unwrap_or(length) + length) * 0.5;
+            let rail = pair_median(rails.into_values().flatten().collect());
+            if !rail.is_finite() || !pitch.is_finite() {
+                return Err("Unrepresentable flow medians".into());
+            }
+            return Ok(Some([rail, pitch]));
+        }
+    }
+    Err("Missing flow median".into())
 }
 
 /// Compare approximate bounds supplied as centres and full extents.
@@ -14690,6 +14923,72 @@ impl ProfileGrid {
         }
         Ok(plan)
     }
+    /// Match whole emitted grids to junctions by boundary vertices. The
+    /// order of equal-width grids need not agree with the source IDs.
+    /// Terminal patches keep the spans established by the emission plan.
+    pub fn bind(
+        &self,
+        rows: &[[usize; 3]],
+        fans: &[(usize, Vec<Vec<usize>>)],
+        cells: &[Vec<usize>],
+    ) -> Result<std::collections::BTreeMap<usize, (usize, usize)>, String> {
+        use std::collections::BTreeMap;
+        let mut plan = self.patches(rows, cells.len())?;
+        let mut pending = BTreeMap::new();
+        let mut corners = BTreeMap::new();
+        for &[vertex, degree, _] in rows {
+            if degree == 1 {
+                continue;
+            }
+            if self.segments < 2 || (self.inward && degree != 3) {
+                return Err("Unsupported bevel fan".into());
+            }
+            pending.insert(vertex, degree);
+            let span @ (start, width) = plan[&vertex];
+            if width == 0 {
+                continue;
+            }
+            let grid = &cells[start..start + width];
+            if self.inward && grid[0].len() != degree {
+                return Err("Inward corner requires a center triangle".into());
+            }
+            for i in 0..degree {
+                let key = if self.inward {
+                    grid[0][i]
+                } else {
+                    *grid[i * self.sector()].first().ok_or("Empty sector face")?
+                };
+                if corners.insert(key, span).is_some() {
+                    return Err("Duplicated bevel grid corner".into());
+                }
+            }
+        }
+        for (vertex, rails) in fans {
+            if pending.remove(vertex) != Some(rails.len()) {
+                return Err("Invalid bevel fan membership".into());
+            }
+            let (_, width) = plan[vertex];
+            let mut start = None;
+            let position = if self.inward { self.midpoint() } else { 0 };
+            for rail in rails {
+                if rail.len() != self.segments + 1 {
+                    return Err("Invalid bevel grid rails".into());
+                }
+                if width != 0 {
+                    let (at, count) = corners.remove(&rail[position]).ok_or("Missing bevel grid")?;
+                    if count != width || *start.get_or_insert(at) != at {
+                        return Err("Crossed bevel grid".into());
+                    }
+                }
+            }
+            plan.insert(*vertex, (start.unwrap_or(0), width));
+        }
+        if !pending.is_empty() || !corners.is_empty() {
+            return Err("Incomplete bevel grid binding".into());
+        }
+        Ok(plan)
+    }
+
 }
 
 /// Convert a measured width or depth to an edge offset ratio.

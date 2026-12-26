@@ -151,6 +151,102 @@ pub fn box_panels(input: &PolyMesh) -> Result<Vec<(usize, usize)>, String> {
     Ok(result)
 }
 
+/// Carry six distinct plane keys through a uniform displacement of one
+/// complete box panel. Ordered corner correspondence is mandatory. The
+/// untouched opposite panel pins the permutation and the outward half-spaces
+/// rule out collapse or inversion. No input is changed on failure.
+pub fn shifted_panel(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+) -> Option<PolyMesh> {
+    use crate::analytic::AnalyticSurface;
+    use crate::boundary::PackingError;
+
+    if source.surfaces.len() != 6 || packed.len() != 8 || source.placement_count != 1
+        || source.render_meta.is_some()
+    {
+        return None;
+    }
+    box_panels(source).ok()?;
+    let ids = crate::spatial::ordered_sources(source, target)?;
+    let mut result = source.clone();
+    let mut changed = [false; 8];
+    let mut displacement = None;
+    for (&id, &p) in ids.iter().zip(&target.verts) {
+        let q = Vec3::from_array(packed[id].map(f64::from));
+        if !q.is_finite() || !p.is_finite()
+            || crate::quad_ring::obj_position(source.verts[id]).map(|x| x as f32) != packed[id]
+            || packed.iter().filter(|&&v| v == packed[id]).count() != 1
+        {
+            return None;
+        }
+        let next = p.to_f32_array();
+        if next != packed[id] {
+            if packed.contains(&next) {
+                return None;
+            }
+            let delta = p - q;
+            let (first, error) = *displacement.get_or_insert((delta, PackingError::between(p, q)));
+            if !error.union(PackingError::between(p, q)).contains(delta - first) {
+                return None;
+            }
+            changed[id] = true;
+        }
+        result.verts[id] = p;
+    }
+    if changed.iter().filter(|&&v| v).count() != 4
+        || !source.faces.iter().any(|f| f.verts.iter().all(|&id| changed[id]))
+    {
+        return None;
+    }
+    let mut used = [false; 6];
+    for (i, face) in source.faces.iter().enumerate() {
+        let key = face.surface?;
+        let index = key.id as usize;
+        if std::mem::replace(used.get_mut(index)?, true)
+            || !crate::quad_ring::planar_convex_quad(&result, i)
+        {
+            return None;
+        }
+        let original = source.surfaces[index];
+        let reference = face.verts[0];
+        let old_normal = source.face_normal(i);
+        let expected = AnalyticSurface::plane(source.verts[reference], old_normal);
+        if !original.is_valid()
+            || !original.same_oriented_plane(key.same_sense, &expected, true, 0.)
+            || face.verts.iter().any(|&v| original.signed_distance(source.verts[v]) != 0.)
+        {
+            return None;
+        }
+        let normal = result.face_normal(i);
+        if normal.dot(old_normal) <= 0. {
+            return None;
+        }
+        let origin = result.verts[reference];
+        let plane = AnalyticSurface::plane(origin, if key.same_sense { normal } else { -normal });
+        if !plane.is_valid() {
+            return None;
+        }
+        for (v, &p) in result.verts.iter().enumerate() {
+            let d = (p - origin).dot(normal);
+            if face.verts.contains(&v) {
+                if d.abs() > 1e-10 * (p - origin).len() {
+                    return None;
+                }
+            } else if d >= 0. {
+                return None;
+            }
+        }
+        // Even a stationary plane may move by the source packing error.
+        // Keep its exact frame if all requested corners still lie on it.
+        if face.verts.iter().any(|&v| original.signed_distance(result.verts[v]) != 0.) {
+            result.surfaces[index] = plane;
+        }
+    }
+    Some(result)
+}
+
 /// Build a closed frame along all twelve edges of an axis-aligned box.
 ///
 /// `width` is the full inset span across a shared edge when the adjacent

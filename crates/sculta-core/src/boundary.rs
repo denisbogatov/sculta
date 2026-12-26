@@ -7840,6 +7840,68 @@ fn same_corner_values(corners: &[usize], layers: &[Vec<Vec<f32>>]) -> bool {
     })
 }
 
+/// Absolute source corners for single-segment vertex trims, in selection order.
+/// A discontinuous fan needs a separately projected cap. Marked sides cannot
+/// be transferred by that projection, including the side entering the vertex.
+pub fn vertex_trim_donors(
+    faces: &[&[usize]],
+    selected: &[usize],
+    incident: &[[usize; 3]],
+    rows: &[usize],
+    starts: &[usize],
+    flags: Option<&[u32]>,
+    layers: &[Vec<Vec<f32>>],
+) -> Result<Vec<Option<usize>>, String> {
+    const INVALID: &str = "Invalid vertex trim channels";
+    let count = *starts.last().ok_or(INVALID)?;
+    if starts.first() != Some(&0)
+        || starts.windows(2).any(|p| p[0] >= p[1])
+        || rows.len() != faces.len()
+        || flags.is_some_and(|f| f.len() != count)
+        || layers.len() > 2
+        || layers.iter().any(|layer| {
+            let width = layer.first().map_or(0, Vec::len);
+            layer.len() != count
+                || !matches!(width, 2 | 4)
+                || layer
+                    .iter()
+                    .any(|v| v.len() != width || v.iter().any(|x| !x.is_finite()))
+        })
+    {
+        return Err(INVALID.into());
+    }
+    let mut fans = BTreeMap::<usize, Vec<usize>>::new();
+    for &[vertex, row, k] in incident {
+        let face = faces.get(row).ok_or(INVALID)?;
+        let index = rows[row];
+        if face.get(k) != Some(&vertex)
+            || index >= starts.len() - 1
+            || starts[index + 1] - starts[index] != face.len()
+        {
+            return Err(INVALID.into());
+        }
+        let outgoing = starts[index] + k;
+        let incoming = if k == 0 {
+            starts[index + 1] - 1
+        } else {
+            outgoing - 1
+        };
+        if flags.is_some_and(|f| f[outgoing] != 0 || f[incoming] != 0) {
+            return Err("Vertex bevel needs unmarked incident edges".into());
+        }
+        fans.entry(vertex).or_default().push(outgoing);
+    }
+    let mut donors = Vec::with_capacity(selected.len());
+    for vertex in selected {
+        let corners = fans.remove(vertex).ok_or(INVALID)?;
+        donors.push(same_corner_values(&corners, layers).then_some(corners[0]));
+    }
+    if !fans.is_empty() {
+        return Err(INVALID.into());
+    }
+    Ok(donors)
+}
+
 impl TrimmedSides {
     pub fn inspect(
         old: &[&[usize]],
