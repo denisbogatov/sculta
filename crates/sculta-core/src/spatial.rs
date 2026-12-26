@@ -6136,6 +6136,130 @@ pub fn level_corner(
     Ok(best.map(|(_, proposal)| proposal))
 }
 
+/// Viewpoint for inspecting a face or one of its boundary segments.
+/// Distances are in metres. A boxed-in view needs isolation of the subject.
+pub struct FaceView {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub fov: f64,
+    pub near: f64,
+    pub isolate: bool,
+}
+impl FaceView {
+    /// Rank by weighted projected double area, excluding small faces
+    /// relative to the squared bounds diagonal. A zero weight skips a row.
+    /// The first face wins an exact tie. Returned scores have area units.
+    pub fn prioritize(
+        points: &[Vec3],
+        rows: &[&[usize]],
+        weights: &[f64],
+        minimum: f64,
+    ) -> Result<Option<(f64, usize)>, String> {
+        if rows.len() != weights.len() || !minimum.is_finite() || minimum < 0. {
+            return Err("Invalid face selection weights".into());
+        }
+        let size = Envelope::measure(points.iter().copied())?
+            .size
+            .len()
+            .max(1e-6);
+        let mut best = None;
+        let mut corners = Vec::new();
+        for (i, (&row, &weight)) in rows.iter().zip(weights).enumerate() {
+            if !weight.is_finite() || weight < 0. {
+                return Err("Expected nonnegative face weight".into());
+            }
+            if weight == 0. {
+                continue;
+            }
+            corners.clear();
+            for &j in row {
+                corners.push(points.get(j).ok_or("Unknown view corner")?.to_array());
+            }
+            let area = crate::boundary::PolygonFrame::measure(&corners, true, 1e-14)?.magnitude;
+            if area <= 0. || area < size * size * minimum {
+                continue;
+            }
+            let score = area * weight;
+            if !score.is_finite() {
+                return Err("Invalid weighted area".into());
+            }
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, i))
+            }
+        }
+        Ok(best)
+    }
+    /// Prefer the normal direction, then test four oblique directions
+    /// against the same surface index. A segment is specified by corner indices.
+    ///
+    /// ```
+    /// use sculta_core::{features::SurfaceRays, math::Vec3, spatial::FaceView};
+    /// let scene=SurfaceRays::new([[Vec3::ZERO,Vec3::X,Vec3::Y]]).unwrap();
+    /// let row=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+    /// let view=FaceView::plan(&row,Some([0,1]),&scene).unwrap();
+    /// assert_eq!(FaceView::prioritize(&row,&[&[0,1,2,3]],&[0.5],0.).unwrap(),Some((1.,0)));
+    /// assert!(!view.isolate && view.eye.z>0.);
+    /// assert!((view.target.y-0.1).abs()<1e-12);
+    /// ```
+    pub fn plan(
+        row: &[Vec3],
+        edge: Option<[usize; 2]>,
+        scene: &crate::features::SurfaceRays,
+    ) -> Result<Self, String> {
+        use crate::boundary::PolygonFrame;
+        use crate::features::Clearance;
+        let frame = PolygonFrame::measure(
+            &row.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+            true,
+            1e-14,
+        )?;
+        if frame.magnitude < 1e-14 {
+            return Err("Missing inspection normal".into());
+        }
+        let mut target = frame.center;
+        if let Some([a, b]) = edge {
+            if a >= row.len() || b >= row.len() || ![1, row.len() - 1].contains(&a.abs_diff(b)) {
+                return Err("Expected consecutive corners".into());
+            }
+            target = target * 0.2 + (row[a] + row[b]) * 0.4;
+        }
+        let distance =
+            (row.iter().map(|&p| (p - target).len()).fold(0., f64::max) * 1.45).max(0.001);
+        let normal = frame.normal;
+        let axis = normal.to_array().map(f64::abs);
+        let i = (0..3).min_by(|&a, &b| axis[a].total_cmp(&axis[b])).unwrap();
+        let tangent = normal.cross([Vec3::X, Vec3::Y, Vec3::Z][i]).normalized();
+        let up = normal.cross(tangent);
+        let mut travel = 0.;
+        let mut direction = normal;
+        for offset in [Vec3::ZERO, up, -up, tangent, -tangent] {
+            let d = (normal + offset * 0.65).normalized();
+            let hit = Clearance::METRES.ahead(scene, target, d, distance * 1.1)?;
+            let available = hit.map_or(distance, |h| h.distance * 0.9);
+            if available > travel {
+                travel = available;
+                direction = d
+            }
+            if available >= distance * 0.95 {
+                break;
+            }
+        }
+        let isolate = travel < distance * 0.42;
+        if isolate {
+            travel = distance;
+            direction = normal
+        }
+        let fov = (2. * (distance * 0.75 / travel).atan()).min(105_f64.to_radians());
+        Ok(Self {
+            eye: target + direction * travel,
+            target,
+            fov,
+            near: (travel * 0.01).max(1e-5),
+            isolate,
+        })
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
