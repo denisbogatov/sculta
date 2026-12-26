@@ -3,6 +3,9 @@
 //! - `section_z(mesh, z)`: exact 2D horizontal cross-section area, perimeter, loop count, and bounds
 //! - `align_mesh` & `place_on_mesh`: relational placement eliminating manual offset arithmetic.
 
+#[path = "pixel_ray.rs"]
+pub mod pixel_ray;
+
 use crate::analytic::{ortho_ref_dir, AnalyticSurface};
 use crate::bvh4::Bvh4;
 use crate::math::{Aabb, Vec3};

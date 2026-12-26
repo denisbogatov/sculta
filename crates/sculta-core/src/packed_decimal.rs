@@ -24,6 +24,21 @@ pub fn decimal_value(value: f64, places: usize, tie: DecimalTie) -> Option<f64> 
     fixed.parse().ok()
 }
 
+/// Round a continuous construction slider to four significant range digits.
+/// Endpoints retain their exact authored values, including narrow intervals.
+pub fn slider_value(value: f64, min: f64, max: f64) -> Option<f64> {
+    let span = max - min;
+    if !span.is_finite() || span <= 0. || !value.is_finite() || value < min || value > max {
+        return None;
+    }
+    if value == min || value == max {
+        return Some(value);
+    }
+    let places = (4. - span.log10().ceil()).clamp(0., 15.) as usize;
+    let input = if value == 0. { 0. } else { value };
+    decimal_value(input, places, DecimalTie::Away).map(|v| v.clamp(min, max))
+}
+
 fn lower_even_half(value: f64, places: usize) -> bool {
     let bits = value.abs().to_bits();
     let exponent = (bits >> 52) as i32;
