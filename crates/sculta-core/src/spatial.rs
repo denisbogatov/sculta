@@ -4172,15 +4172,7 @@ impl RingReversal {
         {
             return Err("invalid flat samples".into());
         }
-        let area = Vec3::from_array(crate::boundary::polygon_vector(
-            points.iter().copied(),
-            true,
-        ));
-        let length = area.len();
-        if !length.is_finite() || length == 0. {
-            return Err("degenerate face".into());
-        }
-        let normal = (area / length).to_array();
+        let normal = ring_unit(points)?.to_array();
         if normals.iter().any(|n| {
             n.iter()
                 .zip(normal)
@@ -4224,6 +4216,112 @@ pub fn check_quad_turns(
         }
     }
     Ok(())
+}
+
+/// Validate outward unit samples on ordered quads, reporting whether
+/// every value is the exact geometric direction. A split direction is
+/// permitted only by callers that retain the original supporting plane.
+///
+/// ```
+/// use sculta_core::spatial::geometric_quad_samples;
+/// let p=[[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]];
+/// let mut n=[[0.,0.,1.];4];
+/// assert_eq!(geometric_quad_samples(&p,&n,1e-6),Ok(true));
+/// n[1]=[0.,0.6,0.8];
+/// assert_eq!(geometric_quad_samples(&p,&n,1e-6),Ok(false));
+/// n[1]=[0.,0.,-1.];
+/// assert!(geometric_quad_samples(&p,&n,1e-6).is_err());
+/// ```
+pub fn geometric_quad_samples(
+    corners: &[[f64; 3]],
+    normals: &[[f64; 3]],
+    epsilon: f64,
+) -> Result<bool, String> {
+    if corners.is_empty()
+        || corners.len() != normals.len()
+        || corners.len() % 4 != 0
+        || !(0.0..1.0).contains(&epsilon)
+    {
+        return Err("invalid quad samples".into());
+    }
+    let mut exact = true;
+    for (ring, rows) in corners.chunks_exact(4).zip(normals.chunks_exact(4)) {
+        let direction = ring_unit(ring)?;
+        for &row in rows {
+            let n = Vec3::from_array(row);
+            if !n.is_finite() || (n.len() - 1.).abs() > epsilon || n.dot(direction) <= epsilon {
+                return Err("expected outward unit corner normals".into());
+            }
+            exact &= row == direction.to_array();
+        }
+    }
+    Ok(exact)
+}
+
+fn ring_unit(points: &[[f64; 3]]) -> Result<Vec3, String> {
+    let area = Vec3::from_array(crate::boundary::polygon_vector(
+        points.iter().copied(),
+        true,
+    ));
+    let length = area.len();
+    if !length.is_finite() || length == 0. {
+        return Err("degenerate face".into());
+    }
+    Ok(area / length)
+}
+
+/// Verify a subset of quads with anchored corner order. Return the
+/// corresponding outgoing edge labels and signed normal samples.
+///
+/// ```
+/// use sculta_core::spatial::quad_donors;
+/// let n=[[0.,0.,1.];8];
+/// let (turned,edges,v)=quad_donors(2,&[1],&[4,7,6,5],Some(&n)).unwrap();
+/// assert!(turned);
+/// assert_eq!(edges,[7,6,5,4]);
+/// assert_eq!(v.unwrap()[0],[0.,0.,-1.]);
+/// assert!(quad_donors(2,&[0],&[0,7,6,5],None).is_err());
+/// ```
+pub fn quad_donors(
+    count: usize,
+    parents: &[usize],
+    corners: &[usize],
+    normals: Option<&[[f32; 3]]>,
+) -> Result<(bool, Vec<usize>, Option<Vec<[f32; 3]>>), String> {
+    let limit = count.checked_mul(4).ok_or("invalid quad count")?;
+    if parents.is_empty()
+        || parents.len().checked_mul(4) != Some(corners.len())
+        || normals.is_some_and(|samples| samples.len() != limit)
+    {
+        return Err("invalid quad streams".into());
+    }
+    let quad = RingReversal::new(4).unwrap();
+    let mut edges = Vec::with_capacity(corners.len());
+    let mut values = normals.map(|_| Vec::with_capacity(corners.len()));
+    let mut turned = false;
+    let mut used = std::collections::BTreeSet::new();
+    for (&face, row) in parents.iter().zip(corners.chunks_exact(4)) {
+        if face >= count || !used.insert(face) {
+            return Err("invalid or repeated donor".into());
+        }
+        let start = 4 * face;
+        let reverse = row[1] == start + quad.corners[1];
+        turned |= reverse;
+        for (j, &i) in row.iter().enumerate() {
+            if i != start + if reverse { quad.corners[j] } else { j } {
+                return Err("unexpected directed donor".into());
+            }
+            edges.push(start + if reverse { quad.outgoing[j] } else { j });
+            if let (Some(samples), Some(out)) = (normals, values.as_mut()) {
+                let n = samples[i];
+                if !n.iter().all(|v| v.is_finite()) {
+                    return Err("invalid normal".into());
+                }
+                out.push(if reverse { n.map(|v| -v) } else { n });
+            }
+        }
+    }
+    Ok((turned, edges, values))
 }
 
 #[inline]
