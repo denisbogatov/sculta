@@ -2984,6 +2984,27 @@ pub fn translated_sources(
     verify_sources(old, new, map)
 }
 
+fn column_fit(
+    axes: [[f64; 3]; 3],
+    lengths: [f64; 3],
+    cutoff: f64,
+    projected: &[[f64; 3]],
+    y: &[[f64; 3]],
+) -> [[f64; 3]; 3] {
+    let mut fit = [[0.; 3]; 3];
+    for i in 0..3 {
+        if lengths[i] <= cutoff {
+            continue;
+        }
+        let mut value = Vec3::ZERO;
+        for (p, &q) in projected.iter().zip(y) {
+            value += Vec3::from_array(q) * p[i];
+        }
+        fit[i] = (value / (lengths[i] * lengths[i])).to_array();
+    }
+    crate::instancing::mat3_mul(&axes, &fit)
+}
+
 fn full_rank(values: [f64; 3], floor: f64, rcond: f64) -> bool {
     let max = values.into_iter().fold(floor, f64::max);
     values.iter().all(|&v| v > rcond * max)
@@ -3024,15 +3045,7 @@ pub fn affine_match(source: &[[f64; 3]], target: &[[f64; 3]], epsilon: f64, rcon
     if !full_rank(lengths, 0., rcond) {
         return false;
     }
-    let mut fit = [[0.; 3]; 3];
-    for i in 0..3 {
-        let mut value = Vec3::ZERO;
-        for (p, &q) in projected.iter().zip(&y) {
-            value += Vec3::from_array(q) * p[i];
-        }
-        fit[i] = (value / (lengths[i] * lengths[i])).to_array();
-    }
-    let matrix = crate::instancing::mat3_mul(&axes, &fit);
+    let matrix = column_fit(axes, lengths, 0., &projected, &y);
     let [a, b, c] = matrix.map(Vec3::from_array);
     if a.dot(b.cross(c)) <= 0. {
         return false;
@@ -4441,6 +4454,136 @@ pub fn band_directions(
         used[j] = true;
     }
     used.into_iter().all(|v| v).then_some(out)
+}
+
+/// Verify one continuous affine chart across two adjacent quads and the
+/// result of a shared inset. Source and target are in directed corner
+/// order. The first six target faces form the rim, then two cap faces,
+/// then all surviving faces in original order.
+pub fn verify_patch_chart(
+    before: &crate::mesh::PolyMesh,
+    after: &crate::mesh::PolyMesh,
+    ids: [usize; 2],
+    original: &[[f32; 2]],
+    current: &[[f32; 2]],
+    fit_tol: f64,
+    sample_tol: f64,
+) -> Result<(), String> {
+    let n = before.faces.len();
+    if after.faces.len() != n + 6
+        || after.verts.len() != before.verts.len() + 6
+        || ids[0] == ids[1]
+        || ids.iter().any(|&i| i >= n)
+        || original.len() != 4 * n
+        || current.len() != 4 * (n + 6)
+        || !fit_tol.is_finite()
+        || fit_tol < 0.
+        || !sample_tol.is_finite()
+        || sample_tol < 0.
+        || original
+            .iter()
+            .chain(current)
+            .flatten()
+            .any(|v| !v.is_finite())
+    {
+        return Err("invalid patch chart layout".into());
+    }
+    for mesh in [before, after] {
+        if mesh
+            .faces
+            .iter()
+            .any(|f| f.verts.len() != 4 || f.verts.iter().any(|&i| i >= mesh.verts.len()))
+            || mesh.verts.iter().any(|p| !p.is_finite())
+        {
+            return Err("expected finite quads".into());
+        }
+    }
+    let coords = |p: [f32; 2]| Vec3::new(p[0] as f64, p[1] as f64, 0.);
+    let origin = before.verts[before.faces[ids[0]].verts[0]];
+    let base = coords(original[4 * ids[0]]);
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    let mut samples = std::collections::BTreeMap::new();
+    let mut patch = crate::mesh::PolyMesh::new();
+    for i in ids {
+        let q = &before.faces[i].verts;
+        patch.add_face(q.to_vec(), 0, None);
+        for (k, &v) in q.iter().enumerate() {
+            let uv = original[4 * i + k];
+            if samples.insert(v, uv).is_some_and(|old| old != uv) {
+                return Err("patch crosses a UV seam".into());
+            }
+            x.push((before.verts[v] - origin).to_array());
+            y.push((coords(uv) - base).to_array());
+        }
+    }
+    let loops = patch.build_adjacency().cap_loops()?;
+    if loops.len() != 1 || loops[0].vertices.len() != 6 || samples.len() != 6 {
+        return Err("expected a six-sided patch".into());
+    }
+    let mut projected = x.clone();
+    let (axes, lengths) = orthogonal_columns(&mut projected)?;
+    let mut uv_columns = y.clone();
+    let (_, uv_lengths) = orthogonal_columns(&mut uv_columns)?;
+    let cutoff = |s: [f64; 3]| s.into_iter().fold(0., f64::max) * 8. * f64::EPSILON;
+    let rank = |s: [f64; 3]| s.iter().filter(|&&v| v > cutoff(s)).count();
+    if rank(lengths) != 2 || rank(uv_lengths) != 2 {
+        return Err("expected rank two for positions and UVs".into());
+    }
+    let fit = column_fit(axes, lengths, cutoff(lengths), &projected, &y);
+    let matrix = std::array::from_fn(|i| fit.map(|row| row[i]));
+    let matches = |p: Vec3, q: Vec3, t: f64| {
+        (p.mul_mat3(&matrix) - q)
+            .to_array()
+            .iter()
+            .all(|v| v.abs() <= t)
+    };
+    if x.iter()
+        .zip(&y)
+        .any(|(&p, &q)| !matches(Vec3::from_array(p), Vec3::from_array(q), fit_tol))
+    {
+        return Err("inconsistent planar chart".into());
+    }
+    for (j, f) in after.faces[..8].iter().enumerate() {
+        for (k, &v) in f.verts.iter().enumerate() {
+            if !matches(
+                after.verts[v] - origin,
+                coords(current[4 * j + k]) - base,
+                sample_tol,
+            ) {
+                return Err("changed patch chart".into());
+            }
+        }
+    }
+    let border = &loops[0].vertices;
+    let mut used = [false; 6];
+    for (j, f) in after.faces[..6].iter().enumerate() {
+        let mut found = (0..6).filter(|&i| {
+            before.verts[border[i]] == after.verts[f.verts[0]]
+                && before.verts[border[(i + 5) % 6]] == after.verts[f.verts[1]]
+        });
+        let i = found.next().ok_or("missing patch donor")?;
+        if found.next().is_some()
+            || std::mem::replace(&mut used[i], true)
+            || current[4 * j] != samples[&border[i]]
+            || current[4 * j + 1] != samples[&border[(i + 5) % 6]]
+        {
+            return Err("ambiguous or changed outer chart edge".into());
+        }
+    }
+    for (j, i) in (0..n).filter(|i| !ids.contains(i)).enumerate() {
+        let k = j + 8;
+        if original[4 * i..4 * i + 4] != current[4 * k..4 * k + 4]
+            || before.faces[i]
+                .verts
+                .iter()
+                .zip(after.faces[k].verts.iter())
+                .any(|(&a, &b)| before.verts[a] != after.verts[b])
+        {
+            return Err("changed exterior chart".into());
+        }
+    }
+    Ok(())
 }
 
 #[inline]
