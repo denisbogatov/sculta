@@ -4988,6 +4988,430 @@ pub fn quad_fan_uv(
     Some(out)
 }
 
+/// Source quads and resulting local loops for the removal of one
+/// regular support. Distance is a diagnostic. Removing a bent side is
+/// lossy even below a caller's display threshold.
+///
+/// ```
+/// use sculta_core::{primitives::make_box,quad_ring::cut_quad_ring,spatial::{SupportRemoval,RemovedBand}};
+/// let base=make_box(1.,1.,1.,0);
+/// let cut=cut_quad_ring(&base,[0,1],&[0.5],1).unwrap();
+/// let strip=SupportRemoval::inspect(&cut.mesh,cut.edges[0],Some(&cut.edges),12).unwrap();
+/// assert!(strip.straight && strip.error==0.);
+/// let kept=cut.source_faces.iter().enumerate().filter(|(i,_)|!strip.patch.ids.contains(i))
+///     .map(|(i,&source)|(source,i)).collect::<Vec<_>>();
+/// let band=RemovedBand{before:&(0..10).collect::<Vec<_>>(),after:&(0..6).collect::<Vec<_>>(),
+///     points:&(0..8).map(|i|(i,i)).collect::<Vec<_>>(),faces:&kept,layers:Default::default()};
+/// assert_eq!(band.donors(&cut.mesh,&base,12).unwrap().len(),4);
+/// ```
+pub struct SupportRemoval {
+    pub patch: FacePatch,
+    pub replacement: Vec<Vec<usize>>,
+    pub error: f64,
+    pub straight: bool,
+    pub loop_ids: Vec<usize>,
+    pub pairs: Vec<[usize; 2]>,
+}
+
+impl SupportRemoval {
+    /// Seed order determines the strip order. An explicit edge selection
+    /// must describe exactly that cycle, with no extras or repetitions.
+    pub fn inspect(
+        mesh: &PolyMesh,
+        seed: [usize; 2],
+        expected: Option<&[[usize; 2]]>,
+        limit: usize,
+    ) -> Result<Self, String> {
+        use std::collections::BTreeSet;
+        let index =
+            crate::quad_ring::QuadLoops::new(mesh.faces.iter().map(|q| q.verts.as_slice()))?;
+        let path = index.trace(seed, limit)?;
+        let ids = path.vertices;
+        let mask = ids.iter().copied().collect::<BTreeSet<_>>();
+        let key = |a: usize, b: usize| [a.min(b), a.max(b)];
+        let cycle = crate::boundary::sides(&ids)
+            .map(|(a, b)| key(a, b))
+            .collect::<Vec<_>>();
+        if let Some(selected) = expected {
+            let set = selected
+                .iter()
+                .map(|&[a, b]| key(a, b))
+                .collect::<BTreeSet<_>>();
+            if selected.len() != cycle.len() || !cycle.iter().all(|e| set.contains(e)) {
+                return Err("Selection is not exactly one closed quad loop".into());
+            }
+        }
+        let graph = mesh.build_adjacency();
+        let point = |i: usize| {
+            mesh.verts
+                .get(i)
+                .copied()
+                .filter(|v| v.is_finite())
+                .ok_or("Missing support vertex")
+        };
+        let mut pairs = Vec::new();
+        let mut rims = Vec::new();
+        let mut error = 0f64;
+        let mut straight = true;
+        for [a, b] in cycle {
+            let pair: [usize; 2] = graph
+                .edge_faces
+                .get(&(a, b))
+                .ok_or("Missing support edge")?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Expected two adjacent faces")?;
+            let adjacent = crate::mesh::EdgeAdjacency::from_loops(
+                pair.iter().map(|&i| mesh.faces[i].verts.as_slice()),
+            );
+            let mut loops = adjacent.cap_loops()?;
+            if loops.len() != 1 || loops[0].vertices.len() != 6 {
+                return Err("Expected one six-corner perimeter".into());
+            }
+            let mut rim = loops.pop().unwrap().vertices;
+            rim[1..].reverse();
+            if rim.iter().filter(|&v| mask.contains(v)).count() != 2 {
+                return Err("Support meets another edge of the patch".into());
+            }
+            for id in [a, b] {
+                let i = rim
+                    .iter()
+                    .position(|&v| v == id)
+                    .ok_or("Missing support corner")?;
+                let origin = point(rim[(i + 5) % 6])?;
+                let axis = point(rim[(i + 1) % 6])? - origin;
+                let delta = point(id)? - origin;
+                let dot = delta.dot(axis);
+                let len2 = axis.len_sq();
+                let t = (dot / len2.max(1e-15)).clamp(0., 1.);
+                let distance = (delta - axis * t).len();
+                if !distance.is_finite() || !len2.is_finite() {
+                    return Err("Invalid support distance".into());
+                }
+                error = error.max(distance);
+                straight &= dot > 0. && dot < len2 && axis.cross(delta).len() <= 1e-10 * len2;
+            }
+            pairs.push(pair);
+            rims.push(rim);
+        }
+        let patches = pairs.iter().flatten().copied().collect::<Vec<_>>();
+        let patch = FacePatch::read(mesh, &patches)?;
+        let replacement = rims
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .filter(|&v| !mask.contains(v))
+                    .map(|v| patch.vertices.binary_search(v).unwrap())
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            patch,
+            replacement,
+            error,
+            straight,
+            loop_ids: ids,
+            pairs,
+        })
+    }
+}
+
+/// Match a single removed cycle in the selected component, with exact
+/// vertex identities and directed corner provenance after renumbering.
+pub struct RemovedBand<'a> {
+    pub before: &'a [usize],
+    pub after: &'a [usize],
+    pub points: &'a [(usize, usize)],
+    pub faces: &'a [(usize, usize)],
+    pub layers: BandLayers<'a>,
+}
+#[derive(Default)]
+pub struct BandLayers<'a> {
+    pub uv: Option<&'a [[f32; 2]]>,
+    pub flags: Option<&'a [u32]>,
+    pub normals: Option<&'a [[f32; 3]]>,
+    pub colors: Option<&'a [[f32; 4]]>,
+}
+
+impl BandLayers<'_> {
+    /// Check the same seam and straightness constraints before and after a removal.
+    pub fn check(
+        &self,
+        old: &PolyMesh,
+        strip: &SupportRemoval,
+    ) -> Result<Vec<std::collections::BTreeMap<usize, usize>>, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let removed = strip.loop_ids.iter().copied().collect::<BTreeSet<_>>();
+        let mut total = 0;
+        let offsets = old
+            .faces
+            .iter()
+            .map(|q| {
+                let s = total;
+                total += q.verts.len();
+                s
+            })
+            .collect::<Vec<_>>();
+        if [
+            self.flags.map(<[_]>::len),
+            self.normals.map(<[_]>::len),
+            self.colors.map(<[_]>::len),
+            self.uv.map(<[_]>::len),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|len| len != total)
+        {
+            return Err("Incomplete dissolve corner data".into());
+        }
+        let mut out = Vec::new();
+        for pair in &strip.pairs {
+            let mut boundary = BTreeMap::new();
+            let mut rows = [[0usize; 4]; 2];
+            for (row, &i) in rows.iter_mut().zip(pair) {
+                let face = &old.faces.get(i).ok_or("Missing support face")?.verts;
+                if face.len() != 4 || face.iter().any(|&v| v >= old.verts.len()) {
+                    return Err("Expected quad support".into());
+                }
+                let start = (0..4)
+                    .find(|&k| !removed.contains(&face[k]) && removed.contains(&face[(k + 1) % 4]))
+                    .ok_or("Missing boundary")?;
+                for k in 0..4 {
+                    let v = face[k];
+                    let index = offsets[i] + k;
+                    if removed.contains(&v) && removed.contains(&face[(k + 1) % 4]) {
+                        if self.flags.is_some_and(|f| f[index] != 0) {
+                            return Err("Cannot dissolve a marked seam or sharp edge".into());
+                        }
+                    } else {
+                        boundary.insert(v, index);
+                    }
+                }
+                *row = std::array::from_fn(|k| offsets[i] + (start + k) % 4);
+            }
+            let first = rows[0][0];
+            if rows.iter().flatten().any(|&i| {
+                self.normals.is_some_and(|a| a[i] != a[first])
+                    || self.colors.is_some_and(|a| a[i] != a[first])
+            }) {
+                return Err("Dissolve requires uniform colors and normals across each pair".into());
+            }
+            let [left, mut right] = rows;
+            right.rotate_left(2);
+            if self
+                .flags
+                .is_some_and(|f| f[left[0]] != f[right[0]] || f[left[2]] != f[right[2]])
+            {
+                return Err("Dissolve would merge differently marked boundary segments".into());
+            }
+            if let Some(uv) = self.uv {
+                if rows.iter().flatten().any(|&i| uv[i] != uv[first]) {
+                    let [l, r] = pair.map(|i| old.faces[i].verts.as_slice());
+                    let [a, m, n, d] = left.map(|k| l[k - offsets[pair[0]]]);
+                    let [u, b, c, v] = right.map(|k| r[k - offsets[pair[1]]]);
+                    if u != m || v != n {
+                        return Err("Invalid shared side".into());
+                    }
+                    let pts = [a, b, c, d, m, n].map(|i| old.verts[i]);
+                    crate::quad_ring::dissolved_quad_uvs(
+                        pts,
+                        left.map(|k| uv[k]),
+                        right.map(|k| uv[k]),
+                    )
+                    .ok_or("Dissolve would remove a UV seam or change the chart")?;
+                }
+            }
+
+            out.push(boundary);
+        }
+        if !strip.straight {
+            return Err("Dissolve cannot merge a bent boundary".into());
+        }
+        Ok(out)
+    }
+}
+
+impl RemovedBand<'_> {
+    /// For each new face, return its two source polygons and source corner
+    /// indices in the order of the new polygon.
+    pub fn donors(
+        &self,
+        old: &PolyMesh,
+        new: &PolyMesh,
+        limit: usize,
+    ) -> Result<Vec<(usize, [usize; 2], [usize; 4])>, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let Some(n) = old.verts.len().checked_sub(new.verts.len()) else {
+            return Err("Unexpected added points".into());
+        };
+        if !(3..=limit).contains(&n)
+            || self.points.len() != new.verts.len()
+            || old.faces.len() != new.faces.len() + n
+            || self.faces.len() + n != new.faces.len()
+        {
+            return Err("Expected one removed loop".into());
+        }
+        crate::boundary::ComponentRemap::new(old.verts.len(), new.verts.len(), self.points)?;
+        crate::boundary::ComponentRemap::new(old.faces.len(), new.faces.len(), self.faces)?;
+        let mut labels = vec![0; new.verts.len()];
+        for &(j, i) in self.points {
+            if old.verts[i] != new.verts[j] {
+                return Err("Support removal moved a retained point".into());
+            }
+            labels[j] = i;
+        }
+        let kept = labels.iter().copied().collect::<BTreeSet<_>>();
+        let before = self.before.iter().copied().collect::<BTreeSet<_>>();
+        let mut removed = BTreeSet::new();
+        for &i in &before {
+            let row = &old.faces.get(i).ok_or("Missing source face")?.verts;
+            removed.extend(row.iter().copied().filter(|v| !kept.contains(v)));
+        }
+        if removed.len() != n {
+            return Err("Incomplete loop membership".into());
+        }
+        let edges = old
+            .build_adjacency()
+            .edge_faces
+            .keys()
+            .filter(|(a, b)| removed.contains(a) && removed.contains(b))
+            .map(|&(a, b)| [a, b])
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if edges.len() != n {
+            return Err("Expected one regular support".into());
+        }
+        let strip = SupportRemoval::inspect(old, edges[0], Some(&edges), limit)?;
+        let boundaries = self.layers.check(old, &strip)?;
+        let known = self.faces.iter().map(|&(j, _)| j).collect::<BTreeSet<_>>();
+        let mut used = self.faces.iter().map(|&(_, i)| i).collect::<BTreeSet<_>>();
+        let mut targets = BTreeMap::new();
+        for &j in self.after {
+            if known.contains(&j) {
+                continue;
+            }
+            let key = patch_key(
+                &new.faces.get(j).ok_or("Missing target face")?.verts,
+                &labels,
+            )?;
+            if targets.insert(key, j).is_some() {
+                return Err("Ambiguous target quad".into());
+            }
+        }
+        let mut out = Vec::new();
+        for ((pair, q), boundary) in strip.pairs.iter().zip(&strip.replacement).zip(boundaries) {
+            let key = patch_key(q, &strip.patch.vertices)?;
+            let j = targets.remove(&key).ok_or("Missing directed output quad")?;
+            if pair.iter().any(|i| !before.contains(i) || !used.insert(*i)) {
+                return Err("Overlapping or unrelated support faces".into());
+            }
+            let indices = new.faces[j]
+                .verts
+                .iter()
+                .map(|&v| {
+                    boundary
+                        .get(&labels[v])
+                        .copied()
+                        .ok_or("Missing boundary donor")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push((
+                j,
+                *pair,
+                indices.try_into().map_err(|_| "Expected one quad")?,
+            ))
+        }
+        if !targets.is_empty() || used.len() != old.faces.len() {
+            return Err("Incomplete dissolve coverage".into());
+        }
+        Ok(out)
+    }
+}
+/// Sample uniformly spaced signed offsets along a normalized interval.
+/// The region is relative to the bounds. A missing dimension lies at 0.5.
+/// The optional parabolic envelope falls to zero on the two transverse
+/// boundaries. Offsets and threshold use the caller's displacement units.
+///
+/// ```
+/// use sculta_core::{spatial::profile_offsets,math::Vec3};
+/// let points=[Vec3::ZERO,Vec3::Y*0.5,Vec3::Y];
+/// let shifts=profile_offsets(&points,[1,2],[[0.;3],[1.;3]],&[0.,0.,2.,4.],true,0.01).unwrap();
+/// assert_eq!(shifts,vec![(1,Vec3::Z),(2,Vec3::Z*4.)]);
+/// ```
+pub fn profile_offsets(
+    points: &[Vec3],
+    [along, axis]: [usize; 2],
+    region: [[f64; 3]; 2],
+    samples: &[f64],
+    fade: bool,
+    minimum: f64,
+) -> Result<Vec<(usize, Vec3)>, String> {
+    if along >= 3
+        || axis >= 3
+        || along == axis
+        || samples.len() < 2
+        || samples.iter().any(|d| !d.is_finite())
+        || !minimum.is_finite()
+        || minimum < 0.
+        || (0..3)
+            .any(|i| !(0. <= region[0][i] && region[0][i] < region[1][i] && region[1][i] <= 1.))
+    {
+        return Err("Invalid displacement profile".into());
+    }
+    let bounds = Envelope::measure(points.iter().copied())?;
+    let size = bounds.size.to_array();
+    if size[along] < 1e-8 {
+        return Err("No span along profile direction".into());
+    }
+    let coords = bounds
+        .unit_points(points, f64::MIN_POSITIVE, false)?
+        .into_iter()
+        .map(|p| {
+            let a = p.to_array();
+            Vec3::from_array(std::array::from_fn(|i| {
+                let v = if size[i] == 0. { 0.5 } else { a[i] };
+                (v - region[0][i]) / (region[1][i] - region[0][i])
+            }))
+        })
+        .collect::<Vec<_>>();
+    let inside = region_mask(
+        &coords,
+        &[Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::new(1., 1., 1.),
+        }],
+        1e-7,
+    )?;
+    let unit = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+    let n = samples.len() - 1;
+    let mut out = Vec::new();
+    for (i, p) in coords.iter().enumerate() {
+        if !inside[i] {
+            continue;
+        }
+        let local = p.to_array();
+        let s = local[along].clamp(0., 1.) * n as f64;
+        let left = (s as usize).min(n - 1);
+        let mut offset = if s >= n as f64 {
+            samples[n]
+        } else {
+            samples[left] + (samples[left + 1] - samples[left]) * (s - left as f64)
+        };
+        if fade {
+            let t = local[3 - along - axis];
+            offset *= 4. * t * (1. - t);
+        }
+        if !offset.is_finite() {
+            return Err("Profile displacement overflow".into());
+        }
+        if offset.abs() >= minimum {
+            out.push((i, unit * offset))
+        }
+    }
+    Ok(out)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
