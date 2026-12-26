@@ -9,6 +9,44 @@ use std::ops::Range;
 
 pub type Rect = ([f64; 2], [f64; 2]);
 
+/// Copy a complete corner UV layer onto the original mesh. Vertex numbering
+/// may differ, but each directed face must still start at the same corner.
+/// The donor must carry only UVs and the optional import tag.
+pub fn with_corner_uv(source: &PolyMesh, donor: PolyMesh) -> Result<PolyMesh, String> {
+    let order = crate::spatial::ordered_sources(source, &donor)
+        .ok_or("UV donor does not match the ordered face loops")?;
+    for (point, index) in donor.verts.iter().zip(order) {
+        if *point != source.verts[index] {
+            return Err("UV donor moved a source vertex".into());
+        }
+    }
+    if !donor.materials.is_empty()
+        || donor.placement_count != 1
+        || donor.pivot.is_some()
+        || donor.render_meta.is_some()
+        || !donor.surfaces.is_empty()
+    {
+        return Err("Unexpected mesh attributes on UV donor".into());
+    }
+    for face in &donor.faces {
+        if face.mat_id != 0
+            || !face.colors.is_empty()
+            || face.surface.is_some()
+            || !(face.tags.is_empty() || face.tags.len() == 1 && face.has_tag("imported"))
+        {
+            return Err("Unexpected face attributes on UV donor".into());
+        }
+        if face.uvs.len() != face.verts.len() || !face.uvs.iter().flatten().all(|v| v.is_finite()) {
+            return Err("UV donor needs a finite sample at every corner".into());
+        }
+    }
+    let mut result = source.clone();
+    for (dst, src) in result.faces.iter_mut().zip(donor.faces) {
+        dst.uvs = src.uvs;
+    }
+    Ok(result)
+}
+
 /// Tile distances remain fixed as charts shrink. Relative padding uses
 /// tenths of the sum of geometric mean side lengths on each side.
 pub enum Padding {

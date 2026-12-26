@@ -6746,6 +6746,256 @@ pub fn chain_summary(
     Ok(())
 }
 
+/// Collect soft-edge components in seed order. Member order records the
+/// first discovery of each face, before the next LIFO expansion.
+pub fn feature_patches(
+    edges: &[[u32; 4]], classes: &[u8], seeds: &[[u32; 2]],
+    members: &mut [u32], ends: &mut [u32],
+) -> Result<usize, String> {
+    let nf = members.len();
+    if edges.len() != classes.len() || edges.len() > 4_000_000 || nf > 4_000_000
+        || seeds.len() > nf || ends.len() < seeds.len()
+    {
+        return Err("Invalid patch tables".into());
+    }
+    let mut head = vec![u32::MAX; nf];
+    let mut links = Vec::new();
+    for (&[_, _, a, b], &class) in edges.iter().zip(classes).rev() {
+        if class > 3 {
+            return Err("Invalid edge class".into());
+        }
+        if class != 1 {
+            continue;
+        }
+        if a == b || a as usize >= nf || b as usize >= nf {
+            return Err("Invalid smooth adjacency".into());
+        }
+        for (face, other) in [(a, b), (b, a)] {
+            let first = &mut head[face as usize];
+            links.push((other, *first));
+            *first = (links.len() - 1) as u32;
+        }
+    }
+    let mut visited = vec![false; nf];
+    let mut stack = Vec::new();
+    let (mut count, mut end) = (0, 0);
+    for &[seed, bevel] in seeds {
+        if seed as usize >= nf || bevel > 1 {
+            return Err("Invalid patch seed".into());
+        }
+        if visited[seed as usize] {
+            continue;
+        }
+        visited[seed as usize] = true;
+        if bevel == 1 && head[seed as usize] == u32::MAX {
+            continue;
+        }
+        members[end] = seed;
+        end += 1;
+        stack.push(seed);
+        while let Some(face) = stack.pop() {
+            let mut link = head[face as usize];
+            while link != u32::MAX {
+                let (other, next) = links[link as usize];
+                if !visited[other as usize] {
+                    visited[other as usize] = true;
+                    members[end] = other;
+                    end += 1;
+                    stack.push(other);
+                }
+                link = next;
+            }
+        }
+        ends[count] = end as u32;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Directed study data shared across all smooth patches. A rim wall is
+/// measured relative to the canonical first endpoint of its incident edge.
+pub struct FeatureSteps<'a> {
+    pub points: &'a [[f64; 3]],
+    pub frames: &'a [[f64; 4]],
+    pub sizes: &'a [u32],
+    pub uses: &'a [[u32; 2]],
+    pub edges: &'a [[u32; 4]],
+    pub measured: &'a [[f64; 2]],
+    pub classes: &'a [u8],
+}
+
+impl FeatureSteps<'_> {
+    /// Each patch has a seed face and exclusive member end. Results are
+    /// direction, score in metres, median rise in mm and support fraction.
+    pub fn classify(
+        &self, members: &[u32], patches: &[[u32; 2]], out: &mut [[f64; 4]],
+    ) -> Result<(), String> {
+        let nf = self.frames.len();
+        if self.sizes.len() != nf || self.measured.len() != self.edges.len()
+            || self.classes.len() != self.edges.len() || patches.len() != out.len()
+            || self.frames.iter().any(|v| v[3] < 0. || v.iter().any(|x| !x.is_finite()))
+            || self.points.iter().flatten().any(|x| !x.is_finite())
+        {
+            return Err("Invalid step measurements".into());
+        }
+        let mut offsets = vec![0];
+        let mut head = vec![u32::MAX; self.edges.len()];
+        let mut links = Vec::with_capacity(self.uses.len());
+        for (face, &size) in self.sizes.iter().enumerate() {
+            if size < 3 || size as usize > self.uses.len() - links.len() {
+                return Err("Invalid step face".into());
+            }
+            for &[id, forward] in &self.uses[links.len()..links.len() + size as usize] {
+                let key = id as usize;
+                if key >= self.edges.len() || forward > 1 {
+                    return Err("Invalid step incidence".into());
+                }
+                let [a, b, left, right] = self.edges[key];
+                let [length, angle] = self.measured[key];
+                if a > b || b as usize >= self.points.len() || !length.is_finite() || length < 0.
+                    || self.classes[key] > 3
+                    || (self.classes[key] != 0 && (a == b || left == right || !angle.is_finite()
+                        || left as usize >= nf || right as usize >= nf
+                        || (left as usize != face && right as usize != face)))
+                {
+                    return Err("Invalid step edge".into());
+                }
+                links.push((face as u32, head[key]));
+                head[key] = (links.len() - 1) as u32;
+            }
+            offsets.push(links.len());
+        }
+        if links.len() != self.uses.len() {
+            return Err("Unused step corners".into());
+        }
+        let corners = |face: usize| &self.uses[offsets[face]..offsets[face + 1]];
+        let normal = |face: usize| {
+            let [x, y, z, _] = self.frames[face];
+            Vec3::new(x, y, z)
+        };
+        let mut membership = vec![usize::MAX; nf];
+        let mut start = 0;
+        for (id, &[seed, end]) in patches.iter().enumerate() {
+            let end = end as usize;
+            if end <= start || end > members.len() || seed as usize >= nf {
+                return Err("Invalid step patch".into());
+            }
+            for &f in &members[start..end] {
+                if f as usize >= nf || membership[f as usize] != usize::MAX {
+                    return Err("Invalid step membership".into());
+                }
+                membership[f as usize] = id;
+            }
+            if membership[seed as usize] != id {
+                return Err("Missing step seed".into());
+            }
+            start = end;
+        }
+        if start != members.len() {
+            return Err("Unused step members".into());
+        }
+        let mut walls = std::collections::HashSet::new();
+        let mut rim = Vec::new();
+        start = 0;
+        for (id, (&[seed, end], result)) in patches.iter().zip(out).enumerate() {
+            *result = [0.; 4];
+            let patch = &members[start..end as usize];
+            start = end as usize;
+            let axis = normal(seed as usize);
+            if patch.iter().any(|&f| normal(f as usize).dot(axis) < 0.94) {
+                continue;
+            }
+            rim.clear();
+            walls.clear();
+            for &face in patch {
+                for &[edge, _] in corners(face as usize) {
+                    let k = edge as usize;
+                    let [weight, turn] = self.measured[k];
+                    if self.classes[k] == 0 {
+                        rim.push((0., 0., weight));
+                        continue;
+                    }
+                    let [a, _, left, right] = self.edges[k];
+                    let other = if left == face { right } else { left } as usize;
+                    if membership[other] == id {
+                        continue;
+                    }
+                    walls.insert(other);
+                    let origin = Vec3::from_array(self.points[a as usize]);
+                    let mut height = 0_f64;
+                    for &[side, forward] in corners(other) {
+                        let vertex = self.edges[side as usize][1 - forward as usize];
+                        let h = (Vec3::from_array(self.points[vertex as usize]) - origin).dot(axis);
+                        if h.abs() > height.abs() {
+                            height = h;
+                        }
+                    }
+                    rim.push((height, turn, weight));
+                }
+            }
+            if rim.len() < 3 {
+                continue;
+            }
+            let median = pair_median(rim.iter().map(|r| r.0).collect());
+            if median == 0. {
+                continue;
+            }
+            let sign = median.signum();
+            let (mut total, mut good) = (0., 0.);
+            let mut steps = Vec::new();
+            for &(height, turn, weight) in &rim {
+                total += weight;
+                if sign * height > 1e-8 && sign * turn < -18. {
+                    good += weight;
+                    steps.push(height.abs());
+                }
+            }
+            let fraction = steps.len() as f64 / rim.len() as f64;
+            if fraction < 0.8 || good < 0.8 * total {
+                continue;
+            }
+            // A thin solid's end cap has no similarly facing skin beyond the walls.
+            if !walls.iter().any(|&wall| corners(wall).iter().any(|&[edge, _]| {
+                let mut next = head[edge as usize];
+                while next != u32::MAX {
+                    let (face, tail) = links[next as usize];
+                    let face = face as usize;
+                    if membership[face] != id && !walls.contains(&face) && normal(face).dot(axis) > 0.6 {
+                        return true;
+                    }
+                    next = tail;
+                }
+                false
+            })) {
+                continue;
+            }
+            let run = (patch.iter().map(|&f| self.frames[f as usize][3]).sum::<f64>() / 2.).sqrt();
+            let step = pair_median(steps);
+            if 0.008 * run < step && step < 0.85 * run {
+                *result = [sign, run, (step * 1000. * 100.).round_ties_even() / 100., fraction];
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Center ordered samples before extracting a signed principal frame.
+/// Use the same coordinate sum order for feature arches and flow studies.
+pub fn feature_center(points: &[[f64; 3]], centered: &mut [[f64; 3]]) -> Result<[f64; 3], String> {
+    if points.is_empty() || points.len() != centered.len() {
+        return Err("Invalid frame sample count".into());
+    }
+    let origin = centroid(points);
+    for (&point, out) in points.iter().zip(centered) {
+        let local = Vec3::from_array(point) - origin;
+        if !local.is_finite() {
+            return Err("Invalid frame sample".into());
+        }
+        *out = local.to_array();
+    }
+    Ok(origin.to_array())
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -14159,6 +14409,173 @@ impl<const N: usize> SectionReadout<N> {
     }
 }
 
+/// Ordered samples of an edge network. Mass and residual are lengths,
+/// optionally weighted by a feature class. Edge IDs may repeat.
+pub struct EdgeSamples<'a> {
+    pub positions: &'a [[f64; 3]],
+    pub directions: &'a [[f64; 3]],
+    pub cells: &'a [i64],
+    pub edges: &'a [i64],
+    pub mass: &'a [f64],
+    pub residual: &'a [f64],
+}
+
+pub struct EdgeMarker {
+    pub edge: usize,
+    pub center_mm: [f64; 3],
+    pub direction: [f64; 3],
+}
+
+pub struct RegionComparison {
+    pub bounds_mm: [[f64; 3]; 2],
+    pub discrepancy: f64,
+    pub importance: f64,
+    pub fractions: [f64; 2],
+    pub markers: [Option<EdgeMarker>; 2],
+}
+
+// Balance long contiguous runs without changing the order of the eight
+// accumulators or mixing the short tail into their reduction.
+fn edge_mass(values: &[f64]) -> f64 {
+    fn block(values: &[f64]) -> f64 {
+        if values.len() > 128 {
+            let at = (values.len() / 2) & !7;
+            return block(&values[..at]) + block(&values[at..]);
+        }
+        let mut lanes = [0.; 8];
+        let mut chunks = values.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            for (lane, x) in lanes.iter_mut().zip(chunk) {
+                *lane += *x;
+            }
+        }
+        let [a, b, c, d, e, f, g, h] = lanes;
+        let head = ((a + b) + (c + d)) + ((e + f) + (g + h));
+        chunks.remainder().iter().fold(head, |sum, &x| sum + x)
+    }
+    values.chunks(8192).fold(0., |sum, row| sum + block(row))
+}
+
+impl EdgeSamples<'_> {
+    fn selected_mass(
+        &self, bounds: &[[f64; 3]; 2], cell: Option<i64>, mark: bool,
+    ) -> Result<(f64, f64, Option<EdgeMarker>), String> {
+        let n = self.positions.len();
+        if [self.directions.len(), self.cells.len(), self.edges.len(),
+            self.mass.len(), self.residual.len()].iter().any(|&v| v != n)
+        {
+            return Err("unequal sample counts".into());
+        }
+        let mut lengths = Vec::new();
+        let mut errors = Vec::new();
+        let mut counts = std::collections::BTreeMap::<i64, f64>::new();
+        let mut unmatched = Vec::new();
+        for (i, p) in self.positions.iter().enumerate() {
+            let included = match cell {
+                Some(id) => self.cells[i] == id,
+                None => (0..3).all(|a| bounds[0][a] <= p[a] && p[a] <= bounds[1][a]),
+            };
+            if !included {
+                continue;
+            }
+            let (total, gap) = (self.mass[i], self.residual[i]);
+            if !total.is_finite() || !gap.is_finite() || gap < 0. || gap > total
+                || self.edges[i] < 0 || p.iter().any(|v| !v.is_finite())
+            {
+                return Err("invalid weighted edge sample".into());
+            }
+            lengths.push(total);
+            errors.push(gap);
+            if mark && gap > 0. {
+                *counts.entry(self.edges[i]).or_default() += gap;
+                unmatched.push(i);
+            }
+        }
+        let (total, gap) = (edge_mass(&lengths), edge_mass(&errors));
+        // Strict replacement in ascending key order retains the lowest ID on ties.
+        let winner = counts.into_iter().reduce(|a, b| if b.1 > a.1 { b } else { a });
+        let Some((id, _)) = winner else { return Ok((total, gap, None)) };
+        let mut hits = unmatched.into_iter().filter(|&i| self.edges[i] == id);
+        let first = hits.next().ok_or("missing edge sample")?;
+        let mut sum = Vec3::from_array(self.positions[first]);
+        let mut count = 1usize;
+        for i in hits {
+            sum += Vec3::from_array(self.positions[i]);
+            count += 1;
+        }
+        let center = (sum / count as f64).to_array();
+        let marker = EdgeMarker {
+            edge: usize::try_from(id).map_err(|_| "invalid edge index")?,
+            center_mm: quantized_landmarks(&[center], 1000., 1.)?[0],
+            direction: quantized_landmarks(&[self.directions[first]], 1., 1000.)?[0],
+        };
+        Ok((total, gap, Some(marker)))
+    }
+}
+
+impl RegionComparison {
+    /// Compare a disjoint cell or an inclusive window of two sampled networks.
+    /// Bounds and reference extent are in metres. Only the displayed fractions
+    /// are decimal-rounded. Importance uses the nearest fixed-grid value.
+    pub fn measure(
+        clouds: [EdgeSamples<'_>; 2], bounds: [[f64; 3]; 2], cell: Option<i64>,
+        extent: f64, mark: bool,
+    ) -> Result<Self, String> {
+        if !extent.is_finite() || extent <= 0. || cell.is_some_and(|id| id < 0)
+            || (0..3).any(|i| bounds[0][i] > bounds[1][i])
+        {
+            return Err("invalid comparison region".into());
+        }
+        let corners = quantized_landmarks(&bounds, 1000., 100.)?;
+        let (a, x, left) = clouds[0].selected_mass(&bounds, cell, mark)?;
+        let (b, y, right) = clouds[1].selected_mass(&bounds, cell, mark)?;
+        let full = a + b;
+        let error = x + y;
+        let ratio = |gap: f64, total: f64| MotionProfile::rounded(gap / total.max(1e-10), 4);
+        let importance = error / (extent * full).max(1e-10).sqrt();
+        if !importance.is_finite() || !full.is_finite() {
+            return Err("invalid region mass".into());
+        }
+        Ok(Self {
+            bounds_mm: [corners[0], corners[1]],
+            discrepancy: ratio(error, full)?,
+            importance: (importance * 100_000.).round_ties_even() / 100_000.,
+            fractions: [ratio(x, a)?, ratio(y, b)?],
+            markers: [left, right],
+        })
+    }
+}
+
+impl WitnessMap {
+    /// Quantize a copy for a camera receipt. Coordinate grids preserve
+    /// signed zero. Scalar lengths and angles round the original value.
+    pub fn reported(mut self) -> Result<Self, String> {
+        let grid = if self.eye_mm.is_some() { 1e11 } else { 1e8 };
+        for x in self.rows.iter_mut().flatten() {
+            *x = (*x * grid).round_ties_even() / grid;
+            if !x.is_finite() {
+                return Err("invalid reported projection".into());
+            }
+        }
+        let point = |p| quantized_landmarks(&[p], 1., 100.).map(|rows| rows[0]);
+        self.target_mm = point(self.target_mm)?;
+        self.eye_mm = self.eye_mm.map(point).transpose()?;
+        self.span_mm = MotionProfile::rounded(self.span_mm, 2)?;
+        self.fov_degrees = self.fov_degrees.map(|x| MotionProfile::rounded(x, 2)).transpose()?;
+        self.near_mm = self.near_mm.map(|x| MotionProfile::rounded(x, 3)).transpose()?;
+        Ok(self)
+    }
+}
+
+/// Round scores before ordering them. Equal reported values keep their
+/// source order, including a tie between negative and positive zero.
+pub fn rank_measurements(values: &[f64], places: usize) -> Result<Vec<(usize, f64)>, String> {
+    let mut ranked: Vec<_> = decimal_measurements(values, places)?
+        .into_iter().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(ranked)
+}
+
 /// Select a peak when each accepted score is stored at report precision.
 /// Only a strict improvement replaces the incumbent. Prefix a later batch
 /// with the previous reported score to continue the same ordered reduction.
@@ -17132,6 +17549,43 @@ impl PartMembership {
             return Err("missing assembly faces".into());
         }
         Ok(result)
+    }
+
+    /// Resolve part-local face and corner pairs in request order. Each row
+    /// contains the local point, assembly face, assembly point and absolute
+    /// loop offset. Distinct slots at a shared point stay distinct.
+    pub fn corner_addresses(
+        point_count: usize,
+        sizes: &[u32],
+        labels: &[u32],
+        owners: &[u32],
+        picks: &[[u32; 2]],
+    ) -> Result<Vec<[u32; 4]>, String> {
+        if point_count > u32::MAX as usize || labels.len() > u32::MAX as usize {
+            return Err("assembly address overflow".into());
+        }
+        let part = Self::collect(point_count, sizes, labels, owners, 1, true)?;
+        let mut local = vec![0u32; point_count];
+        for (i, &point) in part.points.iter().enumerate() {
+            local[point] = i as u32;
+        }
+        let mut starts = Vec::with_capacity(sizes.len());
+        let mut offset = 0;
+        for &size in sizes {
+            starts.push(offset);
+            offset += size;
+        }
+        let mut rows = Vec::with_capacity(picks.len());
+        for &[face, slot] in picks {
+            let &id = part.faces.get(face as usize).ok_or("invalid part face")?;
+            if slot >= sizes[id] {
+                return Err("invalid face corner".into());
+            }
+            let address = starts[id] + slot;
+            let point = labels[address as usize];
+            rows.push([local[point as usize], id as u32, point, address]);
+        }
+        Ok(rows)
     }
 }
 
