@@ -4324,6 +4324,116 @@ pub fn quad_donors(
     Ok((turned, edges, values))
 }
 
+/// Check a band returned by FaceBand::replacement against the original
+/// split normals. On a recess the last two corners of each side touch
+/// the cap in reverse order. Copy their explicit directions only when
+/// the entire original chart survives and both samples face outward.
+///
+/// ```
+/// use sculta_core::{boundary::FaceBand, spatial::band_directions};
+/// let band = FaceBand{cap:4,start:1,walls:vec![0,1,2,3]};
+/// let mut corners=vec![[0.,0.8,0.6];16];
+/// corners.extend([[0.,1.,0.];4]);
+/// let out=band_directions(&band,0,&[0,4],&[0,4,8,12,16,20],&[None;20],
+///     &[[0.,1.,0.];4],&corners,&[false;16].into_iter().chain([true;4]).collect::<Vec<_>>(),
+///     &[[0.,0.8,0.6];4],true).unwrap();
+/// assert_eq!(&out[..4],&[[0.,0.8,0.6],[0.,0.8,0.6],[0.,1.,0.],[0.,1.,0.]]);
+/// ```
+pub fn band_directions(
+    band: &crate::boundary::FaceBand,
+    donor: usize,
+    starts: &[usize],
+    offsets: &[usize],
+    gather: &[Option<usize>],
+    authored: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    valid: &[bool],
+    axes: &[[f64; 3]],
+    recessed: bool,
+) -> Option<Vec<[f32; 3]>> {
+    let n = band.walls.len();
+    let layout = |rows: &[usize], count| {
+        rows.first() == Some(&0)
+            && rows.last() == Some(&count)
+            && rows
+                .windows(2)
+                .all(|pair| pair[1].checked_sub(pair[0]).is_some_and(|k| k >= 3))
+    };
+    if n < 3
+        || band.start >= n
+        || n != axes.len()
+        || recessed && n != 4
+        || !layout(starts, authored.len())
+        || !layout(offsets, normals.len())
+        || valid.len() != normals.len()
+        || gather.len() != normals.len()
+        || donor >= starts.len() - 1
+        || band.cap >= offsets.len() - 1
+        || starts[donor + 1] - starts[donor] != n
+        || offsets[band.cap + 1] - offsets[band.cap] != n
+    {
+        return None;
+    }
+    let cap = offsets[band.cap];
+    let mut donors = gather.to_vec();
+    let mut out = normals.to_vec();
+    for i in 0..n {
+        let j = starts[donor] + (band.start + i) % n;
+        donors[cap + i] = Some(j);
+        if recessed && authored[j] == out[cap + i] {
+            out[cap + i] = authored[j];
+        }
+    }
+    let mut wall = vec![false; normals.len()];
+    for (i, &j) in band.walls.iter().enumerate() {
+        if j == band.cap
+            || j >= offsets.len() - 1
+            || offsets[j + 1] - offsets[j] != 4
+            || wall[offsets[j]]
+        {
+            return None;
+        }
+        let axis = Vec3::from_array(axes[i]);
+        if !axis.is_finite() || (axis.len() - 1.).abs() > 1e-6 {
+            return None;
+        }
+        for k in 0..4 {
+            let p = offsets[j] + k;
+            wall[p] = true;
+            if normals[p]
+                .iter()
+                .zip(axes[i])
+                .any(|(&a, b)| !a.is_finite() || (f64::from(a) - b).abs() > 1e-6)
+            {
+                return None;
+            }
+            if recessed && k >= 2 {
+                let sample = out[cap + (i + 3 - k) % n];
+                let v = Vec3::from_array(sample.map(f64::from));
+                if !v.is_finite() || (v.len() - 1.).abs() > 1e-6 || v.dot(axis) <= 1e-6 {
+                    return None;
+                }
+                out[p] = sample;
+            }
+        }
+    }
+    let mut used = vec![false; authored.len()];
+    for i in 0..out.len() {
+        if wall[i] == valid[i] {
+            return None;
+        }
+        if wall[i] {
+            continue;
+        }
+        let j = donors[i]?;
+        if *used.get(j)? || authored[j].map(f32::to_bits) != out[i].map(f32::to_bits) {
+            return None;
+        }
+        used[j] = true;
+    }
+    used.into_iter().all(|v| v).then_some(out)
+}
+
 #[inline]
 fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
     let mut best_d2 = f64::INFINITY;
