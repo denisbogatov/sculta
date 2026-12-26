@@ -8157,6 +8157,310 @@ pub fn verify_placement(
     )
 }
 
+/// A two-layer linear lattice with uniform controls on each X end.
+/// Return the X scale about the lower bound and the eight control offsets
+/// in X-fastest order. Equal ends give a translation.
+pub fn lattice_ends(width: f64, low: f64, high: f64) -> Result<(f64, [Vec3; 8]), String> {
+    let scale = 1. + (high - low) / width;
+    if !width.is_finite() || width <= 0. || !scale.is_finite() || scale <= 0. {
+        return Err("unresolvable lattice width or scale".into());
+    }
+    Ok((
+        scale,
+        std::array::from_fn(|i| Vec3::new(if i % 2 == 0 { low } else { high }, 0., 0.)),
+    ))
+}
+
+/// Ordered point displacements after a checked transform. No nearest-neighbor
+/// lookup or rounding. Use the actual stored coordinates as the second input.
+pub fn ordered_offsets(before: &[Vec3], after: &[Vec3]) -> Result<Vec<Vec3>, String> {
+    if before.len() != after.len() {
+        return Err("point count changed".into());
+    }
+    before
+        .iter()
+        .zip(after)
+        .map(|(&a, &b)| {
+            let d = b - a;
+            if d.is_finite() {
+                Ok(d)
+            } else {
+                Err("invalid point offset".into())
+            }
+        })
+        .collect()
+}
+
+impl Envelope {
+    /// Uniform cast of a rectangular box toward its concentric sphere.
+    /// All eight corners have the same distance from the center.
+    pub fn corner_cast(&self, ratio: f64, factor: f64) -> Result<(f64, f64), String> {
+        let radius = self.size.len() * 0.5 * ratio;
+        let scale = 1. + factor * (ratio - 1.);
+        if self.shortest <= 0.
+            || !radius.is_finite()
+            || radius <= 0.
+            || !scale.is_finite()
+            || scale <= 0.
+        {
+            return Err("invalid box cast".into());
+        }
+        Ok((radius, scale))
+    }
+
+    /// Displace rectangular corners along the unit bisectors of their
+    /// three equal-angle faces. Return positive center-relative factors.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::Envelope,math::Vec3};
+    /// let e=Envelope::measure([Vec3::ZERO,Vec3::new(1.,2.,4.)]).unwrap();
+    /// let s=e.corner_displacement(3f64.sqrt(),0.5).unwrap();
+    /// assert_eq!(s,Vec3::new(2.,1.5,1.25));
+    /// assert!(e.corner_displacement(-1.,0.).is_err());
+    /// ```
+    pub fn corner_displacement(&self, strength: f64, mid: f64) -> Result<Vec3, String> {
+        let distance = (1. - mid) * strength;
+        let span = 2. * distance / 3f64.sqrt();
+        let scale = Vec3::from_array(self.size.to_array().map(|s| 1. + span / s));
+        if self.shortest <= 0. || !scale.is_finite() || scale.x.min(scale.y).min(scale.z) <= 0. {
+            return Err("displacement collapses the box".into());
+        }
+        Ok(scale)
+    }
+}
+
+/// A checked cap of an axis-aligned rectangular solid.
+pub struct BoxPanel {
+    pub face: usize,
+    pub axis: usize,
+    pub upper: bool,
+    pub points: [Vec3; 4],
+}
+
+impl BoxPanel {
+    /// Resolve a complete ordered point selection. For a whole-box
+    /// projection the positive X face is the fixed panel.
+    pub fn resolve(
+        mesh: &crate::mesh::PolyMesh,
+        ids: &[usize],
+        opposite: bool,
+    ) -> Result<Self, String> {
+        let labels = crate::box_grid::box_panels(mesh)?;
+        let key = if opposite && ids.iter().copied().eq(0..8) {
+            (0, 1)
+        } else {
+            let i = mesh
+                .faces
+                .iter()
+                .position(|f| {
+                    let mut v = f.verts.to_vec();
+                    v.sort_unstable();
+                    v == ids
+                })
+                .ok_or("select one complete box panel in vertex order")?;
+            let (axis, side) = labels[i];
+            (axis, if opposite { 1 - side } else { side })
+        };
+        let face = labels
+            .iter()
+            .position(|&k| k == key)
+            .ok_or("missing box panel")?;
+        Ok(Self {
+            face,
+            axis: key.0,
+            upper: key.1 == 1,
+            points: std::array::from_fn(|i| mesh.verts[mesh.faces[face].verts[i]]),
+        })
+    }
+
+    /// Recover triangle corner addresses and certify the directed perimeter.
+    pub fn triangle_corners(&self, draw: [Vec3; 6]) -> Result<Vec<usize>, String> {
+        let ids = draw
+            .iter()
+            .map(|p| {
+                self.points
+                    .iter()
+                    .position(|q| q == p)
+                    .ok_or("unknown panel sample")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Draw buffers may have an opposite front-face convention. Preserve
+        // their exact corner order, accepting only a consistent reversal.
+        if crate::boundary::quad_split_sides(&ids).is_err() {
+            let mut reversed = ids.clone();
+            for row in reversed.chunks_exact_mut(3) {
+                row.reverse()
+            }
+            crate::boundary::quad_split_sides(&reversed)?;
+        }
+        Ok(ids)
+    }
+
+    /// Require nearest samples on the fixed plane, with both transverse
+    /// coordinates unchanged. Only the opposite four vertices may move.
+    pub fn projection_offsets(
+        &self,
+        points: &[Vec3],
+        nearest: &[Vec3],
+        ids: &[usize],
+        strength: f64,
+    ) -> Result<Vec<Vec3>, String> {
+        if self.axis >= 3 || points.len() != 8 || !strength.is_finite() {
+            return Err("invalid box projection".into());
+        }
+        let delta = ordered_offsets(points, nearest)?;
+        if delta.iter().filter(|&&d| d != Vec3::ZERO).count() != 4
+            || nearest.iter().zip(&delta).any(|(p, d)| {
+                p.to_array()[self.axis] != self.points[0].to_array()[self.axis]
+                    || d.to_array()
+                        .into_iter()
+                        .enumerate()
+                        .any(|(k, x)| k != self.axis && x != 0.)
+            })
+        {
+            return Err("projection did not reach the opposite panel".into());
+        }
+        ids.iter()
+            .map(|&i| {
+                delta
+                    .get(i)
+                    .map(|&d| d * strength)
+                    .ok_or_else(|| "unknown projected point".into())
+            })
+            .collect()
+    }
+}
+
+/// Validate a one-sided axial pulse on the low X face of a box. Re-evaluate
+/// active Y displacements at stored precision when requested.
+pub fn box_pulse(
+    points: &[Vec3],
+    offsets: &[Vec3],
+    start: f64,
+    height: f64,
+    precision: Option<usize>,
+) -> Result<Vec<Vec3>, String> {
+    if points.len() != 8
+        || offsets.len() != 8
+        || !height.is_finite()
+        || height == 0.
+        || !start.is_finite()
+    {
+        return Err("invalid pulse samples".into());
+    }
+    let mut level = None;
+    let mut count = 0;
+    let mut out = offsets.to_vec();
+    for (&p, d) in points.iter().zip(&mut out) {
+        if !p.is_finite() || !d.is_finite() || d.x != 0. || d.z != 0. {
+            return Err("invalid pulse direction".into());
+        }
+        if p.x != start {
+            if *d != Vec3::ZERO {
+                return Err("pulse moved a stationary corner".into());
+            }
+            continue;
+        }
+        let fraction = d.y / height;
+        if *level.get_or_insert(d.y) != d.y || !(fraction > 0. && fraction <= 1.) {
+            return Err("invalid pulse amplitude".into());
+        }
+        count += 1;
+        if let Some(decimals) = precision {
+            d.y = crate::quad_ring::stored_displacement(p, p + *d, decimals, 1e-6)?.y;
+            if d.y * height <= 0. {
+                return Err("pulse lost at storage precision".into());
+            }
+        }
+    }
+    if count != 4 {
+        return Err("expected four active pulse corners".into());
+    }
+    Ok(out)
+}
+
+/// Separable scaling about a common pivot with opposite fractional changes on two axes.
+pub fn paired_stretch(factor: f64) -> Result<[f64; 2], String> {
+    if !factor.is_finite() || factor.abs() >= 1. {
+        return Err("invalid opposing stretch".into());
+    }
+    Ok([1. + factor, 1. - factor])
+}
+
+/// Certify ordered stored coordinates against the pre-storage mesh. A
+/// fixed row or explicitly protected component must survive bit-for-value.
+/// The return value counts vertices that actually moved.
+pub fn check_stored_rows(
+    before: &[Vec3],
+    expected: &[Vec3],
+    stored: &[Vec3],
+    keep_equal: bool,
+    fixed: [bool; 3],
+) -> Result<usize, String> {
+    if before.len() != expected.len() || before.len() != stored.len() {
+        return Err("stored row count changed".into());
+    }
+    let mut moved = 0;
+    for ((&a, &b), &c) in before.iter().zip(expected).zip(stored) {
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+            return Err("invalid stored point".into());
+        }
+        if a != c {
+            moved += 1
+        }
+        for (i, ((x, y), z)) in a
+            .to_array()
+            .into_iter()
+            .zip(b.to_array())
+            .zip(c.to_array())
+            .enumerate()
+        {
+            if (fixed[i] || a == b || (keep_equal && x == y)) && x != z {
+                return Err("storage changed a protected component".into());
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// Verify a stored affine deformation around the original center or low X plane.
+pub fn check_bound_scale(
+    before: &[Vec3],
+    stored: &[Vec3],
+    scale: Vec3,
+    stretch: Option<f64>,
+    epsilon: f64,
+) -> Result<(), String> {
+    let bounds = Envelope::measure(before.iter().copied())?;
+    let (pivot, factors) = if let Some(extension) = stretch {
+        let minimum = bounds.bounds.min.x;
+        if before
+            .iter()
+            .zip(stored)
+            .any(|(a, b)| a.x == minimum && a != b)
+        {
+            return Err("lost fixed lattice plane".into());
+        }
+        let (factor, _) = lattice_ends(bounds.size.x, 0., extension)?;
+        (bounds.bounds.min, Vec3::new(factor, 1., 1.))
+    } else {
+        (bounds.center, scale)
+    };
+    let offsets = crate::quad_ring::scale_displacements(
+        before,
+        Some(pivot),
+        [Vec3::X, Vec3::Y, Vec3::Z],
+        factors,
+    )?;
+    crate::quad_ring::verify_displacements(
+        before,
+        stored,
+        &(0..before.len()).collect::<Vec<_>>(),
+        &offsets,
+        epsilon,
+    )
+}
+
 /// Orthogonal rulers from the unbounded line of an edge to four strip corners.
 /// The simple strip has no projected-sector exceptions.
 ///
