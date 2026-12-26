@@ -3547,3 +3547,434 @@ impl QuadPatch {
         ))
     }
 }
+
+/// Recover a convex polygon only if its normal triangulation reproduces
+/// both ordered triangles exactly. Prefer the start at the shared side
+/// of the second triangle when two cyclic starts give the same split.
+pub fn recover_split_quad(
+    points: &[[f64; 3]],
+    pair: [[usize; 3]; 2],
+    minimum: f64,
+    cosine: f64,
+) -> Result<[usize; 4], String> {
+    use crate::math::Vec3;
+    if !minimum.is_finite()
+        || minimum < 0.
+        || !(0.0..1.).contains(&cosine)
+        || pair.iter().flatten().any(|&i| i >= points.len())
+    {
+        return Err("invalid split coordinates or limits".into());
+    }
+    let ring = crate::spatial::patch_rim(&[&pair[0], &pair[1]], false)?;
+    let mut ids: [usize; 4] = ring.try_into().map_err(|_| "expected a quad perimeter")?;
+    let (a, _) = sides(&pair[1])
+        .find(|&(a, b)| sides(&pair[0]).any(|e| e == (b, a)))
+        .ok_or("missing shared diagonal")?;
+    let start = ids
+        .iter()
+        .position(|&i| i == a)
+        .ok_or("missing perimeter vertex")?;
+    ids.rotate_left(start);
+    let p = ids.map(|i| Vec3::from_array(points[i]));
+    let rays = std::array::from_fn::<_, 4, _>(|i| p[(i + 1) % 4] - p[i]);
+    let first = rays[0].cross(rays[1]);
+    for i in 0..4 {
+        let n = rays[i].cross(rays[(i + 1) % 4]);
+        let length = n.len();
+        if !length.is_finite() || length <= minimum || n.dot(first) <= cosine * length * first.len()
+        {
+            return Err("expected a planar convex quad".into());
+        }
+    }
+    let mut triangulator = CornerTriangulator::default();
+    for _ in 0..4 {
+        let result = triangulator.triangles(&ids.map(|i| points[i]))?;
+        if result
+            .iter()
+            .zip(pair)
+            .all(|(q, expected)| q.map(|i| ids[i]) == expected)
+        {
+            return Ok(ids);
+        }
+        ids.rotate_left(1);
+    }
+    Err("triangles do not reproduce the directed split".into())
+}
+
+/// Point and face correspondence for a change of diagonals. Input and
+/// output polygons refer to the same points. Only the stored output uses
+/// first-occurrence numbering. A merged or split face has no retained ID.
+pub struct PanelLineage<'a> {
+    before: &'a [Vec<usize>],
+    originals: Vec<usize>,
+    stored: Vec<Vec<usize>>,
+    retained: Vec<(usize, usize)>,
+    corners: Vec<Vec<usize>>,
+    children: Vec<Vec<usize>>,
+    shared: Vec<[usize; 2]>,
+    rotation: Option<([usize; 2], [usize; 2])>,
+}
+
+impl<'a> PanelLineage<'a> {
+    pub fn originals(&self) -> &[usize] {
+        &self.originals
+    }
+    pub fn stored(&self) -> &[Vec<usize>] {
+        &self.stored
+    }
+    pub fn retained(&self) -> &[(usize, usize)] {
+        &self.retained
+    }
+    pub fn corners(&self) -> &[Vec<usize>] {
+        &self.corners
+    }
+
+    /// Each output polygon names one source or both sides of a removed
+    /// diagonal. Splits and merges must leave the directed rim intact.
+    pub fn trace(
+        count: usize,
+        before: &'a [Vec<usize>],
+        after: &[Vec<usize>],
+        donors: &[Vec<usize>],
+    ) -> Result<Self, String> {
+        use std::collections::{BTreeMap, HashMap};
+        if before.is_empty()
+            || after.len() != donors.len()
+            || before
+                .iter()
+                .chain(after)
+                .any(|q| q.len() < 3 || q.iter().any(|&i| i >= count))
+        {
+            return Err("invalid panel addresses".into());
+        }
+        let mut lookup = HashMap::new();
+        let mut at = 0;
+        for (f, row) in before.iter().enumerate() {
+            for &v in row {
+                if lookup.insert((f, v), at).is_some() {
+                    return Err("repeated source corner".into());
+                }
+                at += 1;
+            }
+        }
+        if count > at {
+            return Err("missing source points".into());
+        }
+        let mut children = vec![Vec::new(); before.len()];
+        let mut regions = BTreeMap::new();
+        let mut corners = Vec::new();
+        for (j, (group, row)) in donors.iter().zip(after).enumerate() {
+            if !(1..=2).contains(&group.len()) || group.windows(2).any(|p| p[0] >= p[1]) {
+                return Err("expected one panel or an ordered pair".into());
+            }
+            for &f in group {
+                children.get_mut(f).ok_or("missing source panel")?.push(j);
+            }
+            regions
+                .entry(group.as_slice())
+                .or_insert_with(Vec::new)
+                .push(j);
+            let mut used = std::collections::HashSet::new();
+            for &v in row {
+                let hits: Vec<_> = group
+                    .iter()
+                    .filter_map(|&f| lookup.get(&(f, v)).copied())
+                    .collect();
+                if hits.is_empty() || !used.insert(v) {
+                    return Err("invalid new corner".into());
+                }
+                corners.push(hits);
+            }
+        }
+        if children.iter().any(Vec::is_empty) {
+            return Err("lost source panel".into());
+        }
+        let labels = crate::spatial::first_labels(after.iter().flatten().copied().map(Ok))?;
+        let mut originals = Vec::new();
+        let mut stored = Vec::new();
+        let mut start = 0;
+        for row in after {
+            let ids = &labels[start..start + row.len()];
+            for (&j, &i) in ids.iter().zip(row) {
+                if j == originals.len() {
+                    originals.push(i)
+                }
+            }
+            stored.push(ids.to_vec());
+            start += row.len();
+        }
+        if originals.len() != count {
+            return Err("point coverage changed".into());
+        }
+        let mut retained = Vec::new();
+        let mut shared = Vec::new();
+        let mut rotation = None;
+        for (group, output) in regions {
+            if group.iter().any(|&i| children[i] != output) || output.len() > 2 {
+                return Err("ambiguous panel ownership".into());
+            }
+            if group.len() == 1 && output.len() == 1 {
+                let row = &before[group[0]];
+                let other = &after[output[0]];
+                let start = row
+                    .iter()
+                    .position(|v| *v == other[0])
+                    .ok_or("missing retained corner")?;
+                if row.len() != other.len()
+                    || !row.iter().cycle().skip(start).take(row.len()).eq(other)
+                {
+                    return Err("unchanged panel was reordered".into());
+                }
+                retained.push((output[0], group[0]));
+                continue;
+            }
+            let rim = |rows: &[Vec<usize>], ids: &[usize]| -> Result<Vec<usize>, String> {
+                let patch = ids.iter().map(|&i| rows[i].as_slice()).collect::<Vec<_>>();
+                let mut ring = crate::spatial::patch_rim(&patch, false)?;
+                if patch.iter().map(|q| q.len()).sum::<usize>() != ring.len() + 2 * (ids.len() - 1)
+                {
+                    return Err("expected one internal diagonal".into());
+                }
+                let index = ring.iter().enumerate().min_by_key(|(_, v)| **v).unwrap().0;
+                ring.rotate_left(index);
+                Ok(ring)
+            };
+            if rim(before, group)? != rim(after, &output)? {
+                return Err("directed panel boundary changed".into());
+            }
+            if let &[a, b] = group {
+                shared.push([a, b]);
+                if output.len() == 2 {
+                    let diag =
+                        |rows: &[Vec<usize>], pair: &[usize]| -> Result<[usize; 2], String> {
+                            let one = &rows[pair[0]];
+                            let two = &rows[pair[1]];
+                            if one.len() != 3 || two.len() != 3 {
+                                return Err("expected two triangles".into());
+                            }
+                            let mut ids = one
+                                .iter()
+                                .copied()
+                                .filter(|v| two.contains(v))
+                                .collect::<Vec<_>>();
+                            ids.sort_unstable();
+                            ids.try_into().map_err(|_| "missing shared side".into())
+                        };
+                    let old = diag(before, group)?;
+                    let new = diag(&stored, &output)?;
+                    if new.iter().any(|&i| old.contains(&originals[i]))
+                        || rotation.replace((old, new)).is_some()
+                    {
+                        return Err("expected one opposite diagonal".into());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            before,
+            originals,
+            stored,
+            retained,
+            corners,
+            children,
+            shared,
+            rotation,
+        })
+    }
+
+    /// Match outgoing halfedges across the edit and reject a lost mark,
+    /// discontinuous corner values, or a folded pair of UV triangles.
+    pub fn chart(
+        &self,
+        samples: &[[f64; 2]],
+        flags: Option<&[u32]>,
+    ) -> Result<(Vec<Option<usize>>, Vec<usize>), String> {
+        use std::collections::HashMap;
+        let before = self.before;
+        let mut edges = HashMap::new();
+        let mut offsets = Vec::new();
+        for row in before {
+            offsets.push(edges.len());
+            for edge in sides(row) {
+                if edges.insert(edge, edges.len()).is_some() {
+                    return Err("duplicate directed side".into());
+                }
+            }
+        }
+        if before.len() != self.children.len()
+            || edges.len() != samples.len()
+            || flags.is_some_and(|f| f.len() != samples.len())
+            || samples.iter().flatten().any(|s| !s.is_finite())
+        {
+            return Err("invalid corner sample layout".into());
+        }
+        let mut next = Vec::new();
+        for row in &self.corners {
+            let uv = *samples.get(row[0]).ok_or("missing source UV")?;
+            if row.iter().any(|&i| samples.get(i) != Some(&uv)) {
+                return Err("cannot join across a UV discontinuity".into());
+            }
+            next.push(uv);
+        }
+        let mut links = Vec::new();
+        let mut starts = Vec::new();
+        for row in &self.stored {
+            starts.push(links.len());
+            for (a, b) in sides(row) {
+                links.push(edges.remove(&(self.originals[a], self.originals[b])));
+            }
+        }
+        let mut removed = edges.into_values().collect::<Vec<_>>();
+        removed.sort_unstable();
+        let split = self.children.iter().filter(|q| q.len() == 2).count()
+            - usize::from(self.rotation.is_some());
+        if removed.len() != 2 * self.shared.len()
+            || links.iter().filter(|i| i.is_none()).count() != 2 * split
+            || flags.is_some_and(|f| removed.iter().any(|&i| f[i] != 0))
+        {
+            return Err("marked or unmatched perimeter edge".into());
+        }
+        let sign = |p: &[[f64; 2]], i: usize| {
+            let [x, y] = p[i];
+            let [a, b] = p[i + 1];
+            let [c, d] = p[i + 2];
+            (a - x) * (d - y) - (b - y) * (c - x)
+        };
+        let mut orientation = 0.;
+        let mut accept = |value: f64| -> Result<(), String> {
+            if !value.is_finite()
+                || value == 0.
+                || (orientation != 0. && (orientation > 0.) != (value > 0.))
+            {
+                return Err("ambiguous diagonal in UV chart".into());
+            }
+            orientation = value;
+            Ok(())
+        };
+        for &[a, b] in &self.shared {
+            for i in [a, b] {
+                if before[i].len() == 3 {
+                    accept(sign(samples, offsets[i]))?
+                }
+            }
+        }
+        for ids in &self.children {
+            if ids.len() == 2 {
+                for &j in ids {
+                    if self.stored[j].len() == 3 {
+                        accept(sign(&next, starts[j]))?
+                    }
+                }
+            }
+        }
+        Ok((links, removed))
+    }
+
+    /// Check that both directions of the edit preserve island membership and area.
+    pub fn check_islands(
+        &self,
+        before: &[(usize, f64)],
+        after: &[(usize, f64)],
+        relative: f64,
+    ) -> Result<(), String> {
+        use std::collections::HashMap;
+        if before.len() != self.children.len()
+            || after.len() != self.stored.len()
+            || !(0.0..1.).contains(&relative)
+        {
+            return Err("invalid island layout".into());
+        }
+        let mut forward = HashMap::new();
+        let mut reverse = HashMap::new();
+        for (&(a, x), group) in before.iter().zip(&self.children) {
+            for &j in group {
+                let (b, y) = after[j];
+                if *forward.entry(a).or_insert(b) != b
+                    || *reverse.entry(b).or_insert(a) != a
+                    || !x.is_finite()
+                    || !y.is_finite()
+                    || (x - y).abs() > relative * x.abs().max(y.abs())
+                {
+                    return Err("island partition or area changed".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep surviving edges in pick order and append a selected replacement
+    /// diagonal. A merged panel requires both source faces or neither.
+    pub fn picks(
+        &self,
+        points: &[usize],
+        edges: &[[usize; 2]],
+        faces: &[usize],
+        child_order: Option<&[Vec<usize>]>,
+    ) -> Result<(Vec<usize>, Vec<[usize; 2]>, Vec<usize>), String> {
+        let before = self.before;
+        let count = self.originals.len();
+        let map = ComponentRemap::new(
+            count,
+            count,
+            &self
+                .originals
+                .iter()
+                .copied()
+                .enumerate()
+                .collect::<Vec<_>>(),
+        )?;
+        let mut sides = map.edges(before, &self.stored, edges)?;
+        if let Some((old, new)) = self.rotation {
+            if edges.iter().any(|&[a, b]| [a.min(b), a.max(b)] == old) {
+                sides.push(new)
+            }
+        }
+        if sides.len() != edges.len() {
+            return Err("cannot preserve a removed side".into());
+        }
+        if let Some(order) = child_order {
+            if order.len() != self.children.len()
+                || order.iter().zip(&self.children).any(|(ids, stored)| {
+                    let mut actual = ids.clone();
+                    actual.sort_unstable();
+                    actual != *stored
+                })
+            {
+                return Err("inconsistent child list".into());
+            }
+        }
+        let mut selected = Vec::new();
+        let mut changed = Vec::new();
+        let mut paired = std::collections::HashSet::new();
+        let chosen = faces
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        for &[a, b] in &self.shared {
+            if chosen.contains(&a) != chosen.contains(&b) {
+                return Err("cannot preserve a partial face pair".into());
+            }
+            paired.insert(b);
+        }
+        let retained = self
+            .retained
+            .iter()
+            .map(|&(_, i)| i)
+            .collect::<std::collections::HashSet<_>>();
+        for &face in faces {
+            if paired.contains(&face) {
+                continue;
+            }
+            let out = self.children.get(face).ok_or("missing selected panel")?;
+            if let Some(order) = child_order {
+                selected.extend_from_slice(&order[face])
+            } else if retained.contains(&face) {
+                selected.extend_from_slice(out)
+            } else {
+                changed.extend_from_slice(out)
+            }
+        }
+        selected.extend(changed);
+        Ok((map.picks(points)?, sides, selected))
+    }
+}

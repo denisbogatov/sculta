@@ -2191,6 +2191,31 @@ pub fn mirror_selection(
     Ok(result)
 }
 
+/// Smooth spherical influence around a free position. The inner fraction
+/// has full strength. Samples outside the radius have zero strength.
+/// Return distance in model units and weight in input order.
+pub fn radial_samples(
+    points: &[Vec3],
+    center: Vec3,
+    radius: f64,
+    inner: f64,
+) -> Result<Vec<(f64, f64)>, String> {
+    if !center.is_finite() || !(0.0..1.0).contains(&inner) || !radius.is_finite() || radius <= 0. {
+        return Err("invalid radial influence".into());
+    }
+    points
+        .iter()
+        .map(|&point| {
+            let distance = (point - center).len();
+            if !distance.is_finite() {
+                return Err("invalid radial sample".into());
+            }
+            let t = ((1. - distance / radius) / (1. - inner)).clamp(0., 1.);
+            Ok((distance, t * t * (3. - 2. * t)))
+        })
+        .collect()
+}
+
 /// Resolve a weighted translation, optionally mirrored across one axis.
 /// With a hard mirror, only the perpendicular component uses the weight.
 /// With falloff, both halves carry a full weight per vertex.
@@ -2666,6 +2691,53 @@ fn grid_cell(point: Vec3, scale: f64) -> Result<Vec3, String> {
         scaled.y.round_ties_even(),
         scaled.z.round_ties_even(),
     ))
+}
+
+/// Bounds of snapped corners on polygons present in only one of two sets.
+/// Compare unordered corner multisets, ignoring vertex numbering, winding
+/// and repeated copies of the same polygon. This is a geometric change
+/// region, not a certificate of topology or matching attributes.
+pub fn changed_face_bounds(
+    before: (&[Vec3], &[Vec<usize>]),
+    after: (&[Vec3], &[Vec<usize>]),
+    scale: f64,
+) -> Result<Option<Aabb>, String> {
+    if !scale.is_finite() || scale <= 0. {
+        return Err("invalid face grid".into());
+    }
+    let mut groups = std::collections::HashMap::new();
+    for (side, (points, faces)) in [(1u8, before), (2, after)] {
+        let cells = points
+            .iter()
+            .map(|&p| grid_cell(p, scale))
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in faces {
+            if row.len() < 3 {
+                return Err("incomplete polygon".into());
+            }
+            let mut key = Vec::with_capacity(row.len());
+            let mut bounds = Aabb::empty();
+            for &id in row {
+                let &cell = cells.get(id).ok_or("missing polygon corner")?;
+                let p = cell / scale;
+                if !p.is_finite() {
+                    return Err("cell position overflow".into());
+                }
+                key.push(crate::import::exact_position_key(cell));
+                bounds.include(p);
+            }
+            key.sort_unstable();
+            groups.entry(key).or_insert((0u8, bounds)).0 |= side;
+        }
+    }
+    let mut result = Aabb::empty();
+    for (mask, bounds) in groups.into_values() {
+        if mask != 3 {
+            result.include(bounds.min);
+            result.include(bounds.max);
+        }
+    }
+    Ok(result.is_valid().then_some(result))
 }
 
 /// Sample occupied cells unique to each set, sorted by XYZ in caller units.
@@ -5550,6 +5622,379 @@ pub fn profile_offsets(
         }
     }
     Ok(out)
+}
+
+/// An alternative tiling of a disk. Indices after the input positions
+/// refer to added samples, in order. The original boundary is immutable.
+pub struct PatchSupport {
+    pub kind: &'static str,
+    pub added: Vec<Vec3>,
+    pub faces: Vec<Vec<usize>>,
+}
+
+impl PatchSupport {
+    /// Rank ordinary internal edges by increasing cosine, then face and edge
+    /// IDs. Optionally require the picked face and allow one adjacent extension.
+    pub fn regions(
+        points: &[Vec3],
+        rows: &[&[usize]],
+        scope: &[usize],
+        anchor: Option<usize>,
+        cosine: f64,
+        budgets: [usize; 3],
+    ) -> Result<Vec<Vec<usize>>, String> {
+        use crate::boundary::{PolygonFrame, polygon_edges};
+        use std::collections::{BTreeSet, HashMap};
+        if !(-1.0..=1.0).contains(&cosine)
+            || anchor.is_some_and(|i| i >= rows.len())
+            || scope.iter().any(|&i| i >= rows.len())
+        {
+            return Err("invalid support scope".into());
+        }
+        let graph = polygon_edges(rows.iter().copied())?;
+        let mut allowed = BTreeSet::new();
+        if let Some(hit) = anchor {
+            for owners in &graph.owners {
+                if owners.contains(&hit) {
+                    allowed.extend(owners.iter().copied());
+                }
+            }
+        } else {
+            allowed.extend(scope.iter().copied());
+        }
+        let mut normals = HashMap::new();
+        let mut quads = Vec::new();
+        for i in allowed {
+            let face = rows[i];
+            if !(3..=4).contains(&face.len()) {
+                continue;
+            }
+            if face.len() == 4 {
+                quads.push(i);
+            }
+            let xyz = face
+                .iter()
+                .map(|&v| {
+                    points
+                        .get(v)
+                        .map(|p| p.to_array())
+                        .ok_or("missing support vertex")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            normals.insert(i, PolygonFrame::measure(&xyz, true, 1e-14)?.normal);
+        }
+        let mut ordered = Vec::new();
+        for (&edge, owners) in graph.edges.iter().zip(&graph.owners) {
+            let &[a, b] = owners.as_slice() else {
+                continue;
+            };
+            if anchor.is_some_and(|i| i != a && i != b) {
+                continue;
+            }
+            let (Some(x), Some(y)) = (normals.get(&a), normals.get(&b)) else {
+                continue;
+            };
+            let score = x.dot(*y);
+            if score >= cosine {
+                ordered.push((score, [a.min(b), a.max(b)], edge));
+            }
+        }
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        ordered.truncate(budgets[0]);
+        let mut regions = ordered.iter().map(|x| x.1.to_vec()).collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        for &(_, pair, edge) in ordered.iter().take(budgets[1]) {
+            if pair.iter().all(|i| quads.binary_search(i).is_ok()) {
+                let strip = grow_quad_strip(rows, &quads, pair, edge, 3)?;
+                let mut key = strip.clone();
+                key.sort_unstable();
+                if strip.len() > 2 && seen.insert(key) {
+                    regions.push(strip);
+                }
+            }
+        }
+        if anchor.is_some() {
+            let mut triples = BTreeSet::new();
+            let mut start = vec![0usize];
+            for q in rows {
+                start.push(start.last().unwrap() + q.len());
+            }
+            for (_, pair, _) in ordered {
+                for j in pair {
+                    for &e in &graph.corner_edges[start[j]..start[j + 1]] {
+                        for &k in &graph.owners[e] {
+                            if !pair.contains(&k) && (3..=4).contains(&rows[k].len()) {
+                                let mut triple = [pair[0], pair[1], k];
+                                triple.sort_unstable();
+                                triples.insert(triple);
+                            }
+                        }
+                    }
+                }
+            }
+            regions.extend(triples.into_iter().take(budgets[2]).map(|q| q.to_vec()));
+        }
+        Ok(regions)
+    }
+
+    /// Interpolate between opposing chains with fixed end displacements,
+    /// or connect alternate corners to an offset barycentre. Positive depth
+    /// follows the oriented rim. Exclude unchanged interior tilings.
+    pub fn layouts(
+        points: &[Vec3],
+        rows: &[&[usize]],
+        depth: f64,
+        cosine: f64,
+        min_edge: f64,
+        min_turn: f64,
+        scale: f64,
+    ) -> Result<Vec<Self>, String> {
+        use crate::boundary::PolygonFrame;
+        use std::collections::BTreeSet;
+        if !depth.is_finite()
+            || !(-1.0..=1.0).contains(&cosine)
+            || !min_edge.is_finite()
+            || min_edge <= 0.
+            || !(0.0..=1.0).contains(&min_turn)
+            || !scale.is_finite()
+            || scale <= 0.
+        {
+            return Err("invalid disk thresholds".into());
+        }
+        let Ok(rim) = patch_rim(rows, false) else {
+            return Ok(vec![]);
+        };
+        let count = rim.len();
+        if !(4..=16).contains(&count) {
+            return Ok(vec![]);
+        }
+        let coords = |q: &[usize]| {
+            q.iter()
+                .map(|&i| {
+                    points
+                        .get(i)
+                        .map(|p| p.to_array())
+                        .ok_or("missing disk vertex")
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let xyz = coords(&rim)?;
+        let frame = PolygonFrame::measure(&xyz, true, 1e-14)?;
+        for q in rows {
+            if PolygonFrame::measure(&coords(q)?, true, 1e-14)?
+                .normal
+                .dot(frame.normal)
+                < cosine
+            {
+                return Ok(vec![]);
+            }
+        }
+        let offset = frame.normal * depth;
+        let base = points.len();
+        let interior = rows.iter().any(|q| q.iter().any(|i| !rim.contains(i)));
+        let accept = |added: Vec<Vec3>,
+                      faces: Vec<Vec<usize>>,
+                      kind|
+         -> Result<Option<Self>, String> {
+            let at = |i: usize| if i < base { points[i] } else { added[i - base] };
+            for face in &faces {
+                let polygon = face.iter().map(|&i| at(i).to_array()).collect::<Vec<_>>();
+                if polygon.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err("invalid support position".into());
+                }
+                if frame.minimum_turn(&polygon, min_edge) <= min_turn {
+                    return Ok(None);
+                }
+            }
+            if interior && faces.len() == rows.len() {
+                let key = |q: &[usize]| {
+                    q.iter()
+                        .map(|&i| grid_cell(at(i), scale).map(crate::import::exact_position_key))
+                        .collect::<Result<BTreeSet<_>, _>>()
+                };
+                let before = rows
+                    .iter()
+                    .map(|q| key(q))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                let after = faces
+                    .iter()
+                    .map(|q| key(q))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                if before == after {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Self { kind, added, faces }))
+        };
+        let mut result = Vec::new();
+        if count >= 8 && count % 2 == 0 {
+            let w = count / 2 - 2;
+            for shift in 0..count / 2 {
+                let corner = |i: usize| rim[(i + shift) % count];
+                let top = (0..=w).map(corner).collect::<Vec<_>>();
+                let bottom = (0..=w).map(|i| corner(count - 2 - i)).collect::<Vec<_>>();
+                let left = corner(count - 1);
+                let right = corner(w + 1);
+                let mid = |i: usize| (points[top[i]] + points[bottom[i]]) * 0.5;
+                let start = points[left] - mid(0);
+                let end = points[right] - mid(w);
+                let added = (1..w)
+                    .map(|i| {
+                        let t = i as f64 / w as f64;
+                        mid(i) + start * (1. - t) + end * t + offset * (4. * t * (1. - t))
+                    })
+                    .collect::<Vec<_>>();
+                let mut center = vec![left];
+                center.extend(base..base + added.len());
+                center.push(right);
+                let mut faces = Vec::new();
+                for (a, b) in [(&top, &center), (&center, &bottom)] {
+                    for i in 0..w {
+                        faces.push(vec![a[i], a[i + 1], b[i + 1], b[i]]);
+                    }
+                }
+                result.extend(accept(added, faces, "grid")?);
+            }
+        }
+        if !interior && count <= 8 {
+            result.extend(
+                patch_layouts(points, rows, min_edge, 0.02)?
+                    .into_iter()
+                    .map(|faces| Self {
+                        kind: "reroute",
+                        added: vec![],
+                        faces,
+                    }),
+            );
+        }
+        if count >= 5 {
+            let pole = frame.center + offset;
+            for shift in 0..if count % 2 == 0 { 2 } else { count } {
+                let mut faces = Vec::new();
+                for i in (0..count).step_by(2) {
+                    let mut q = (i..=(i + 2).min(count))
+                        .map(|j| rim[(shift + j) % count])
+                        .collect::<Vec<_>>();
+                    q.push(base);
+                    faces.push(q);
+                }
+                result.extend(accept(vec![pole], faces, "support")?);
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Envelope of the original edge crossings at each normalized station.
+/// Include the lower endpoint only. Empty cuts retain their station index.
+pub fn edge_sections(
+    points: &[Vec3],
+    edges: &[[usize; 2]],
+    axis: usize,
+    stations: &[f64],
+) -> Result<Vec<Option<Envelope>>, String> {
+    let bounds = Envelope::measure(points.iter().copied())?;
+    if axis >= 3 || edges.iter().flatten().any(|&v| v >= points.len()) {
+        return Err("invalid section axis or endpoint".into());
+    }
+    let coord = |p: Vec3| p.to_array()[axis];
+    stations
+        .iter()
+        .map(|&s| {
+            let level = coord(bounds.bounds.min) + s * coord(bounds.size);
+            if !level.is_finite() {
+                return Err("invalid section level".into());
+            }
+            let mut hits = edges
+                .iter()
+                .filter_map(|&[a, b]| {
+                    let (p, q) = (points[a], points[b]);
+                    if (coord(p) <= level) == (coord(q) <= level) {
+                        return None;
+                    }
+                    Some(p + (q - p) * ((level - coord(p)) / (coord(q) - coord(p))))
+                })
+                .peekable();
+            if hits.peek().is_none() {
+                Ok(None)
+            } else {
+                Envelope::measure(hits).map(Some)
+            }
+        })
+        .collect()
+}
+
+/// Matched disjoint quadrilaterals with consistent normal displacement.
+pub struct QuadDisplacement {
+    pub min_edge: f64,
+    pub median: f64,
+}
+
+impl QuadDisplacement {
+    /// For each face use the strongest fully sampled field, preserving the
+    /// first field on ties. Measure each face in its own winding.
+    pub fn measure(
+        points: &[Vec3],
+        quads: &[[usize; 4]],
+        motions: &[Vec<(usize, Vec3)>],
+        floor: f64,
+    ) -> Result<Option<Self>, String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut fields = Vec::new();
+        for motion in motions {
+            let mut field = BTreeMap::new();
+            for &(id, v) in motion {
+                if id >= points.len() || !v.is_finite() || field.insert(id, v).is_some() {
+                    return Err("invalid displacement field".into());
+                }
+            }
+            fields.push(field);
+        }
+        let mut used = BTreeSet::new();
+        let mut min_edge = f64::INFINITY;
+        let mut depths = Vec::new();
+        for &face in quads {
+            if face.iter().any(|&i| i >= points.len()) {
+                return Err("missing quad vertex".into());
+            }
+            if face.iter().any(|&i| !used.insert(i)) {
+                return Ok(None);
+            }
+            let normal = quad_direction(face.map(|i| points[i].to_array()), floor)?;
+            let mut best: f64 = 0.;
+            for field in &fields {
+                if face.iter().all(|i| field.contains_key(i)) {
+                    let depth = face.iter().map(|i| field[i].dot(normal)).sum::<f64>() * 0.25;
+                    if !depth.is_finite() {
+                        return Err("invalid projected displacement".into());
+                    }
+                    if depth.abs() > best.abs() {
+                        best = depth;
+                    }
+                }
+            }
+            if best == 0. {
+                return Ok(None);
+            }
+            depths.push(best);
+            for j in 0..4 {
+                min_edge = min_edge.min((points[face[j]] - points[face[(j + 1) % 4]]).len());
+            }
+        }
+        let n = depths.len();
+        if n == 0 {
+            return Ok(None);
+        }
+        depths.sort_unstable_by(f64::total_cmp);
+        if depths[0] * depths[n - 1] <= 0. {
+            return Ok(None);
+        }
+        let median = (depths[(n - 1) / 2] + depths[n / 2]) * 0.5;
+        if !median.is_finite() || !min_edge.is_finite() {
+            return Err("invalid quad measurements".into());
+        }
+        Ok(Some(Self { min_edge, median }))
+    }
 }
 
 /// Traverse one oriented polygon patch from its lowest boundary label.

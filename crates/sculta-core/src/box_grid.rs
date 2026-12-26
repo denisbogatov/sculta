@@ -434,3 +434,367 @@ impl BoxMotion {
         Ok(())
     }
 }
+
+/// Ordered ancestry of an inward offset of five orthogonal panels.
+pub struct OpenBoxShell {
+    pub walls: Vec<usize>,
+    /// Original point index, plus eight for its inset counterpart.
+    pub stations: Vec<usize>,
+    pub donors: Vec<usize>,
+    pub rim: Vec<usize>,
+}
+
+/// Check the stored surface independently of the offset solver. Each wall,
+/// lining and rim is either one directed quad or two triangles on one diagonal.
+pub fn open_box_shell(
+    source: &PolyMesh,
+    stored: &PolyMesh,
+    normals: &[[f64; 3]],
+    axis: usize,
+    thickness: f64,
+) -> Result<OpenBoxShell, String> {
+    let planes = box_panels(source)?;
+    let bounds = source.aabb();
+    let low = bounds.min.to_array();
+    let high = bounds.max.to_array();
+    if axis >= 3 || !thickness.is_finite() || thickness <= 0.
+        || (0..3).any(|k| high[k] - low[k] <= 2. * thickness)
+        || stored.verts.len() != 16 || !matches!(stored.faces.len(), 14 | 28)
+    {
+        return Err("expected an open box with room for an even inset".into());
+    }
+    let width = if stored.faces.len() == 14 { 4 } else { 3 };
+    if normals.len() != width * stored.faces.len() {
+        return Err("missing shell corner normals".into());
+    }
+    let mut expected = Vec::with_capacity(16);
+    expected.extend(source.verts.iter().map(|p| p.to_array()));
+    for point in &source.verts {
+        let mut p = point.to_array();
+        for k in 0..3 {
+            if p[k] == low[k] {
+                p[k] += thickness;
+            } else if k != axis {
+                p[k] -= thickness;
+            }
+        }
+        expected.push(p);
+    }
+    let mut stations = Vec::with_capacity(16);
+    let mut used = [false; 16];
+    for point in &stored.verts {
+        let p = point.to_array();
+        let mut candidates = expected.iter().enumerate().filter(|(_, q)| {
+            (0..3).all(|k| (p[k] - q[k]).abs() <= 6e-7 + 2e-7 * q[k].abs())
+        });
+        let (id, q) = candidates.next().ok_or("missing offset plane")?;
+        if candidates.next().is_some() || std::mem::replace(&mut used[id], true)
+            || (id < 8 && p != *q) || (q[axis] == high[axis] && p[axis] != high[axis])
+        {
+            return Err("ambiguous shell station or displaced exterior or rim".into());
+        }
+        stations.push(id);
+    }
+    let mut walls = Vec::new();
+    let mut panels = Vec::new();
+    for (i, plane) in planes.into_iter().enumerate() {
+        if plane == (axis, 1) { continue; }
+        walls.push(i);
+        let ring: [usize; 4] = source.faces[i].verts.as_slice().try_into().unwrap();
+        panels.push((ring, i, false));
+        let mut lining = ring.map(|v| v + 8);
+        lining.reverse();
+        panels.push((lining, i, false));
+        for j in 0..4 {
+            let (a, b) = (ring[j], ring[(j + 1) % 4]);
+            if expected[a][axis] == high[axis] && expected[b][axis] == high[axis] {
+                panels.push(([b, a, a + 8, b + 8], i, true));
+            }
+        }
+    }
+    let mut coverage = vec![0u8; panels.len()];
+    let mut donors = Vec::new();
+    let mut rim = Vec::new();
+    for (i, face) in stored.faces.iter().enumerate() {
+        if face.verts.len() != width || face.verts.iter().any(|&v| v >= 16) {
+            return Err("invalid shell ring".into());
+        }
+        let ids: Vec<_> = face.verts.iter().map(|&v| stations[v]).collect();
+        let (index, (ring, donor, strip)) = panels.iter().enumerate()
+            .find(|(_, (ring, _, _))| ids.iter().all(|v| ring.contains(v)))
+            .ok_or("shell face crossed a panel boundary")?;
+        // A triangle begins at the first of three consecutive corners,
+        // up to rotation. Its mate must begin two corners further on.
+        let start = (0..4).find(|&j| (0..width).any(|r| {
+            (0..width).all(|k| ids[(r + k) % width] == ring[(j + k) % 4])
+        })).ok_or("reversed or folded shell panel")?;
+        let bit = if width == 4 { 15 } else { 1 << start };
+        if coverage[index] & bit != 0 { return Err("duplicate shell face".into()); }
+        coverage[index] |= bit;
+        let [a, b, c, _] = ring.map(|v| Vec3::from_array(expected[v]));
+        let n = (b - a).cross(c - a).normalized();
+        let [a, b, c] = [0, 1, 2].map(|j| stored.verts[face.verts[j]]);
+        let actual = (b - a).cross(c - a).normalized();
+        if !actual.is_finite() || actual.dot(n) < 0.999999
+            || normals[i * width..(i + 1) * width].iter().any(|p| {
+                (0..3).any(|k| !p[k].is_finite()
+                    || (p[k] - actual.to_array()[k]).abs() > 1e-6 + 1e-5 * actual.to_array()[k].abs())
+            })
+        {
+            return Err("expected flat directed shell normals".into());
+        }
+        donors.push(*donor);
+        if *strip { rim.push(i); }
+    }
+    if coverage.len() != 14 || coverage.iter().any(|&m| {
+        if width == 4 { m != 15 } else { m != 5 && m != 10 }
+    }) {
+        return Err("incomplete or overlapping shell panels".into());
+    }
+    Ok(OpenBoxShell { walls, stations, donors, rim })
+}
+
+/// Box-panel corner layers after a bevel or a through slot.
+pub struct PanelTransfer {
+    pub parents: Vec<Vec<usize>>,
+    pub normals: Vec<[f64; 3]>,
+    pub uv: Vec<[f64; 2]>,
+}
+
+fn convex_texels<T>(ring: &[[T; 2]], floor: T) -> bool
+where
+    T: Copy + PartialOrd + std::ops::Mul<Output = T> + std::ops::Sub<Output = T>
+        + std::ops::Neg<Output = T>,
+{
+    let n = ring.len();
+    let turn = |i: usize| {
+        let [u, v] = ring[i];
+        let [a, b] = ring[(i + 1) % n];
+        let [c, d] = ring[(i + n - 1) % n];
+        (a - u) * (d - v) - (b - v) * (c - u)
+    };
+    (0..n).all(|i| turn(i) > floor) || (0..n).all(|i| turn(i) < -floor)
+}
+
+impl PanelTransfer {
+    fn new() -> Self {
+        Self { parents: Vec::new(), normals: Vec::new(), uv: Vec::new() }
+    }
+
+    fn append(
+        &mut self,
+        fields: &[crate::boundary::CornerField],
+        parents: Vec<usize>,
+        points: &[Vec3],
+        normal: Vec3,
+        bevel: bool,
+    ) -> Result<(), String> {
+        let samples = fields.get(parents[0]).ok_or("missing donor chart")?
+            .sample(points, 2e-6, 2e-5).ok_or("donor chart does not cover panel")?;
+        let start = self.uv.len();
+        for row in samples {
+            let [u, v] = row.as_slice() else { return Err("expected UV pairs".into()); };
+            self.uv.push([*u, *v]);
+            self.normals.push(normal.to_array());
+        }
+        if bevel {
+            let packed: Vec<_> = self.uv[start..].iter().map(|p| p.map(|x| x as f32)).collect();
+            if !convex_texels(&packed, 1e-12) {
+                return Err("collapsed or folded bevel UV chart".into());
+            }
+        }
+        self.parents.push(parents);
+        Ok(())
+    }
+}
+
+fn stored_panel(mesh: &PolyMesh, i: usize) -> Result<(Vec<Vec3>, Vec3, f64), String> {
+    let ids = &mesh.faces[i].verts;
+    if ids.len() < 3 || ids.len() > mesh.verts.len() || ids.iter().any(|&v| v >= mesh.verts.len()) {
+        return Err("invalid stored panel".into());
+    }
+    let points: Vec<_> = ids.iter().map(|&v| mesh.verts[v]).collect();
+    let ring: Vec<_> = points.iter().map(|p| p.to_array()).collect();
+    let frame = crate::boundary::PolygonFrame::measure(&ring, true, 1e-14)?;
+    Ok((points, frame.normal, frame.magnitude))
+}
+
+/// Resolve the three trimmed stations at every original corner. Each belongs
+/// to exactly one retained panel, two strips and one triangular corner.
+pub fn chamfer_panels(
+    source: &PolyMesh,
+    stored: &PolyMesh,
+    fields: &[crate::boundary::CornerField],
+    amount: f64,
+) -> Result<(Vec<[usize; 2]>, PanelTransfer), String> {
+    let planes = box_panels(source)?;
+    let bounds = source.aabb();
+    if !amount.is_finite() || amount <= 0. || (bounds.max - bounds.min).to_array()
+        .iter().any(|&d| d <= amount * 2.) || stored.verts.len() != 24 || stored.faces.len() != 26
+    {
+        return Err("expected a full box chamfer".into());
+    }
+    let mut stations = vec![[usize::MAX; 2]; 24];
+    let mut counts = [0; 8];
+    let mut transfer = PanelTransfer::new();
+    for (i, face) in stored.faces.iter().enumerate() {
+        let (points, normal, area) = stored_panel(stored, i)?;
+        if area <= 1e-12 || points.len() != if i < 18 { 4 } else { 3 } {
+            return Err("collapsed or malformed bevel face".into());
+        }
+        let mut parents = Vec::new();
+        for &v in &face.verts {
+            if i < 6 {
+                let p = stored.verts[v].to_array();
+                let mut candidates = source.verts.iter().enumerate().filter(|(_, origin)| {
+                    let mut delta = std::array::from_fn::<_, 3, _>(|k| (p[k] - origin.to_array()[k]).abs());
+                    delta.sort_by(f64::total_cmp);
+                    delta[0] <= 2e-6 && (delta[1] - amount).abs() <= 2e-6
+                        && (delta[2] - amount).abs() <= 2e-6
+                });
+                let (corner, origin) = candidates.next().ok_or("incorrect stored bevel width")?;
+                let axis = planes[i].0;
+                if candidates.next().is_some() || stations[v][0] != usize::MAX
+                    || !source.faces[i].verts.contains(&corner)
+                    || (p[axis] - origin.to_array()[axis]).abs() > 2e-6
+                {
+                    return Err("ambiguous bevel station".into());
+                }
+                stations[v] = [i, corner];
+                counts[corner] += 1;
+            }
+            parents.push(stations[v][0]);
+        }
+        parents.sort_unstable();
+        parents.dedup();
+        if parents.len() != if i < 6 { 1 } else if i < 18 { 2 } else { 3 } {
+            return Err("ambiguous bevel chart ancestry".into());
+        }
+        transfer.append(fields, parents, &points, normal, true)?;
+    }
+    if counts != [3; 8] {
+        return Err("missing bevel station".into());
+    }
+    Ok((stations, transfer))
+}
+
+/// Rectangular cutter on the upper Y plane, spanning both Z planes.
+pub struct ThroughSlot<'a> {
+    source: &'a PolyMesh,
+    pub center: [f64; 3],
+    pub extent: [f64; 3],
+    low: Vec3,
+    high: Vec3,
+    axes: Vec<(usize, usize)>,
+}
+
+pub struct SlotTransfer {
+    pub addresses: Vec<[usize; 3]>,
+    pub cuts: Vec<usize>,
+    pub retained: Vec<(usize, usize)>,
+    pub layers: PanelTransfer,
+}
+
+impl<'a> ThroughSlot<'a> {
+    pub fn plan(
+        source: &'a PolyMesh,
+        charts: &[[[f64; 2]; 4]; 6],
+        deep: bool,
+    ) -> Result<Self, String> {
+        let axes = box_panels(source)?;
+        let bounds = source.aabb();
+        let size = bounds.max - bounds.min;
+        if size.to_array().iter().any(|d| !(0.01..=100.).contains(d))
+            || charts.iter().any(|uv| !convex_texels(uv, 1e-10))
+        {
+            return Err("expected convex box charts and dimensions from 10 mm to 100 m".into());
+        }
+        let mut center = ((bounds.min + bounds.max) * 0.5).to_array();
+        center[1] = bounds.max.y;
+        let extent = [size.x / 4., if deep { size.y } else { size.y / 2. }, size.z * 2.];
+        Ok(Self { source, center, extent, low: bounds.min, high: bounds.max, axes })
+    }
+
+    pub fn inspect(
+        &self,
+        stored: &PolyMesh,
+        fields: &[crate::boundary::CornerField],
+        tags: &[String],
+        slots: &[usize],
+    ) -> Result<SlotTransfer, String> {
+        let source = self.source;
+        if stored.verts.len() != 24 || stored.faces.len() != 18 || tags.len() != 18 || slots.len() != 18 {
+            return Err("expected the through-slot topology".into());
+        }
+        let depth = self.extent[1] / 2.;
+        let half = self.extent[0] / 2.;
+        let grid: [&[f64]; 3] = [
+            &[self.low.x, self.center[0] - half, self.center[0] + half, self.high.x],
+            &[self.low.y, self.high.y - depth, self.high.y],
+            &[self.low.z, self.high.z],
+        ];
+        let mut addresses = vec![[0; 3]; 24];
+        for (k, expected) in grid.iter().enumerate() {
+            let mut values: Vec<_> = stored.verts.iter().map(|p| p.to_array()[k]).collect();
+            values.sort_by(f64::total_cmp);
+            values.dedup();
+            if values.len() != expected.len() || values.iter().zip(*expected)
+                .any(|(&a, &b)| !a.is_finite() || (a - b).abs() > 1e-6)
+            {
+                return Err("stored stations differ from the inspected cutter".into());
+            }
+            for (p, address) in stored.verts.iter().zip(&mut addresses) {
+                address[k] = values.iter().position(|&x| x == p.to_array()[k]).ok_or("missing station")?;
+            }
+        }
+        if addresses.iter().enumerate().any(|(i, a)| addresses[..i].contains(a)) {
+            return Err("duplicate slot station".into());
+        }
+        let mut retained = Vec::new();
+        for (i, p) in source.verts.iter().enumerate() {
+            let j = stored.verts.iter().position(|q| p.to_array() == q.to_array())
+                .ok_or("missing original box corner")?;
+            retained.push((j, i));
+        }
+        let mut cuts = Vec::new();
+        let mut volume = 0.;
+        let mut layers = PanelTransfer::new();
+        for i in 0..18 {
+            let (points, normal, area) = stored_panel(stored, i)?;
+            volume += area * normal.dot(points[0] - self.low) / 6.;
+            let donor = self.axes.iter().position(|&(axis, side)| {
+                let mut n = [0.; 3];
+                n[axis] = if side == 0 { -1. } else { 1. };
+                normal.to_array() == n
+            }).ok_or("missing directed slot donor")?;
+            if tags[i] == "imported" {
+                let origin = source.verts[source.faces[donor].verts[0]];
+                if slots[i] != 0 || points.iter().any(|&p| (p - origin).dot(normal).abs() > 1e-6) {
+                    return Err("trimmed panel left its original surface".into());
+                }
+            } else {
+                let (axis, station, sign) = match tags[i].as_str() {
+                    "left" => (0, 1, 1.),
+                    "right" => (0, 2, -1.),
+                    "bottom" => (1, 1, 1.),
+                    _ => return Err("unexpected slot tag".into()),
+                };
+                if normal.to_array()[axis] != sign || stored.faces[i].verts.iter()
+                    .any(|&v| addresses[v][axis] != station)
+                {
+                    return Err("unexpected tool plane or winding".into());
+                }
+                cuts.push(i);
+            }
+            layers.append(fields, vec![donor], &points, normal, false)?;
+        }
+        let size = self.high - self.low;
+        let expected = size.x * size.y * size.z - self.extent[0] * depth * size.z;
+        if cuts.len() != 3 || ["left", "right", "bottom"].iter().any(|tag| !tags.iter().any(|t| t == tag))
+            || !volume.is_finite() || (volume - expected).abs() > 1e-12 + 2e-5 * expected.abs()
+        {
+            return Err("the slot changed its walls or expected volume".into());
+        }
+        Ok(SlotTransfer { addresses, cuts, retained, layers })
+    }
+}

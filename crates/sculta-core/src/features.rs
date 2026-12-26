@@ -1546,6 +1546,81 @@ impl SurfaceRays {
         };
         self.first_with_threshold(origin, dir, range, 1e-14, false)
     }
+
+    /// Sample the outer surface along a transverse line of odd length.
+    /// Positive relief is toward the chosen side of the axis. A continuous
+    /// trace uses its endpoint chord as the reference. If any ray misses,
+    /// use the central height and preserve every gap. A missing center yields
+    /// no profile. The projection of the supplied unit tangent sets the order.
+    pub fn section_profile(
+        &self,
+        axis: usize,
+        positive: bool,
+        center: Vec3,
+        tangent: Vec3,
+        span: f64,
+        count: usize,
+    ) -> Result<Option<SectionProfile>, String> {
+        if axis > 2
+            || !(3..=65535).contains(&count)
+            || count % 2 == 0
+            || !center.is_finite()
+            || !tangent.is_finite()
+            || !span.is_finite()
+            || span <= 0.
+            || tangent.to_array()[axis].abs() > 1e-8
+            || (tangent.len_sq() - 1.).abs() > 1e-8
+        {
+            return Err("invalid section line".into());
+        }
+        let sign = if positive { 1. } else { -1. };
+        let mid = count / 2;
+        let step = span / (count - 1) as f64;
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = center + tangent * ((i as f64 - mid as f64) * step);
+            let uv = match axis {
+                0 => [at.y, at.z],
+                1 => [at.x, at.z],
+                _ => [at.x, at.y],
+            };
+            let hit = self.section(axis, uv, positive, None, 0.)?;
+            offsets.push(hit.map(|h| sign * h.point.to_array()[axis]));
+        }
+        let Some(height) = offsets[mid] else {
+            return Ok(None);
+        };
+        let distance = height - sign * center.to_array()[axis];
+        let chord = offsets.iter().all(Option::is_some);
+        let (first, last) = if chord {
+            (offsets[0].unwrap(), offsets[count - 1].unwrap())
+        } else {
+            (height, height)
+        };
+        let slope = (last - first) / (count - 1) as f64;
+        for (i, sample) in offsets.iter_mut().enumerate() {
+            if let Some(value) = sample {
+                *value -= if i == count - 1 {
+                    last
+                } else {
+                    first + slope * i as f64
+                };
+                if !value.is_finite() {
+                    return Err("nonfinite section relief".into());
+                }
+            }
+        }
+        if !distance.is_finite() {
+            return Err("nonfinite central offset".into());
+        }
+        Ok(Some(SectionProfile { distance, offsets }))
+    }
+}
+
+/// Signed surface distance at the center and transverse relief in model units.
+pub struct SectionProfile {
+    pub distance: f64,
+    pub offsets: Vec<Option<f64>>,
 }
 
 /// Measurements taken along the two broad axes of a thin panel.
