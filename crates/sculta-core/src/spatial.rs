@@ -9004,6 +9004,135 @@ pub fn resize_ratio(initial: f64, current: f64, target: f64, minimum: f64) -> Re
     Ok(target / initial)
 }
 
+/// Axis-aligned extent of a cloud, centered at the mean of a chosen
+/// landmark set. The landmarks need not cover the whole cloud.
+pub struct SampleFrame {
+    pub center: Vec3,
+    pub size: Vec3,
+    pub axis: usize,
+}
+
+impl SampleFrame {
+    pub fn measure(
+        points: &[[f64; 3]],
+        landmarks: &[[f64; 3]],
+        divisor: f64,
+    ) -> Result<Self, String> {
+        let bounds = Envelope::measure(points.iter().copied().map(Vec3::from_array))?;
+        if landmarks.is_empty() || !divisor.is_finite() || divisor <= 0. {
+            return Err("invalid scale or empty landmarks".into());
+        }
+        let center = centroid(landmarks);
+        let size = bounds.size / divisor;
+        if !center.is_finite() || !size.is_finite() {
+            return Err("unrepresentable local frame".into());
+        }
+        Ok(Self {
+            center,
+            size,
+            axis: major_extent(bounds),
+        })
+    }
+
+    /// Stretch around the landmark mean on the longest axis. A relative
+    /// change of zero leaves every coordinate unchanged.
+    pub fn stretch(&self, points: &mut [[f64; 3]], change: f64) -> Result<(), String> {
+        if self.axis >= 3 || !change.is_finite() || change <= -1. {
+            return Err("invalid axial stretch".into());
+        }
+        let origin = self.center.to_array()[self.axis];
+        let scaled = |p: &[f64; 3]| p[self.axis] + (p[self.axis] - origin) * change;
+        if points.iter().any(|p| !Vec3::from_array(*p).is_finite() || !scaled(p).is_finite()) {
+            return Err("unrepresentable stretch".into());
+        }
+        for p in points {
+            p[self.axis] = scaled(p);
+        }
+        Ok(())
+    }
+}
+
+/// Normalized intersection volume after expanding each box by half the
+/// supplied width on each side. Thin and flat boxes need positive padding.
+pub fn padded_overlap(a: Aabb, b: Aabb, width: f64) -> Result<f64, String> {
+    if !a.is_valid() || !b.is_valid() || !width.is_finite() || width < 0. {
+        return Err("invalid padded bounds".into());
+    }
+    let volume = |span: Vec3| {
+        let v = (span + Vec3::new(width, width, width)).max(Vec3::ZERO);
+        v.x * v.y * v.z
+    };
+    let scale = (volume(a.size()) * volume(b.size())).sqrt();
+    let intersection = volume(a.max.min(b.max) - a.min.max(b.min));
+    if scale <= 0. || !scale.is_finite() || !intersection.is_finite() {
+        return Err("unrepresentable box overlap".into());
+    }
+    Ok(intersection / scale)
+}
+
+/// Representative of an ordered sample set inside an axis-aligned region.
+/// Optional labels restrict both the count and the representative. Ties
+/// between owners use ascending labels, ties between samples use input order.
+pub struct RegionSamples {
+    pub count: usize,
+    pub nearest: Option<usize>,
+    pub owners: Vec<usize>,
+}
+
+impl RegionSamples {
+    pub fn select(
+        points: &[Vec3],
+        region: Aabb,
+        filter: Option<(&[i32], &[bool])>,
+        bias: Option<(Vec3, f64, f64)>,
+    ) -> Result<Self, String> {
+        if !region.is_valid() || filter.is_some_and(|(tags, _)| tags.len() != points.len()) {
+            return Err("invalid sample region or labels".into());
+        }
+        let center = region.center();
+        let target = match bias {
+            None => center,
+            Some((focus, weight, rest))
+                if focus.is_finite() && weight >= 0. && rest >= 0. && weight + rest == 1. =>
+            {
+                focus * weight + center * rest
+            }
+            _ => return Err("invalid sample bias".into()),
+        };
+        let mut counts = std::collections::BTreeMap::new();
+        let mut nearest = None;
+        let mut count = 0;
+        let mut distance = f64::INFINITY;
+        for (i, inside) in region_mask(points, &[region], 0.)?.into_iter().enumerate() {
+            if !inside {
+                continue;
+            }
+            if let Some((tags, allowed)) = filter {
+                let Ok(owner) = usize::try_from(tags[i]) else {
+                    continue;
+                };
+                if !*allowed.get(owner).ok_or("unknown sample owner")? {
+                    continue;
+                }
+                *counts.entry(owner).or_insert(0usize) += 1;
+            }
+            count += 1;
+            let gap = WitnessGap::measure(points[i], target, 0.)?;
+            if gap.distance < distance {
+                distance = gap.distance;
+                nearest = Some(i);
+            }
+        }
+        let mut owners: Vec<_> = counts.keys().copied().collect();
+        owners.sort_by_key(|i| std::cmp::Reverse(counts[i]));
+        Ok(Self {
+            count,
+            nearest,
+            owners,
+        })
+    }
+}
+
 /// Relative footprint of an axis-aligned rectangular contact. Coordinates of
 /// the four seat corners use the two remaining axes in increasing order.
 pub struct RectangularSeat {
