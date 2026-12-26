@@ -99,14 +99,18 @@ fn connected(a: &Span, b: &Span) -> bool {
 }
 
 fn outline(face: &Face) -> Result<Vec<[f64; 4]>, String> {
+    convex_outline(&face.uv)
+}
+
+fn convex_outline(uv: &[Point]) -> Result<Vec<[f64; 4]>, String> {
     let mut edges = Vec::new();
     let mut winding = 0.;
-    let n = face.uv.len();
+    let n = uv.len();
     for i in 0..n {
-        let [x, y] = face.uv[i];
+        let [x, y] = uv[i];
         let j = (i + 1) % n;
-        let [u, v] = face.uv[j];
-        for (k, &[a, b]) in face.uv.iter().enumerate() {
+        let [u, v] = uv[j];
+        for (k, &[a, b]) in uv.iter().enumerate() {
             if k == i || k == j {
                 continue;
             }
@@ -337,6 +341,8 @@ pub struct Layer {
     #[serde(default)]
     pub width: f64,
     pub fill: Option<Fill>,
+    /// Convex local mask in the same directed surface coordinates as a stroke.
+    pub clip: Option<Vec<Vec<f64>>>,
     /// Target coverage for the entire filled region, independent of RGB opacity.
     pub alpha: Option<f64>,
     pub pigment: String,
@@ -549,6 +555,9 @@ pub struct Pass {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<Brush>,
     pub seed: u16,
+    /// Never randomize the position of a surface address with the brush seed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<Point>,
     pub pressure: f64,
     pub flow: f64,
     pub opacity: f64,
@@ -738,6 +747,23 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
                 spans = other;
             }
         }
+        if let Some(clip) = &layer.clip {
+            if layer.mirror.is_some() || spans.len() != 1 || !(3..=64).contains(&clip.len()) {
+                return Err("Clip one unmirrored face with 3..64 convex corners".into());
+            }
+            // Ownership, corner order and convexity of the entire face were checked
+            // above. Convex combinations therefore cannot escape that face.
+            let face = faces[&spans[0].face].0;
+            let ring = clip
+                .iter()
+                .map(|weights| {
+                    let [u, y] = knot(face, weights)?;
+                    Ok::<_, String>([u, 1. - y])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            spans[0].edges = convex_outline(&ring)
+                .map_err(|_| "Use a strictly convex local mask in perimeter order")?;
+        }
         // Visibility must never bypass surface permissions or stale-address checks.
         if layer.hidden {
             continue;
@@ -750,6 +776,7 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             ink: if erase { [1.; 3] } else { ink },
             brush: layer.brush,
             seed: layer.seed,
+            jitter: (layer.seed != 17).then_some([0.; 2]),
             pressure: layer.pressure,
             flow: layer.flow,
             opacity: layer.opacity,

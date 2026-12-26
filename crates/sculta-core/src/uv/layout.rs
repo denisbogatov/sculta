@@ -708,6 +708,130 @@ impl Atlas {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Proximity {
+    uv: [f64; 2],
+    radius_pixels: f64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoundaryQuery {
+    Corner([u64; 2]),
+    Edge([u64; 3]),
+    NearestCorner(Proximity),
+    NearestEdge(Proximity),
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundaryHit {
+    pub face_id: u64,
+    pub point_ids: Vec<u64>,
+    pub coordinates: Vec<[f64; 2]>,
+    pub shell_face_ids: Vec<u64>,
+    pub distance_pixels: f64,
+    pub outgoing_cut: bool,
+    pub opposite_face_id: Option<u64>,
+}
+
+impl Atlas {
+    /// Resolve within a complete, explicitly scoped face selection. Coincident
+    /// UVs never select an arbitrary side by traversal order.
+    pub fn pick_boundary(
+        &self,
+        uv: &[[f32; 2]],
+        keys: &[u64],
+        chosen: &[usize],
+        facets: &[Facet],
+        pixels: u32,
+        query: BoundaryQuery,
+    ) -> Result<BoundaryHit, String> {
+        use crate::curves::seg_dist2_2d;
+        use BoundaryQuery::*;
+        if pixels == 0
+            || self.rings.last().map(|r| r.end) != Some(uv.len())
+            || self.labels.len() != keys.len()
+            || chosen.len() != facets.len()
+        {
+            return Err("invalid UV pick domain".into());
+        }
+        let edge = matches!(query, Edge(_) | NearestEdge(_));
+        let scale = f64::from(pixels);
+        let sample = match &query {
+            NearestCorner(q) | NearestEdge(q) => {
+                if !q.uv.iter().all(|v| v.is_finite())
+                    || !q.radius_pixels.is_finite()
+                    || q.radius_pixels < 0.
+                {
+                    return Err("invalid UV pick radius or position".into());
+                }
+                Some(q)
+            }
+            _ => None,
+        };
+        let mut hits = Vec::new();
+        for (&i, f) in chosen.iter().zip(facets) {
+            let n = f.vertices.len();
+            if keys.get(i) != Some(&f.polygon)
+                || n != self.rings[i].len()
+                || n != f.neighbors.len()
+                || n != f.cuts.len()
+            {
+                return Err("stale UV pick selection".into());
+            }
+            let ring = &uv[self.rings[i].clone()];
+            for j in 0..n {
+                let next = (j + 1) % n;
+                let id = f.vertices[j];
+                match query {
+                    Corner(key) if key != [f.polygon, id] => continue,
+                    Edge(key) if key != [f.polygon, id, f.vertices[next]] => continue,
+                    _ => {}
+                }
+                let a = ring[j].map(f64::from);
+                let b = ring[next].map(f64::from);
+                let distance = if let Some(q) = sample {
+                    let p = (q.uv[0], q.uv[1]);
+                    let v = (a[0], a[1]);
+                    let d = seg_dist2_2d(p, v, if edge { (b[0], b[1]) } else { v }).sqrt() * scale;
+                    if !d.is_finite() || d > q.radius_pixels {
+                        continue;
+                    }
+                    d
+                } else {
+                    0.
+                };
+                hits.push((distance, i, f, j, next, a, b));
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let &(distance_pixels, i, f, j, next, a, b) =
+            hits.first().ok_or("no directed UV target in selection")?;
+        if hits
+            .get(1)
+            .is_some_and(|other| other.0 - distance_pixels <= 1e-8)
+        {
+            return Err("ambiguous UV pick, restrict to one face or give directed IDs".into());
+        }
+        let group = &self.groups[self.labels[i]];
+        Ok(BoundaryHit {
+            face_id: f.polygon,
+            point_ids: if edge {
+                vec![f.vertices[j], f.vertices[next]]
+            } else {
+                vec![f.vertices[j]]
+            },
+            coordinates: if edge { vec![a, b] } else { vec![a] },
+            shell_face_ids: group.iter().map(|&id| keys[id]).collect(),
+            distance_pixels,
+            outgoing_cut: f.cuts[j],
+            opposite_face_id: f.neighbors[j],
+        })
+    }
+}
+
 /// Local measurements keyed by caller-provided immutable component IDs.
 /// Each edge starts at the corresponding vertex and follows polygon winding.
 pub struct Facet {
@@ -1072,6 +1196,7 @@ pub enum Arrangement {
     AlignMax(Axis),
     Distribute(Axis),
     MatchDensity(u64),
+    Straighten,
 }
 
 /// Similarity transform about the combined bounds of complete islands.
@@ -1123,6 +1248,210 @@ impl Atlas {
         Ok((active, bounds))
     }
 
+    /// Develop an indexed sheet with a locked first column. Use a single
+    /// accumulated distance per station so adjacent free corners stay welded.
+    pub fn develop_columns(
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        rows: usize,
+        locked: &[bool],
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        let initial = Self::analyze(mesh, uv, seams, 1)?;
+        let n = initial.rings.len();
+        if rows == 0
+            || rows > n / 2
+            || n % rows != 0
+            || locked.len() != uv.len()
+            || seams.contains(&true)
+            || initial.groups.len() != 1
+            || initial.rings.iter().any(|r| r.len() != 4)
+        {
+            return Err("select one connected uncut sheet of quads".into());
+        }
+        let columns = n / rows;
+        let stride = rows + 1;
+        if mesh.verts.len() != stride * (columns + 1) {
+            return Err("unexpected grid point count".into());
+        }
+        let up = mesh.verts[1] - mesh.verts[0];
+        let rise = up.len();
+        let height = rise * rows as f64;
+        if !height.is_finite() || height <= 0. {
+            return Err("invalid sheet height".into());
+        }
+        let mut stations = vec![0., 1. / columns as f64];
+        let mut out = uv.to_vec();
+        for (x, faces) in mesh.faces.chunks_exact(rows).enumerate() {
+            let base = stride * x;
+            let step = mesh.verts[base + stride] - mesh.verts[base];
+            let length = step.len();
+            if !length.is_finite() || length <= 0. || up.dot(step).abs() > 1e-6 * rise * length {
+                return Err(format!("invalid transverse edge in column {x}"));
+            }
+            if x != 0 {
+                stations.push(stations[x] + length / height)
+            }
+            for (y, face) in faces.iter().enumerate() {
+                let id = x * rows + y;
+                let first = base + y;
+                if face.verts.as_slice() != [first, first + stride, first + stride + 1, first + 1] {
+                    return Err(format!("unexpected sheet order at polygon {id}"));
+                }
+                let span = initial.rings[id].clone();
+                for (&v, k) in face.verts.iter().zip(span.clone()) {
+                    let column = v / stride;
+                    let row = v % stride;
+                    let delta = mesh.verts[v] - mesh.verts[v - row] - up * row as f64;
+                    let unit = [column as f64 / columns as f64, row as f64 / rows as f64];
+                    if delta.len() > height.min(length) * 1e-6
+                        || locked[k] != (column < 2)
+                        || uv[k]
+                            .iter()
+                            .zip(unit)
+                            .any(|(&a, b)| (f64::from(a) - b).abs() > 1e-7)
+                    {
+                        return Err(format!(
+                            "expected unit sheet and locked first band at corner {k}"
+                        ));
+                    }
+                    if !locked[k] {
+                        out[k][0] = stations[column] as f32
+                    }
+                }
+                if x != 0 {
+                    let p = &out[span];
+                    let ratio = |i: usize, k: usize, scale: f64| {
+                        ((f64::from(p[i][k]) - f64::from(p[0][k])) * scale - 1.).abs()
+                    };
+                    if ratio(1, 0, height / length) > 1e-5 || ratio(3, 1, rows as f64) > 1e-5 {
+                        return Err(format!(
+                            "stored width or height lost precision at polygon {id}"
+                        ));
+                    }
+                }
+            }
+        }
+        let after = Self::analyze(mesh, &out, seams, 1)?;
+        if after.labels != initial.labels {
+            return Err("sheet continuity changed".into());
+        }
+        Ok((out, after))
+    }
+
+    /// A complete grid has exactly one counterclockwise face at every cell.
+    /// Check the stored corners against a lattice in units of the first quad.
+    fn rectangular_cells(&self, uv: &[[f32; 2]], chart: usize) -> Result<(), String> {
+        let faces = &self.groups[chart];
+        let first = &uv[self.rings[faces[0]].clone()];
+        let origin = self.boxes[chart].0;
+        let spacing = [0, 1].map(|k| {
+            first
+                .iter()
+                .map(|p| (f64::from(p[k]) - f64::from(first[0][k])).abs())
+                .fold(0., f64::max)
+        });
+        let mut occupied = HashSet::new();
+        let mut extent = [0usize; 2];
+        for &face in faces {
+            let error = || format!("expected a uniform positive grid at polygon {face}");
+            let mut corners = [[0usize; 2]; 4];
+            for (p, cell) in uv[self.rings[face].clone()].iter().zip(&mut corners) {
+                for k in 0..2 {
+                    let value = (f64::from(p[k]) - origin[k]) / spacing[k];
+                    if !value.is_finite()
+                        || (value - value.round()).abs() > 1e-4
+                        || value.round() > faces.len() as f64
+                    {
+                        return Err(error());
+                    }
+                    cell[k] = value.round() as usize;
+                    extent[k] = extent[k].max(cell[k]);
+                }
+            }
+            let start = (0..4).min_by_key(|&j| corners[j]).unwrap();
+            corners.rotate_left(start);
+            let [x, y] = corners[0];
+            if corners != [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]]
+                || !occupied.insert((x, y))
+            {
+                return Err(error());
+            }
+        }
+        if extent[0].checked_mul(extent[1]) != Some(faces.len()) {
+            return Err(format!(
+                "incomplete rectangular grid at polygon {}",
+                faces[0]
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rotate each touched grid around its own center, keeping the nearest
+    /// cardinal orientation. Diagonal ties require an explicit rotation.
+    pub fn straighten(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        pixels: u32,
+        selection: &[usize],
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use crate::math::Vec3;
+        let mut active = vec![false; self.groups.len()];
+        let mut visited = HashSet::new();
+        if selection.is_empty() || self.rings.last().map(|r| r.end) != Some(uv.len()) {
+            return Err("select a rectangular UV grid".into());
+        }
+        for &face in selection {
+            if !visited.insert(face) {
+                return Err("duplicate grid selection".into());
+            }
+            active[*self.labels.get(face).ok_or("unknown grid polygon")?] = true;
+        }
+        let mut out = uv.to_vec();
+        for (c, group) in self.groups.iter().enumerate().filter(|(i, _)| active[*i]) {
+            if let Some(face) = group.iter().find(|&&i| self.rings[i].len() != 4) {
+                return Err(format!("expected a quad at polygon {face}"));
+            }
+            let point = |p: [f32; 2]| Vec3::new(f64::from(p[0]), f64::from(p[1]), 0.);
+            let first = self.rings[group[0]].start;
+            let edge = point(uv[first + 1]) - point(uv[first]);
+            if (edge.x.abs() - edge.y.abs()).abs() <= 1e-5 * edge.len() {
+                return Err(format!("ambiguous grid direction at polygon {}", group[0]));
+            }
+            let quarter = std::f64::consts::FRAC_PI_2;
+            let angle = edge.y.atan2(edge.x);
+            let turn = quarter * (angle / quarter).round() - angle;
+            let (lo, hi) = self.boxes[c];
+            let pivot = Vec3::new(lo[0] + hi[0], lo[1] + hi[1], 0.) * 0.5;
+            if turn != 0. {
+                for &face in group {
+                    for p in &mut out[self.rings[face].clone()] {
+                        let aligned = pivot + (point(*p) - pivot).rotate_z(turn);
+                        *p = [aligned.x as f32, aligned.y as f32];
+                    }
+                }
+            }
+        }
+        let after = Self::analyze(mesh, &out, seams, pixels)?;
+        if after.labels != self.labels {
+            return Err("grid connectivity changed".into());
+        }
+        for (c, enabled) in active.into_iter().enumerate() {
+            if enabled {
+                after.rectangular_cells(&out, c)?;
+                if (self.area[c] - after.area[c]).abs() > self.area[c] * 1e-5 {
+                    return Err(format!(
+                        "grid area changed at polygon {}",
+                        self.groups[c][0]
+                    ));
+                }
+            }
+        }
+        Ok((out, after))
+    }
+
     pub fn transformed(
         &self,
         mesh: &PolyMesh,
@@ -1156,6 +1485,20 @@ impl Atlas {
             }
             use Arrangement::*;
             match mode {
+                Straighten => {
+                    let faces: Vec<_> = active
+                        .iter()
+                        .flat_map(|&c| self.groups[c].iter().copied())
+                        .collect();
+                    let (out, after) = self.straighten(mesh, uv, seams, pixels, &faces)?;
+                    if cut_signature(uv, seams, keys, edit.point_ids)?
+                        != cut_signature(&out, seams, keys, edit.point_ids)?
+                    {
+                        return Err("straightening changed a cut".into());
+                    }
+                    after.validate_edit(mesh, &out, keys, pixels, edit.clearance, &[])?;
+                    return Ok((out, after));
+                }
                 MatchDensity(key) => {
                     let reference = keys
                         .iter()
@@ -1543,28 +1886,30 @@ pub struct Unfold<'a> {
     pub clearance: f64,
 }
 
+struct PinSelection {
+    indices: Vec<usize>,
+    original: HashMap<usize, [f32; 2]>,
+    slots: [usize; 2],
+}
+
 impl Atlas {
-    pub fn unfold(
+    fn pin_selection(
         &self,
         mesh: &PolyMesh,
         uv: &[[f32; 2]],
         seams: &[bool],
         keys: &[u64],
         ids: &[Vec<u64>],
-        pixels: u32,
-        edit: Unfold<'_>,
-    ) -> Result<(Vec<[f32; 2]>, Self), String> {
-        use crate::math::Vec3;
-        let target: HashSet<_> = edit.targets.iter().copied().collect();
+        targets: &[u64],
+        anchors: [[u64; 2]; 2],
+    ) -> Result<PinSelection, String> {
+        let target: HashSet<_> = targets.iter().copied().collect();
         let indices: Vec<_> = keys
             .iter()
             .enumerate()
             .filter_map(|(i, id)| target.contains(id).then_some(i))
             .collect();
-        if indices.is_empty()
-            || indices.len() != edit.targets.len()
-            || target.len() != indices.len()
-        {
+        if indices.is_empty() || indices.len() != targets.len() || target.len() != indices.len() {
             return Err("select distinct polygons of one UV island".into());
         }
         let facets = self.inspect(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
@@ -1596,9 +1941,50 @@ impl Atlas {
                 addresses.insert([keys[i], ids[i][j]], k);
             }
         }
-        let [Some(&a), Some(&b)] = edit.anchors.map(|key| addresses.get(&key)) else {
+        let [Some(&a), Some(&b)] = anchors.map(|key| addresses.get(&key)) else {
             return Err("anchor is not a selected polygon corner".into());
         };
+        if uv[a] == uv[b] {
+            return Err("select two distinct pin positions".into());
+        }
+        Ok(PinSelection {
+            indices,
+            original,
+            slots: [a, b],
+        })
+    }
+
+    /// Resolve directed addresses against one complete uncut solve domain.
+    pub fn pin_positions(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        ids: &[Vec<u64>],
+        targets: &[u64],
+        anchors: [[u64; 2]; 2],
+    ) -> Result<[[f32; 2]; 2], String> {
+        let selected = self.pin_selection(mesh, uv, seams, keys, ids, targets, anchors)?;
+        Ok(selected.slots.map(|k| uv[k]))
+    }
+
+    pub fn unfold(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        ids: &[Vec<u64>],
+        pixels: u32,
+        edit: Unfold<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        use crate::math::Vec3;
+        let PinSelection {
+            indices,
+            original,
+            slots: [a, b],
+        } = self.pin_selection(mesh, uv, seams, keys, ids, edit.targets, edit.anchors)?;
         let mut solved = vec![[0.; 2]; uv.len()];
         if edit.relax {
             let mut verts = Vec::new();
@@ -1872,6 +2258,129 @@ pub enum Projection {
     Planar,
     Strip,
     Box,
+    Cylinder,
+}
+
+// A regular Z prism can be cut at an exact integer station. This keeps both
+// endpoints of the wrap distinct without floating point branch decisions.
+pub enum BandMapping<'a> {
+    Unit {
+        sides: &'a [usize],
+        quarter_turns: usize,
+    },
+    Developed,
+}
+
+pub fn cylinder_band(
+    mesh: &PolyMesh,
+    uv: &mut [[f32; 2]],
+    mode: BandMapping<'_>,
+) -> Result<(), String> {
+    let count: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
+    super::indexed_islands(mesh, uv, &vec![false; count])?;
+    let solid = crate::MeshInvariants::compute(mesh);
+    let volume = mesh.signed_volume();
+    if solid.components != 1 || !solid.is_valid_solid() || !volume.is_finite() || volume <= 0. {
+        return Err("cylinder requires a single outward solid".into());
+    }
+    let half = mesh
+        .verts
+        .first()
+        .ok_or("missing cylinder vertices")?
+        .z
+        .abs();
+    if !half.is_finite() || half == 0. || !mesh.verts.iter().all(|v| v.z.abs() == half) {
+        return Err("expected two symmetric Z levels".into());
+    }
+    let mut band = Vec::new();
+    let mut offset = 0;
+    for (id, face) in mesh.faces.iter().enumerate() {
+        let level = mesh.verts[face.verts[0]].z;
+        if face.verts.iter().any(|&v| mesh.verts[v].z != level) {
+            band.push((id, offset));
+        }
+        offset += face.verts.len();
+    }
+    let n = band.len();
+    if n < 3 {
+        return Err("missing cylindrical band".into());
+    }
+    let first = mesh.verts[mesh.faces[band[0].0].verts[0]];
+    let radius = first.x.hypot(first.y);
+    if !radius.is_finite() || radius < 1e-6 {
+        return Err("cylinder radius too small".into());
+    }
+    let (shift, width, height, base) = match mode {
+        BandMapping::Unit {
+            sides,
+            quarter_turns,
+        } => {
+            let mut ids = sides.to_vec();
+            ids.sort_unstable();
+            if n % 4 != 0
+                || !(1..=2).contains(&quarter_turns)
+                || ids.into_iter().ne(band.iter().map(|b| b.0))
+            {
+                return Err("select every cylindrical side and no cap".into());
+            }
+            (quarter_turns * (n / 4), 1., 0.5, -1.)
+        }
+        BandMapping::Developed => (
+            0,
+            2. * radius * (std::f64::consts::PI / n as f64).sin() * n as f64,
+            1.,
+            -half,
+        ),
+    };
+    let mut used = vec![false; n];
+    for (id, start) in band {
+        let error = || format!("expected consecutive regular cylinder stations at polygon {id}");
+        let face = &mesh.faces[id].verts;
+        if face.len() != 4 {
+            return Err(error());
+        }
+        let mut stations = [0; 4];
+        for (i, &v) in face.iter().enumerate() {
+            let p = mesh.verts[v];
+            let angle = p.y.atan2(p.x) * n as f64 / std::f64::consts::TAU;
+            if (angle - angle.round()).abs() > 1e-5
+                || (p.x.hypot(p.y) - radius).abs() > radius * 1e-5
+            {
+                return Err(error());
+            }
+            stations[i] = (angle.round() as isize + shift as isize).rem_euclid(n as isize) as usize;
+        }
+        let mut lower = None;
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let a = mesh.verts[face[i]];
+            let b = mesh.verts[face[j]];
+            if a.z != b.z {
+                if a.x != b.x || a.y != b.y {
+                    return Err(error());
+                }
+            } else if a.z < 0. && lower.replace(stations[i]).is_some() {
+                return Err(error());
+            }
+        }
+        let lo = lower.ok_or_else(error)?;
+        if std::mem::replace(&mut used[lo], true) {
+            return Err(error());
+        }
+        let mut seen = [false; 4];
+        for i in 0..4 {
+            let delta = (stations[i] + n - lo) % n;
+            let z = mesh.verts[face[i]].z;
+            if delta > 1 || std::mem::replace(&mut seen[delta * 2 + usize::from(z > 0.)], true) {
+                return Err(error());
+            }
+            uv[start + i] = [
+                ((lo + delta) as f64 / n as f64 * width) as f32,
+                ((z - base) * height) as f32,
+            ];
+        }
+    }
+    Ok(())
 }
 
 /// Orthographic projection along the dominant normal component. Adjacent
@@ -1923,9 +2432,13 @@ pub fn project(
 ) -> Result<(Vec<[f32; 2]>, Atlas), String> {
     let mut cuts = seams.to_vec();
     let (coords, initial) = match method {
-        Projection::Box => {
+        Projection::Box | Projection::Cylinder => {
             super::indexed_islands(mesh, &vec![[0.; 2]; seams.len()], seams)?;
-            let data = box_planes(mesh, &mut cuts)?;
+            let mut data = box_planes(mesh, &mut cuts)?;
+            if matches!(method, Projection::Cylinder) {
+                cuts.copy_from_slice(seams);
+                cylinder_band(mesh, &mut data, BandMapping::Developed)?;
+            }
             let atlas = Atlas::analyze(mesh, &data, &cuts, pixels)?;
             (data, atlas)
         }

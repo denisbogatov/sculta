@@ -5133,3 +5133,274 @@ impl StripCompetition {
         })
     }
 }
+
+/// Dimensionless distortion weights for convex cells. Angles are in degrees.
+#[derive(Clone, Copy)]
+pub struct CellMetric {
+    pub minimum_angle: f32,
+    pub mean_weight: f32,
+    pub worst_quad_weight: f32,
+    pub parallel_weight: f32,
+    pub aspect_weight: f32,
+    pub relative_turn: f32,
+}
+
+impl CellMetric {
+    fn validate(&self) -> Result<(), String> {
+        if self.minimum_angle > 180.
+            || ![
+                self.minimum_angle,
+                self.mean_weight,
+                self.worst_quad_weight,
+                self.parallel_weight,
+                self.aspect_weight,
+                self.relative_turn,
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.)
+        {
+            return Err("invalid cell metric".into());
+        }
+        Ok(())
+    }
+    fn evaluate(&self, xy: &[[f32; 2]], row: &[usize], minimum: f32) -> Option<f32> {
+        let n = row.len();
+        let delta = |a: usize, b: usize| difference(xy[row[a % n]], xy[row[b % n]]);
+        let inner = |[x, y]: [f32; 2], [u, v]: [f32; 2]| x * u + y * v;
+        let square = |v| inner(v, v);
+        let degrees = |x: f32| x.clamp(-1., 1.).acos() * 180. / std::f32::consts::PI;
+        let target = if n == 4 { 90. } else { 60. };
+        let radius = (0..n).map(|k| square(delta(k, 0))).fold(0., f32::max);
+        let mut range = [f32::INFINITY, 0.];
+        let mut sum = 0.;
+        let mut peak = 0f32;
+        for i in 0..n {
+            let incoming = delta(i, i + n - 1);
+            let outgoing = delta(i + 1, i);
+            let length = square(outgoing).sqrt();
+            if length <= 1e-9
+                || incoming[0] * outgoing[1] - incoming[1] * outgoing[0]
+                    <= radius * self.relative_turn
+            {
+                return None;
+            }
+            range = [range[0].min(length), range[1].max(length)];
+            let scale = (square(incoming) * square(outgoing)).sqrt();
+            if !scale.is_finite() || scale == 0. {
+                return None;
+            }
+            let angle = degrees(-inner(incoming, outgoing) / scale);
+            if !angle.is_finite() || angle < minimum {
+                return None;
+            }
+            let deviation = (target - angle).abs() / target;
+            sum += deviation;
+            peak = peak.max(deviation);
+        }
+        let mean = self.mean_weight * sum / n as f32;
+        let skew = self.aspect_weight * (range[1] / range[0]).max(1.).ln();
+        if n == 3 {
+            return Some(mean + skew);
+        }
+        let axis = |k| {
+            let side = delta(k + 1, k);
+            side.map(|c| c / square(side).sqrt())
+        };
+        let misalignment = |i| degrees(inner(axis(i), axis(i + 2)).abs()) / 90.;
+        Some(
+            self.worst_quad_weight * peak
+                + mean
+                + self.parallel_weight * misalignment(0).min(misalignment(1))
+                + skew,
+        )
+    }
+}
+
+type ChartPoint = [f64; 2];
+fn determinant(a: ChartPoint, b: ChartPoint, c: ChartPoint) -> f64 {
+    crate::curves::cross2d(a.into(), b.into(), c.into())
+}
+fn chord_contact([a, b]: [ChartPoint; 2], [c, d]: [ChartPoint; 2]) -> bool {
+    let norm2 = |[u, v]: ChartPoint| u * u + v * v;
+    let band = norm2(difference(b, a)).max(norm2(difference(d, c))).max(1.) * 1e-12;
+    let crosses = |p, q, r, s| {
+        let side = |v| determinant(p, q, v);
+        let inside = |v: ChartPoint| {
+            side(v).abs() <= band
+                && (0..2).all(|k| v[k] >= p[k].min(q[k]) - 1e-9 && v[k] <= p[k].max(q[k]) + 1e-9)
+        };
+        let left = side(r);
+        let right = side(s);
+        (
+            inside(r) || inside(s),
+            left.min(right) < 0. && left.max(right) > 0.,
+        )
+    };
+    let (ends, across) = crosses(a, b, c, d);
+    let (other, back) = crosses(c, d, a, b);
+    ends || other || (across && back)
+}
+fn checked_area_twice(vertices: &[ChartPoint]) -> Result<f64, String> {
+    let n = vertices.len();
+    if !(3..=64).contains(&n) || vertices.iter().flatten().any(|q| !q.is_finite()) {
+        return Err("expected a finite simple ring".into());
+    }
+    let segment = |i: usize| [vertices[i], vertices[(i + 1) % n]];
+    let mut total = 0.;
+    for i in 0..n {
+        let [a, b] = segment(i);
+        let [x, y] = difference(a, b);
+        if x.hypot(y) <= 1e-9
+            || (i + 2..n).any(|j| (i != 0 || j + 1 != n) && chord_contact([a, b], segment(j)))
+        {
+            return Err("self contact or collapsed side".into());
+        }
+        total += determinant(vertices[0], a, b);
+    }
+    if !total.is_finite() || total == 0. {
+        return Err("undefined area".into());
+    }
+    Ok(total)
+}
+
+/// Partition a finite simple ring without adding stations. Keep input indices
+/// and winding, even on ties. Try the preferred angular floor first and allow
+/// smaller convex cells only if that constraint has no solution. Scores use
+/// single precision, but every accepted cell is checked in input precision.
+pub fn planar_cells(
+    vertices: &[ChartPoint],
+    metric: CellMetric,
+) -> Result<Vec<Vec<usize>>, String> {
+    metric.validate()?;
+    let signed = checked_area_twice(vertices)?;
+    let n = vertices.len();
+    let xy: Vec<_> = vertices
+        .iter()
+        .map(|&[u, v]| [u as f32, (v * signed.signum()) as f32])
+        .collect();
+    let exact: Vec<_> = xy.iter().map(|p| p.map(f64::from)).collect();
+    if checked_area_twice(&exact)? <= 0. {
+        return Err("unstable winding".into());
+    }
+    let accepts = |start: usize, end: usize| {
+        if end == start + 1 || end - start == n - 1 {
+            return true;
+        }
+        let [x, y] = [0, 1].map(|i| (xy[start][i] + xy[end][i]) * 0.5);
+        let mut odd = false;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if ![start, end].iter().any(|&v| v == i || v == j)
+                && chord_contact([exact[start], exact[end]], [exact[i], exact[j]])
+            {
+                return false;
+            }
+            let [u, v] = xy[j];
+            let [s, t] = xy[i];
+            if (v > y) != (t > y) && x < u + (s - u) * (y - v) / (t - v) {
+                odd = !odd
+            }
+        }
+        odd
+    };
+    let ring: Vec<_> = (0..n).collect();
+    let rows = if n <= 4 && metric.evaluate(&xy, &ring, 0.).is_some() {
+        vec![ring]
+    } else {
+        let solve =
+            |min| minimum_triangle_layout(n, accepts, |row| metric.evaluate(&xy, row, min), 1e-6);
+        solve(metric.minimum_angle).or_else(|_| solve(0.))?
+    };
+    let mut total = 0.;
+    for row in &rows {
+        let point = |k: usize| vertices[row[k % row.len()]];
+        for k in 0..row.len() {
+            let turn = determinant(point(k), point(k + 1), point(k + 2));
+            if turn * signed.signum() <= 0. {
+                return Err("cell changes winding".into());
+            }
+            total += determinant(point(0), point(k), point(k + 1));
+        }
+    }
+    if !total.is_finite() || (signed - total).abs() > signed.abs() * 1e-9 {
+        return Err("cell area mismatch".into());
+    }
+    Ok(rows)
+}
+impl RingProjection {
+    /// Compare a coarse lattice against the requested spacing. If the grid
+    /// leaves the profile intact, subdivide in its centered frame. A rejected
+    /// four-quad decagon is evaluated in the original plane to keep tie order.
+    pub fn sparse_layout(
+        &self,
+        spacing: f32,
+        coarse: f32,
+        metric: CellMetric,
+        mut lattice: impl FnMut(&[[f32; 2]], f32) -> Result<Vec<Vec<[f32; 2]>>, String>,
+    ) -> Result<Vec<Vec<[f32; 2]>>, String> {
+        let points = &self.local;
+        let n = points.len();
+        if self.world.len() != n || ![spacing, coarse].iter().all(|v| v.is_finite() && *v > 0.) {
+            return Err("invalid sparse lattice inputs".into());
+        }
+        let unsupported = || "no unique sparse layout".to_string();
+        if n == 10 {
+            if self.world.iter().flatten().any(|v| v.abs() > 64.) {
+                return Err(unsupported());
+            }
+            let audit = StripCompetition::measure(&self.world, 0.001, 1e-7, 1e-5, 0.25)?;
+            if audit.shared_levels
+                || audit.paired_advances
+                || audit.least_folds < 2
+                || audit.reflexes.len() != 3
+            {
+                return Err(unsupported());
+            }
+        }
+        let grid = lattice(points, coarse)?;
+        if n < 10 {
+            return Ok(grid);
+        }
+        if n == 10 && coarse != spacing && grid != lattice(points, spacing)? {
+            return Err(unsupported());
+        }
+        let drawing = if grid.len() == 1 && grid[0] == *points {
+            points
+        } else {
+            if n != 10 || grid.len() != 4 {
+                return Err(unsupported());
+            }
+            let mut acute = false;
+            let threshold = metric.minimum_angle.to_radians().cos();
+            for cell in grid {
+                if cell.len() != 4 {
+                    return Err(unsupported());
+                }
+                for k in 0..4 {
+                    let p = cell[k];
+                    let [u, v] = difference(cell[(k + 3) % 4], p);
+                    let [x, y] = difference(cell[(k + 1) % 4], p);
+                    let [r, s] = difference(cell[(k + 1) % 4], cell[(k + 3) % 4]);
+                    if !points.contains(&p) || v * r - u * s <= 1e-6 {
+                        return Err(unsupported());
+                    }
+                    acute |=
+                        u * x + v * y > threshold * (u * u + v * v).sqrt() * (x * x + y * y).sqrt();
+                }
+            }
+            if !acute {
+                return Err(unsupported());
+            }
+            &self.world
+        };
+        let plane = drawing
+            .iter()
+            .map(|&[x, y]| [-f64::from(y), f64::from(x)])
+            .collect::<Vec<_>>();
+        let selection = planar_cells(&plane, metric)?;
+        Ok(selection
+            .into_iter()
+            .map(|row| row.into_iter().map(|id| points[id]).collect())
+            .collect())
+    }
+}

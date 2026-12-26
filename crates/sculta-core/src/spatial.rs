@@ -1929,6 +1929,9 @@ pub enum MetricConversion {
     MetresToMillimetres,
     MillimetresToMetres,
     MillimetresToSquaredMetres,
+    /// Preserve coordinates recorded by dividing by the unit scale.
+    /// Multiplication by its rounded reciprocal can differ by one ULP.
+    MillimetresByDivision,
 }
 
 impl MetricConversion {
@@ -1940,6 +1943,7 @@ impl MetricConversion {
             let converted = match self {
                 Self::MetresToMillimetres => value * 1000.,
                 Self::MillimetresToMetres => value * 0.001,
+                Self::MillimetresByDivision => value / 1000.,
                 Self::MillimetresToSquaredMetres => {
                     let metres = value * 0.001;
                     metres * metres
@@ -2106,6 +2110,198 @@ pub fn rank_box_gaps(
     }
     ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
     Ok(ranked)
+}
+
+/// Evaluate a saved affine or homogeneous image map without reconstructing
+/// a camera. Optional depth clipping uses the map's target-plane distance.
+pub fn project_witnesses(
+    rows: &[[f64; 4]],
+    points: &[[f64; 3]],
+    clip: Option<([f64; 3], [f64; 3], f64)>,
+    subpixels: bool,
+) -> Result<Vec<Option<[f64; 2]>>, String> {
+    if !(2..=3).contains(&rows.len()) || rows.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("invalid image map".into());
+    }
+    let depth = match clip {
+        Some((target, eye, near)) => {
+            if rows.len() != 3 || !near.is_finite() {
+                return Err("invalid projection clip".into());
+            }
+            let gap = WitnessGap::measure(Vec3::from_array(target), Vec3::from_array(eye), 0.)?;
+            Some((gap.distance, near))
+        }
+        None => None,
+    };
+    let scale = if subpixels { 10. } else { 1. };
+    points.iter().map(|&point| {
+        let p = Vec3::from_array(point);
+        let evaluate = |row: &[f64; 4]| p.dot(Vec3::new(row[0], row[1], row[2])) + row[3];
+        let w = rows.get(2).map(evaluate).unwrap_or(1.);
+        if !p.is_finite() || !w.is_finite() {
+            return Err("invalid projection point".into());
+        }
+        if w <= 0. || depth.is_some_and(|(distance, near)| w * distance < near) {
+            return Ok(None);
+        }
+        let xy = [0, 1].map(|i| (evaluate(&rows[i]) / w * scale).round_ties_even() / scale);
+        if xy.iter().any(|x| !x.is_finite()) {
+            return Err("nonfinite projected coordinate".into());
+        }
+        Ok(Some(xy))
+    }).collect()
+}
+
+/// Homogeneous image map for a cropped view, with world inputs in millimetres.
+pub struct WitnessMap {
+    pub rows: [[f64; 4]; 3],
+    pub target_mm: [f64; 3],
+    pub span_mm: f64,
+    pub eye_mm: Option<[f64; 3]>,
+    pub fov_degrees: Option<f64>,
+    pub near_mm: Option<f64>,
+}
+
+impl WitnessMap {
+    pub fn from_view(
+        axes: [[f64; 3]; 3],
+        center: [f64; 3],
+        lens: [f64; 4],
+        size: f64,
+        crop: [f64; 2],
+        near: Option<f64>,
+    ) -> Result<Self, String> {
+        let [inverse, scale, x, y] = lens;
+        if axes.iter().flatten().chain(&center).chain(&lens).chain(&crop)
+            .chain(&near).any(|x| !x.is_finite())
+            || !size.is_finite() || size <= 0. || scale <= 0. || inverse < 0.
+        {
+            return Err("invalid image view".into());
+        }
+        let target = Vec3::from_array(center);
+        let mut rows = axes.map(|axis| {
+            let [a, b, c] = axis.map(|v| v / 1000.);
+            [a, b, c, -Vec3::from_array(axis).dot(target)]
+        });
+        rows[2] = rows[2].map(|v| v * inverse);
+        rows[2][3] += 1.;
+        for j in 0..4 {
+            rows[0][j] = scale * rows[0][j] + (x - crop[0]) * rows[2][j];
+            rows[1][j] = -scale * rows[1][j] + (y - crop[1]) * rows[2][j];
+        }
+        let distance = (inverse > 0.).then(|| inverse.recip());
+        let eye_mm = distance.map(|d| {
+            ((target - Vec3::from_array(axes[2]) * d) * 1000.).to_array()
+        });
+        let fov_degrees = distance.map(|d| (2. * (size / (2. * d * scale)).atan()).to_degrees());
+        let target_mm = (target * 1000.).to_array();
+        let near_mm = near.map(|v| v * 1000.);
+        let span_mm = 1000. * size / scale;
+        if rows.iter().flatten().chain(&target_mm).chain(eye_mm.iter().flatten())
+            .chain(&near_mm).chain(&fov_degrees).any(|x| !x.is_finite()) || !span_mm.is_finite()
+        {
+            return Err("image view overflow".into());
+        }
+        Ok(Self { rows, target_mm, span_mm, eye_mm, fov_degrees, near_mm })
+    }
+}
+
+/// Fit the subject in a square tile. Other objects affect eye clearance
+/// but never the target or the orthographic span. World lengths are metres.
+pub struct WitnessFit {
+    pub center: Vec3,
+    pub inverse_distance: f64,
+    pub scale: f64,
+    pub near: Option<f64>,
+}
+
+impl WitnessFit {
+    pub const NEAR_ERROR: &'static str = "nearMm must be shorter than the eye-to-target distance";
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure(
+        points: &[[f64; 3]],
+        bounds: &[[f64; 3]],
+        axes: [[f64; 3]; 3],
+        target: Option<Vec3>,
+        span: Option<f64>,
+        tangent: Option<f64>,
+        near: Option<f64>,
+        size: f64,
+        fill: f64,
+    ) -> Result<Self, String> {
+        if axes.iter().flatten().any(|v| !v.is_finite())
+            || target.is_some_and(|p| !p.is_finite())
+            || [span, tangent, near, Some(size), Some(fill)].into_iter().flatten()
+                .any(|v| !v.is_finite() || v <= 0.)
+        {
+            return Err("invalid camera parameters".into());
+        }
+        let [right, up, forward] = axes.map(Vec3::from_array);
+        let local = |p: Vec3| Vec3::new(right.dot(p), up.dot(p), forward.dot(p));
+        let center = match target {
+            Some(p) => p,
+            None => {
+                let origin = Envelope::measure(points.iter().map(|&p| local(Vec3::from_array(p))))?.center;
+                right * origin.x + up * origin.y + forward * origin.z
+            }
+        };
+        let mut width = span.unwrap_or(0.);
+        let mut required = 1e-6_f64;
+        if span.is_none() {
+            if points.is_empty() {
+                return Err("missing view points".into());
+            }
+            let offset = local(center);
+            for &p in points {
+                let q = local(Vec3::from_array(p)) - offset;
+                if !q.is_finite() {
+                    return Err("invalid view point".into());
+                }
+                let radius = q.x.abs().max(q.y.abs());
+                width = width.max(radius);
+                if let Some(t) = tangent {
+                    required = required.max(radius / (fill * t) - q.z);
+                }
+            }
+            width = (width * 2. / fill).max(1e-6);
+        }
+        let mut fit = Self { center, inverse_distance: 0., scale: size / width, near: None };
+        if let Some(t) = tangent {
+            let outer = if bounds.is_empty() { points } else { bounds };
+            let mut closest = f64::INFINITY;
+            for &p in outer {
+                let p = Vec3::from_array(p);
+                let z = if bounds.is_empty() {
+                    forward.dot(p) - forward.dot(center)
+                } else {
+                    forward.dot(p - center)
+                };
+                if !z.is_finite() {
+                    return Err("invalid view bound".into());
+                }
+                closest = closest.min(z);
+            }
+            let minimum = -closest / 0.87;
+            let distance = if span.is_some() { width / (2. * t) } else { required.max(minimum) };
+            if !minimum.is_finite() || !distance.is_finite() || distance <= 0. {
+                return Err("invalid camera distance".into());
+            }
+            if distance < minimum || near.is_some() {
+                let depth = near.unwrap_or_else(|| 0.01_f64.min(distance * 0.05));
+                if depth >= distance {
+                    return Err(Self::NEAR_ERROR.into());
+                }
+                fit.near = Some(depth);
+            }
+            fit.inverse_distance = distance.recip();
+            fit.scale = size / (2. * t * distance);
+        }
+        if !center.is_finite() || !fit.scale.is_finite() || fit.scale <= 0. || !fit.inverse_distance.is_finite() {
+            return Err("invalid camera fit".into());
+        }
+        Ok(fit)
+    }
 }
 
 /// Compare approximate bounds supplied as centres and full extents.
