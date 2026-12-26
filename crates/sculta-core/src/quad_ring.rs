@@ -1549,6 +1549,139 @@ impl PointFrame {
     }
 }
 
+/// A world-space change for ordered, pivot-relative single-precision positions.
+/// Translation weights can differ by axis, e.g. for a reflected move.
+pub enum PackedMotion<'a> {
+    Fixed,
+    Shift {
+        delta: [f32; 3],
+        units_per_point: f32,
+        samples: &'a [(usize, [f32; 3])],
+    },
+    Linear {
+        basis: [[f64; 3]; 3],
+        pivot: Option<Vec3>,
+        ids: &'a [usize],
+    },
+    Whole {
+        basis: [[f32; 3]; 3],
+        pivot: [f32; 3],
+    },
+}
+
+/// Reverse a proven point permutation for forward verification on undo.
+pub fn inverse_permutation(mapping: &[u32]) -> Result<Vec<u32>, String> {
+    let mut inverse = vec![u32::MAX; mapping.len()];
+    for (i, &j) in mapping.iter().enumerate() {
+        let at = inverse
+            .get_mut(j as usize)
+            .ok_or("point index out of bounds")?;
+        if *at != u32::MAX || i >= u32::MAX as usize {
+            return Err("not a point permutation".into());
+        }
+        *at = i as u32;
+    }
+    Ok(inverse)
+}
+
+/// Check all positions, including unselected points, across a reindexing.
+/// The absolute budget covers origin separation and the relative budget
+/// covers four single-precision rounding steps. Inputs use the same units.
+///
+/// ```
+/// use sculta_core::quad_ring::{PackedMotion, verify_packed_motion};
+/// let a = [[0.,0.,0.], [1.,0.,0.]];
+/// let b = [[1.,0.,0.], [0.,1.,0.]];
+/// let edit = PackedMotion::Shift {delta:[0.,1.,0.], units_per_point:1., samples:&[(0,[1.;3])]};
+/// verify_packed_motion(&a,&b,&[1,0],edit,1e-6).unwrap();
+/// assert!(verify_packed_motion(&a,&b,&[1,0],PackedMotion::Fixed,1e-6).is_err());
+/// ```
+pub fn verify_packed_motion(
+    before: &[[f32; 3]],
+    after: &[[f32; 3]],
+    mapping: &[u32],
+    motion: PackedMotion<'_>,
+    absolute: f32,
+) -> Result<(), String> {
+    let n = before.len();
+    if n == 0 || after.len() != n || mapping.len() != n || !absolute.is_finite() || absolute < 0. {
+        return Err("invalid position buffer".into());
+    }
+    let mut seen = vec![false; n];
+    let mut target = before.to_vec();
+    let mut claim = |id: usize| -> Result<(), String> {
+        if id >= n || std::mem::replace(&mut seen[id], true) {
+            return Err("invalid or duplicate point index".into());
+        }
+        Ok(())
+    };
+    let wide = |p: [f32; 3]| Vec3::from_array(p.map(f64::from));
+    match motion {
+        PackedMotion::Fixed => {}
+        PackedMotion::Shift {
+            delta,
+            units_per_point,
+            samples,
+        } => {
+            if !units_per_point.is_finite() || units_per_point <= 0. {
+                return Err("invalid unit conversion".into());
+            }
+            if samples.is_empty() {
+                return Err("empty displacement".into());
+            }
+            for &(i, w) in samples {
+                claim(i)?;
+                target[i] =
+                    std::array::from_fn(|k| before[i][k] + w[k] * delta[k] / units_per_point);
+            }
+        }
+        PackedMotion::Linear { basis, pivot, ids } => {
+            if ids.is_empty() {
+                return Err("empty transform".into());
+            }
+            for &i in ids {
+                claim(i)?
+            }
+            let center = match pivot {
+                Some(p) => p,
+                None => {
+                    crate::spatial::Envelope::measure(ids.iter().map(|&i| wide(before[i])))?.center
+                }
+            };
+            for &i in ids {
+                target[i] = (center + (wide(before[i]) - center).mul_mat3(&basis))
+                    .to_array()
+                    .map(|v| v as f32);
+            }
+        }
+        PackedMotion::Whole { basis, pivot } => {
+            for p in &mut target {
+                let [x, y, z] = std::array::from_fn(|k| p[k] - pivot[k]);
+                *p = std::array::from_fn(|k| {
+                    let [a, b, c] = basis[k];
+                    pivot[k] + (a * x + b * y + c * z)
+                });
+            }
+        }
+    }
+    seen.fill(false);
+    for (p, &j) in target.iter().zip(mapping) {
+        let j = j as usize;
+        if j >= n || std::mem::replace(&mut seen[j], true) {
+            return Err("not a point permutation".into());
+        }
+        for (&a, b) in p.iter().zip(after[j]) {
+            if !a.is_finite()
+                || !b.is_finite()
+                || (a - b).abs() > absolute + 4. * f32::EPSILON * a.abs()
+            {
+                return Err("packed point outside requested motion".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Linear part of an oriented scale, in row-major order. Uses the same
 /// displacements as a point edit so planar and full-rank inputs agree.
 pub fn scale_matrix(axes: [Vec3; 3], factors: Vec3) -> Result<[[f64; 3]; 3], String> {
