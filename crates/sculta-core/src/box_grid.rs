@@ -321,3 +321,116 @@ pub fn check_packed_cuboid(mesh: &PolyMesh) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Check stored box stations independently of the Pipe scale/rotation sequence.
+/// Coordinates are in metres with Z up. Input points are the eight corners of
+/// a previously validated, axis-aligned box, in the same order as both samples.
+pub enum BoxMotion {
+    Segment {
+        start: Vec3,
+        end: Vec3,
+    },
+    Smooth {
+        scale: Vec3,
+        shift: Vec3,
+        centered: bool,
+    },
+}
+
+impl BoxMotion {
+    pub fn check_smoothing_area(size: Vec3) -> Result<(), String> {
+        let [x, y, z] = size.to_array();
+        if !size.is_finite() || x.min(y).min(z) <= 0.0 || (x * y).min(y * z).min(z * x) < 2e-5 {
+            return Err("the corner triangles are below the smoothing area threshold".into());
+        }
+        Ok(())
+    }
+
+    pub fn check(
+        self,
+        original: [Vec3; 8],
+        previous: [Vec3; 8],
+        stored: [Vec3; 8],
+    ) -> Result<(), String> {
+        use crate::spatial::Envelope;
+        let bounds = Envelope::measure(original)?;
+        let result = Envelope::measure(stored)?;
+        if bounds.shortest <= 0.0 || previous.iter().any(|v| !v.is_finite()) {
+            return Err("invalid box stations".into());
+        }
+        let (expected, span) = match self {
+            Self::Segment { start, end } => {
+                let delta = end - start;
+                let length = delta.len();
+                if !delta.is_finite()
+                    || delta.x <= 0.0
+                    || start.z != 0.0
+                    || end.z != 0.0
+                    || !(0.1..=10.0).contains(&(length / bounds.size.x))
+                {
+                    return Err(
+                        "expected a horizontal +X path within the box stretch limits".into(),
+                    );
+                }
+                let side = Vec3::Z.cross(delta / length);
+                let samples = original.map(|p| {
+                    let station = if p.x == bounds.bounds.min.x {
+                        start
+                    } else {
+                        end
+                    };
+                    station + side * p.y + Vec3::Z * p.z
+                });
+                (samples, length)
+            }
+            Self::Smooth {
+                scale,
+                shift,
+                centered,
+            } => {
+                Self::check_smoothing_area(bounds.size)?;
+                if bounds.volume <= 0.0 || (result.volume / bounds.volume - 1.0).abs() > 1e-5 {
+                    return Err("the stored micrometre grid would lose too much volume".into());
+                }
+                if centered {
+                    let mean =
+                        |rows: [Vec3; 8]| rows.into_iter().fold(Vec3::ZERO, |a, b| a + b) / 8.0;
+                    let old = mean(original);
+                    let drift = mean(stored) - old;
+                    if drift
+                        .to_array()
+                        .into_iter()
+                        .zip(old.to_array())
+                        .any(|(d, c)| d.abs() > 5e-7 + 2e-7 * c.abs())
+                    {
+                        return Err("the stored Laplacian result moved the vertex centroid".into());
+                    }
+                }
+                let samples = original
+                    .map(|p| Vec3::new(p.x * scale.x, p.y * scale.y, p.z * scale.z) + shift);
+                (samples, bounds.longest)
+            }
+        };
+        if !span.is_finite() || expected.iter().any(|p| !p.is_finite()) {
+            return Err("invalid transformed box".into());
+        }
+        // SPM1 rounds to micrometres before float32 storage.
+        let peak = original
+            .iter()
+            .chain(&expected)
+            .flat_map(|p| p.to_array())
+            .fold(span, |v, x| v.max(x.abs()));
+        let tolerance = 5e-7 + f64::from(f32::EPSILON) * peak;
+        let matches = |rows: [Vec3; 8]| {
+            rows.into_iter()
+                .zip(expected)
+                .all(|(p, q)| (p - q).to_array().iter().all(|d| d.abs() <= tolerance))
+        };
+        if !matches(stored) || matches(previous) {
+            return Err(
+                "the modifier must move the box while keeping all original corner stations".into(),
+            );
+        }
+        Ok(())
+    }
+}

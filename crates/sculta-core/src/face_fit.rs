@@ -1,4 +1,4 @@
-//! Non-mutating fits for a single face. Results follow face corner order.
+//! Non-mutating polygon fits and orientation queries.
 //! Callers must validate the affected surface before committing any positions.
 //!
 //! Based on Blender Authors' Flatten (best fit) and Circularize (fixed center,
@@ -31,9 +31,8 @@ fn centered(mesh: &PolyMesh, face: usize, factor: f64) -> Result<Vec<Vec3>, Stri
     Ok(offsets)
 }
 
-// One-sided Jacobi SVD of the centered point cloud. Rotate the three basis
-// vectors until the projections are orthogonal, then take the least spread.
-fn least_axis(offsets: &[Vec3]) -> Result<Vec3, String> {
+// One-sided Jacobi SVD. Rotate the basis until the projections are orthogonal.
+fn principal_axes(offsets: &[Vec3]) -> Result<[(f64, Vec3); 3], String> {
     let mut axes = [Vec3::X, Vec3::Y, Vec3::Z];
     for _ in 0..16 {
         let mut changed = false;
@@ -61,15 +60,72 @@ fn least_axis(offsets: &[Vec3]) -> Result<Vec3, String> {
                 (sum.sqrt(), axis)
             });
             spread.sort_by(|a, b| a.0.total_cmp(&b.0));
-            if !spread[2].0.is_finite()
-                || spread[1].0 - spread[0].0 <= 1e-8_f64.max(spread[2].0 * 1e-6)
-            {
-                return Err("no unique best-fit plane".into());
-            }
-            return Ok(spread[0].1.normalized());
+            return Ok(spread);
         }
     }
     Err("plane fit did not converge".into())
+}
+
+fn least_axis(offsets: &[Vec3]) -> Result<Vec3, String> {
+    let spread = principal_axes(offsets)?;
+    if !spread[2].0.is_finite() || spread[1].0 - spread[0].0 <= 1e-8_f64.max(spread[2].0 * 1e-6) {
+        return Err("no unique best-fit plane".into());
+    }
+    Ok(spread[0].1.normalized())
+}
+
+/// Dominant unoriented axis of a collection of polygon area vectors.
+/// Each nonzero vector contributes its length times the outer product
+/// of its unit direction. Opposite windings reinforce the same axis.
+/// Project the hint into the leading subspace (relative cutoff in (0, 1]),
+/// then try the largest polygon's direction, breaking equal areas by order.
+pub fn principal_normal(areas: &[Vec3], hint: Vec3, cutoff: f64) -> Result<Vec3, String> {
+    if !hint.is_finite() || !(cutoff > 0. && cutoff <= 1.) {
+        return Err("invalid axis hint or cutoff".into());
+    }
+    let mut tensor = [Vec3::ZERO; 3];
+    let mut largest = 0.;
+    let mut direction = Vec3::ZERO;
+    for &area in areas {
+        let weight = area.len();
+        if !weight.is_finite() {
+            return Err("invalid polygon area".into());
+        }
+        if weight == 0. {
+            continue;
+        }
+        let unit = area / weight;
+        if weight > largest {
+            largest = weight;
+            direction = unit;
+        }
+        for (row, factor) in tensor.iter_mut().zip(unit.to_array()) {
+            *row += area * factor;
+        }
+    }
+    if largest == 0. {
+        return Err("no nonzero polygon areas".into());
+    }
+    // A positive semidefinite tensor has singular values equal to its
+    // eigenvalues. Only three rows enter the iterative solve.
+    let spread = principal_axes(&tensor)?;
+    let (peak, axis) = spread[2];
+    if !peak.is_finite() || peak <= 0. {
+        return Err("invalid normal tensor".into());
+    }
+    for cue in [hint, direction, axis] {
+        let mut projection = Vec3::ZERO;
+        for (value, basis) in spread {
+            if value >= cutoff * peak {
+                projection += basis * basis.dot(cue);
+            }
+        }
+        let length = projection.len();
+        if length.is_finite() && length > 1e-8 {
+            return Ok(projection / length);
+        }
+    }
+    Err("no finite normal axis".into())
 }
 
 impl PolyMesh {

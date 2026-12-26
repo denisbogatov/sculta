@@ -730,8 +730,32 @@ impl ComponentRemap {
         after: &[Vec<usize>],
         ids: &[[usize; 2]],
     ) -> Result<Vec<[usize; 2]>, String> {
-        if ids.is_empty() {
-            return Ok(vec![]);
+        Ok(self.remap_edges(before, after, ids, None)?.0)
+    }
+
+    /// Retain surviving edges in pick order. When a degree-two vertex is
+    /// dissolved, append its replacement only for a complete pair. The
+    /// supplied span uses target indices and may have either orientation.
+    pub fn joined_edges(
+        &self,
+        before: &[Vec<usize>],
+        after: &[Vec<usize>],
+        ids: &[[usize; 2]],
+        retired: usize,
+        span: [usize; 2],
+    ) -> Result<(Vec<[usize; 2]>, bool), String> {
+        self.remap_edges(before, after, ids, Some((retired, span)))
+    }
+
+    fn remap_edges(
+        &self,
+        before: &[Vec<usize>],
+        after: &[Vec<usize>],
+        ids: &[[usize; 2]],
+        station: Option<(usize, [usize; 2])>,
+    ) -> Result<(Vec<[usize; 2]>, bool), String> {
+        if ids.is_empty() && station.is_none() {
+            return Ok((vec![], false));
         }
         let edges = |rows: &[Vec<usize>]| -> Result<std::collections::HashSet<_>, String> {
             Ok(ordered_pairs(rows.iter().map(Vec::as_slice), |_, _, _| {})?
@@ -751,7 +775,43 @@ impl ComponentRemap {
                 }
             }
         }
-        Ok(out)
+        let mut joined = false;
+        if let Some((mid, mut expected)) = station {
+            if mid >= self.before || self.targets.contains_key(&mid) {
+                return Err("expected a retired vertex".into());
+            }
+            let mut neighbors = Vec::new();
+            for pair in old {
+                if pair.contains(&mid) {
+                    let i = if pair[0] == mid { pair[1] } else { pair[0] };
+                    neighbors.push(*self.targets.get(&i).ok_or("missing endpoint")?);
+                }
+            }
+            neighbors.sort_unstable();
+            let span: [usize; 2] = neighbors
+                .try_into()
+                .map_err(|_| "expected a degree-two vertex")?;
+            expected.sort_unstable();
+            if expected != span || !new.contains(&span) {
+                return Err("missing replacement edge".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut count = 0;
+            for &[a, b] in ids {
+                if !seen.insert([a.min(b), a.max(b)]) {
+                    return Err("duplicate selected edge".into());
+                }
+                count += usize::from(a == mid || b == mid);
+            }
+            if count == 1 {
+                return Err("select both edge halves or neither".into());
+            }
+            if count == 2 {
+                out.push(span);
+                joined = true;
+            }
+        }
+        Ok((out, joined))
     }
 
     /// Map directed picks through four children per quad. Each child starts

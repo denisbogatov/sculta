@@ -665,6 +665,109 @@ pub fn point_bounds(points: impl IntoIterator<Item = Vec3>) -> Result<Aabb, Stri
     Ok(bb)
 }
 
+/// A common spatial subset of multiple point sets, with original sample order.
+pub struct CloudRegion {
+    pub indices: Vec<usize>,
+    pub regions: usize,
+}
+
+impl CloudRegion {
+    /// Bisect at the widest qualifying gap once per requested axis. Prefer
+    /// coverage of the least represented source, then total support. Ties
+    /// preserve the first low-to-high partition.
+    pub fn select(
+        points: &[Vec3],
+        sizes: &[usize],
+        axes: &[usize],
+        minimum: f64,
+        fraction: f64,
+    ) -> Result<Self, String> {
+        if points.is_empty()
+            || points.iter().any(|p| !p.is_finite())
+            || sizes.iter().try_fold(0usize, |n, m| n.checked_add(*m)) != Some(points.len())
+            || axes.len() > 3
+            || axes.iter().any(|&a| a > 2)
+            || !minimum.is_finite()
+            || minimum < 0.
+            || !(0.0..=1.0).contains(&fraction)
+        {
+            return Err("invalid cloud partition".into());
+        }
+        let source: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &n)| std::iter::repeat_n(i, n))
+            .collect();
+        let mut groups = vec![(0..points.len()).collect::<Vec<_>>()];
+        for &axis in axes {
+            let at = |i: usize| points[i].to_array()[axis];
+            let mut next = Vec::new();
+            for group in groups {
+                if group.len() >= 4 {
+                    let mut line: Vec<_> = group.iter().copied().map(at).collect();
+                    line.sort_unstable_by(f64::total_cmp);
+                    let mut widest = 0.;
+                    let mut cut = 0.;
+                    for pair in line.windows(2) {
+                        let gap = pair[1] - pair[0];
+                        if gap > widest {
+                            widest = gap;
+                            cut = (pair[0] + pair[1]) * 0.5;
+                        }
+                    }
+                    let extent = line[line.len() - 1] - line[0];
+                    if !extent.is_finite() || !cut.is_finite() {
+                        return Err("unrepresentable interval".into());
+                    }
+                    if widest > 0. && widest >= minimum.max(extent * fraction) {
+                        let (lo, hi): (Vec<_>, Vec<_>) =
+                            group.into_iter().partition(|&i| at(i) <= cut);
+                        next.push(lo);
+                        if !hi.is_empty() {
+                            next.push(hi);
+                        }
+                        continue;
+                    }
+                }
+                next.push(group);
+            }
+            groups = next;
+        }
+        let regions = groups.len();
+        let indices = groups
+            .into_iter()
+            .rev()
+            .max_by_key(|ids| {
+                let mut counts = vec![0usize; sizes.len()];
+                for &i in ids {
+                    counts[source[i]] += 1;
+                }
+                (counts.into_iter().min(), ids.len())
+            })
+            .unwrap();
+        Ok(Self { indices, regions })
+    }
+
+    /// Coordinate medians followed by the median Euclidean radius.
+    pub fn robust_radius(points: &[Vec3]) -> Result<(Vec3, f64), String> {
+        if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
+            return Err("expected finite samples".into());
+        }
+        fn middle(mut v: Vec<f64>) -> f64 {
+            v.sort_unstable_by(f64::total_cmp);
+            (v[(v.len() - 1) / 2] + v[v.len() / 2]) * 0.5
+        }
+        let center = Vec3::from_array(std::array::from_fn(|i| {
+            middle(points.iter().map(|p| p.to_array()[i]).collect())
+        }));
+        let radius = middle(points.iter().map(|&p| (p - center).len()).collect());
+        if !radius.is_finite() {
+            return Err("unrepresentable radius".into());
+        }
+        Ok((center, radius))
+    }
+}
+
 /// Summary of the envelope of a nonempty point set in model units.
 pub struct Envelope {
     pub bounds: Aabb,
@@ -9002,6 +9105,193 @@ pub fn resize_ratio(initial: f64, current: f64, target: f64, minimum: f64) -> Re
         return Err("invalid or unobservable resize".into());
     }
     Ok(target / initial)
+}
+
+/// Constraints for removing the internal edge of a two-quad cap.
+/// Area is measured as the length of the diagonal cross product.
+pub struct SeamLimits {
+    pub alignment: f64,
+    pub min_area: f64,
+    pub plane_span: f64,
+    pub min_clearance: f64,
+    pub max_travel_fraction: f64,
+    pub min_travel: f64,
+}
+
+/// A replacement expressed in the input's point labels. Only the four
+/// corners of the reduced cap have new positions.
+pub struct SeamCap {
+    pub region: [usize; 8],
+    pub corners: [usize; 4],
+    pub positions: [[f64; 3]; 4],
+    pub polygons: Vec<Vec<usize>>,
+    pub travel: f64,
+}
+
+impl SeamCap {
+    /// Traverse in first-use edge order. Each candidate must own both
+    /// adjacent faces and a complete, consistently wound six-quad collar.
+    pub fn find(
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+        allowed: &[usize],
+        offsets: &[(usize, Vec3)],
+        limits: &SeamLimits,
+    ) -> Result<Vec<Self>, String> {
+        use crate::boundary::{polygon_edges, quad_vector};
+        use std::collections::{BTreeSet, HashMap};
+
+        if !(0. ..=1.).contains(&limits.alignment)
+            || !(0. ..=1.).contains(&limits.max_travel_fraction)
+            || [limits.min_area, limits.min_clearance, limits.min_travel]
+                .iter()
+                .any(|&v| !v.is_finite() || v <= 0.)
+            || !limits.plane_span.is_finite()
+            || limits.plane_span < 0.
+            || points.iter().any(|p| !p.is_finite())
+            || faces.iter().flatten().any(|&i| i >= points.len())
+            || allowed.iter().any(|&i| i >= faces.len())
+            || offsets
+                .iter()
+                .any(|(i, p)| *i >= points.len() || !p.is_finite())
+        {
+            return Err("invalid cap samples or limits".into());
+        }
+        let field: HashMap<_, _> = offsets.iter().copied().collect();
+        if field.len() != offsets.len() {
+            return Err("ambiguous point offsets".into());
+        }
+        let scope: BTreeSet<_> = allowed.iter().copied().collect();
+        let topology = polygon_edges(faces.iter().map(Vec::as_slice))?;
+        let owners: HashMap<_, _> = topology
+            .edges
+            .iter()
+            .copied()
+            .zip(topology.owners.iter())
+            .collect();
+        let quad = |face: usize, from: usize, to: usize| -> Option<[usize; 4]> {
+            let mut ring: [usize; 4] = faces[face].as_slice().try_into().ok()?;
+            let start = ring.iter().position(|&id| id == from)?;
+            ring.rotate_left(start);
+            (ring[1] == to).then_some(ring)
+        };
+        let mut results = Vec::new();
+        for (&[u, v], adjacent) in topology.edges.iter().zip(&topology.owners) {
+            let &[left, right] = adjacent.as_slice() else {
+                continue;
+            };
+            if left == right || !scope.contains(&left) || !scope.contains(&right) {
+                continue;
+            }
+            let Some([a, b, x, y]) = quad(left, u, v).or_else(|| quad(left, v, u)) else {
+                continue;
+            };
+            let Some([_, _, z, w]) = quad(right, b, a) else {
+                continue;
+            };
+            let rim = [x, y, a, z, w, b];
+            let corners = [x, y, z, w];
+            if rim.into_iter().collect::<BTreeSet<_>>().len() != 6
+                || !corners.iter().all(|i| field.contains_key(i))
+            {
+                continue;
+            }
+            let straight = |i: usize| {
+                let p = points[rim[i]];
+                let l = points[rim[i - 1]] - p;
+                let r = points[rim[(i + 1) % 6]] - p;
+                l.dot(r) < -limits.alignment * l.len() * r.len()
+            };
+            if !straight(2) || !straight(5) {
+                continue;
+            }
+            let area = Vec3::from_array(quad_vector(corners.map(|i| points[i].to_array())));
+            let length = area.len();
+            if !length.is_finite() || length < limits.min_area {
+                continue;
+            }
+            let n = area / length;
+            let plane = corners.map(|i| points[i].dot(n));
+            let (low, high) = plane
+                .iter()
+                .fold((plane[0], plane[0]), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+            if high - low > limits.plane_span {
+                continue;
+            }
+            let mut region = [left, right, 0, 0, 0, 0, 0, 0];
+            let mut outer = [0; 6];
+            let mut next = [0; 6];
+            let enclosed = (0..6).all(|i| {
+                let (p, q) = (rim[i], rim[(i + 1) % 6]);
+                let Some(pair) = owners.get(&[p.min(q), p.max(q)]) else {
+                    return false;
+                };
+                let &[s, t] = pair.as_slice() else {
+                    return false;
+                };
+                let wall = if s == left || s == right { t } else { s };
+                if !scope.contains(&wall) || region[..i + 2].contains(&wall) {
+                    return false;
+                }
+                let Some([_, _, near, far]) = quad(wall, q, p) else {
+                    return false;
+                };
+                region[i + 2] = wall;
+                outer[i] = near;
+                next[i] = far;
+                true
+            });
+            if !enclosed
+                || (0..6).any(|i| next[i] != outer[(i + 1) % 6])
+                || rim.into_iter().chain(outer).collect::<BTreeSet<_>>().len() != 12
+            {
+                continue;
+            }
+            let heights =
+                std::array::from_fn::<_, 6, _>(|i| (points[rim[i]] - points[outer[i]]).dot(n));
+            if heights.iter().any(|h| {
+                !h.is_finite()
+                    || h.abs() < limits.min_clearance
+                    || h.is_sign_positive() != heights[0].is_sign_positive()
+            }) {
+                continue;
+            }
+            let clearance = heights
+                .into_iter()
+                .map(f64::abs)
+                .fold(f64::INFINITY, f64::min);
+            let limit = clearance * limits.max_travel_fraction;
+            let mut steps = corners.map(|i| field[&i].dot(n));
+            steps.sort_by(f64::total_cmp);
+            let travel = ((steps[1] + steps[2]) * 0.5).clamp(-limit, limit);
+            if !travel.is_finite() || travel.abs() < limits.min_travel {
+                continue;
+            }
+            let positions = corners.map(|i| (points[i] + n * travel).to_array());
+            if !positions.iter().flatten().all(|v| v.is_finite()) {
+                return Err("unrepresentable cap coordinates".into());
+            }
+            // Keep the backing hexagon. Each merged pair of side faces
+            // terminates at the middle backing vertex with one triangle.
+            let mut polygons = vec![corners.to_vec()];
+            for i in [0, 3] {
+                polygons.push(vec![rim[i + 1], rim[i], outer[i], outer[i + 1]]);
+            }
+            for i in [1, 4] {
+                let j = (i + 2) % 6;
+                polygons.push(vec![rim[j], rim[i], outer[i], outer[i + 1]]);
+                polygons.push(vec![rim[j], outer[i + 1], outer[j]]);
+            }
+            results.push(Self {
+                region,
+                corners,
+                positions,
+                polygons,
+                travel,
+            });
+        }
+        Ok(results)
+    }
 }
 
 /// Axis-aligned extent of a cloud, centered at the mean of a chosen
