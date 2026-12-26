@@ -3027,3 +3027,295 @@ impl ComponentRemap {
         })
     }
 }
+
+/// A simply connected quad patch without internal points. Keep the
+/// selected face order separately from the winding of the perimeter.
+pub struct QuadPatch {
+    border: Vec<usize>,
+    rows: Vec<[usize; 4]>,
+    ids: Vec<usize>,
+    count: usize,
+}
+
+impl QuadPatch {
+    /// Use the open border of the selected faces, reversing the winding
+    /// of the missing cap so it agrees with the selected faces.
+    ///
+    /// ```
+    /// use sculta_core::boundary::{QuadPatch,ComponentRemap};
+    /// let input=vec![vec![0,1,2,3],vec![3,4,5,0]];
+    /// let patch=QuadPatch::from_rows(&input,&[1,0]).unwrap();
+    /// let v=ComponentRemap::new(6,12,&(0..6).map(|i|(i,i)).collect::<Vec<_>>()).unwrap();
+    /// let f=ComponentRemap::new(2,8,&[]).unwrap();
+    /// let mut out:Vec<_>=(0..6).map(|i|{let j=(i+1)%6;vec![i,j,j+6,i+6]}).collect();
+    /// out.extend([vec![9,10,11,6],vec![6,7,8,9]]);
+    /// let (caps,edges)=patch.carry(&input,&out,&v,&f,&[[3,0],[1,2]]).unwrap();
+    /// assert_eq!(edges,[[6,9],[1,2]]);
+    /// assert_eq!(caps.picks(&[1,0]).unwrap(),[6,7]);
+    /// out[0].reverse();
+    /// assert!(patch.carry(&input,&out,&v,&f,&[]).is_err());
+    /// ```
+    pub fn from_rows(faces: &[Vec<usize>], ids: &[usize]) -> Result<Self, String> {
+        let mut mesh = crate::mesh::PolyMesh::new();
+        let mut rows = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut points = std::collections::BTreeSet::new();
+        if ids.len() < 2 {
+            return Err("select adjacent quads".into());
+        }
+        for &i in ids {
+            let face = faces.get(i).ok_or("missing patch face")?;
+            if !seen.insert(i)
+                || face.len() != 4
+                || face
+                    .iter()
+                    .enumerate()
+                    .any(|(j, id)| face[..j].contains(id))
+            {
+                return Err("select distinct quads".into());
+            }
+            mesh.add_face(face.clone(), 0, None);
+            points.extend(face.iter().copied());
+            rows.push(face.as_slice().try_into().unwrap());
+        }
+        let mut loops = mesh.build_adjacency().cap_loops()?;
+        if loops.len() != 1 {
+            return Err("select one patch without holes".into());
+        }
+        let mut border = loops.remove(0).vertices;
+        if border.len() != 2 * ids.len() + 2 || border.len() != points.len() {
+            return Err("patch requires a single rim without internal points".into());
+        }
+        border[1..].reverse();
+        Ok(Self {
+            border,
+            ids: ids.to_vec(),
+            rows,
+            count: faces.len(),
+        })
+    }
+    fn direction(ids: &[usize], points: &[BoundaryPoint]) -> Result<BoundaryPoint, String> {
+        let ring = ids
+            .iter()
+            .map(|&i| points.get(i).copied().ok_or("missing rim vertex"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let axis = PolygonFrame::measure(
+            &ring.iter().map(|v| v.to_array()).collect::<Vec<_>>(),
+            true,
+            1e-12,
+        )?;
+        if axis.magnitude < 1e-12 {
+            return Err("degenerate patch".into());
+        }
+        for (i, &p) in ring.iter().enumerate() {
+            let j = (i + 1) % ring.len();
+            if (p - ring[0]).dot(axis.normal).abs() > 1e-6 {
+                return Err("patch must be planar".into());
+            }
+            let side = axis.normal.cross(ring[j] - p);
+            if ring
+                .iter()
+                .enumerate()
+                .any(|(k, &q)| k != i && k != j && side.dot(q - p) <= 1e-12)
+            {
+                return Err("patch requires a strictly convex boundary".into());
+            }
+        }
+        Ok(axis.normal)
+    }
+
+    /// Build a position-only input for inset_faces. Existing corner
+    /// attributes require a separate transfer using the returned lineage.
+    pub fn joined(&self, mesh: &crate::mesh::PolyMesh) -> Result<crate::mesh::PolyMesh, String> {
+        Self::direction(&self.border, &mesh.verts)?;
+        if mesh.faces.len() != self.count
+            || self
+                .ids
+                .iter()
+                .zip(&self.rows)
+                .any(|(&i, q)| mesh.faces[i].verts.as_slice() != q)
+        {
+            return Err("patch belongs to different faces".into());
+        }
+        let mut joined = crate::mesh::PolyMesh::new();
+        joined.verts.clone_from(&mesh.verts);
+        joined.add_face(self.border.clone(), 0, None);
+        for (i, f) in mesh.faces.iter().enumerate() {
+            if !self.ids.contains(&i) {
+                joined.add_face(f.verts.to_vec(), 0, None);
+            }
+        }
+        Ok(joined)
+    }
+
+    /// Validate every directed side of a single inset, then put the
+    /// original internal edges back on its cap. Return geometry, selected
+    /// caps, and one output face index per input face in source order.
+    pub fn subdivide_cap(
+        &self,
+        joined: &crate::mesh::PolyMesh,
+        result: &crate::mesh::PolyMesh,
+        cap: usize,
+    ) -> Result<(crate::mesh::PolyMesh, Vec<usize>, Vec<usize>), String> {
+        let n = self.border.len();
+        let top = &result.faces.get(cap).ok_or("missing inset cap")?.verts;
+        if cap != n
+            || result.faces.len() != self.count - self.ids.len() + n + 1
+            || joined.faces.len() + n != result.faces.len()
+            || joined.faces[0].verts.as_slice() != self.border
+            || result.verts.len() != joined.verts.len() + n
+            || !result.verts.starts_with(&joined.verts)
+            || top.iter().any(|&v| v < joined.verts.len())
+            || joined.faces[1..]
+                .iter()
+                .zip(&result.faces[cap + 1..])
+                .any(|(a, b)| a.verts != b.verts)
+        {
+            return Err("inset changed an exterior face or point".into());
+        }
+        let order = band_order(
+            &self.border,
+            top,
+            result.faces[..cap].iter().map(|f| f.verts.as_slice()),
+        )
+        .ok_or("incomplete patch rim")?;
+        if !order.into_iter().eq(0..n) {
+            return Err("unexpected side order".into());
+        }
+        let axis = Self::direction(&self.border, &joined.verts)?;
+        if Self::direction(top, &result.verts)?.dot(axis) <= 0. {
+            return Err("inside-out patch".into());
+        }
+        let inner: BTreeMap<_, _> = self
+            .border
+            .iter()
+            .copied()
+            .zip(top.iter().copied())
+            .collect();
+        let mut out = crate::mesh::PolyMesh::new();
+        out.verts.clone_from(&result.verts);
+        let mut source = vec![usize::MAX; self.count];
+        for f in &result.faces[..cap] {
+            out.add_face(f.verts.to_vec(), 0, None);
+        }
+        for (&id, q) in self.ids.iter().zip(&self.rows) {
+            let face = q.map(|v| inner[&v]);
+            let area = BoundaryPoint::from_array(polygon_vector(
+                face.iter().map(|&v| out.verts[v].to_array()),
+                true,
+            ));
+            if area.dot(axis) <= 1e-12 {
+                return Err("collapsed or inverted patch face".into());
+            }
+            source[id] = out.add_face(face.to_vec(), 0, None);
+        }
+        for (slot, f) in source
+            .iter_mut()
+            .filter(|x| **x == usize::MAX)
+            .zip(&result.faces[cap + 1..])
+        {
+            *slot = out.add_face(f.verts.to_vec(), 0, None);
+        }
+        Ok((out, (cap..cap + self.rows.len()).collect(), source))
+    }
+}
+
+impl QuadPatch {
+    /// Continue a selection across an inset with its sides first, followed
+    /// by the split cap and surviving faces. Boundary edges stay on the
+    /// outside and removed internal edges follow the corresponding caps.
+    pub fn carry(
+        &self,
+        before: &[Vec<usize>],
+        after: &[Vec<usize>],
+        points: &ComponentRemap,
+        faces: &ComponentRemap,
+        picked: &[[usize; 2]],
+    ) -> Result<(ComponentRemap, Vec<[usize; 2]>), String> {
+        let n = self.border.len();
+        let k = self.rows.len();
+        if self.count != before.len()
+            || before.len() != faces.before
+            || after.len() != faces.sources.len()
+            || after.len() != before.len() + n
+            || points.targets.len() != points.before
+            || points.sources.len() != points.before + n
+            || self
+                .ids
+                .iter()
+                .zip(&self.rows)
+                .any(|(&i, q)| before[i].as_slice() != q || faces.targets.contains_key(&i))
+            || faces.targets.len() != before.len() - k
+            || faces.sources[..n + k].iter().any(Option::is_some)
+        {
+            return Err("unrelated inset remap".into());
+        }
+        let mut inner = BTreeMap::new();
+        let mut labels = faces
+            .targets
+            .iter()
+            .map(|(&i, &j)| (j, i))
+            .collect::<Vec<_>>();
+        for (&i, &j) in &faces.targets {
+            let exterior = points.picks(&before[i])?;
+            let row = &after[j];
+            if row.len() != exterior.len()
+                || row.is_empty()
+                || !row.iter().enumerate().any(|(start, &first)| {
+                    first == exterior[0]
+                        && row
+                            .iter()
+                            .cycle()
+                            .skip(start)
+                            .take(row.len())
+                            .eq(exterior.iter())
+                })
+            {
+                return Err("unexpected exterior change".into());
+            }
+        }
+        let mut uses = BTreeMap::new();
+        for (i, q) in self.rows.iter().enumerate() {
+            let cap = &after[n + i];
+            if cap.len() != 4 {
+                return Err("expected inner quad".into());
+            }
+            labels.push((n + i, self.ids[i]));
+            for (j, &v) in q.iter().enumerate() {
+                let next = q[(j + 1) % 4];
+                let key = [v.min(next), v.max(next)];
+                *uses.entry(key).or_insert(0usize) += 1;
+                if points.sources.get(cap[j]) != Some(&None)
+                    || inner.insert(v, cap[j]).is_some_and(|prev| prev != cap[j])
+                {
+                    return Err("ambiguous inner point".into());
+                }
+            }
+        }
+        let base = points.picks(&self.border)?;
+        let top = self.border.iter().map(|v| inner[v]).collect::<Vec<_>>();
+        band_order(&base, &top, after[..n].iter().map(Vec::as_slice))
+            .ok_or("inconsistent inset sides")?;
+        let mut edges = points.edges(before, after, picked)?.into_iter().peekable();
+        let mut carried = Vec::new();
+        for &[a, b] in picked {
+            let key = [a.min(b), a.max(b)];
+            let u = points.targets[&a];
+            let v = points.targets[&b];
+            let mapped = [u.min(v), u.max(v)];
+            if edges.peek() == Some(&mapped) {
+                carried.push(edges.next().unwrap());
+            } else if uses.get(&key) == Some(&2) {
+                let x = inner[&a];
+                let y = inner[&b];
+                carried.push([x.min(y), x.max(y)]);
+            } else {
+                return Err("unexpected lost edge".into());
+            }
+        }
+        Ok((
+            ComponentRemap::new(before.len(), after.len(), &labels)?,
+            carried,
+        ))
+    }
+}
