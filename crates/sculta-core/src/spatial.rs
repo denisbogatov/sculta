@@ -5498,6 +5498,121 @@ pub fn element_sides(
     Ok(out)
 }
 
+/// Alternative triangle/quad layouts for a small disk with a fixed rim.
+/// Require the minimum triangle count before ranking for shape. Corner
+/// quality uses the signed sine relative to the whole patch's normal.
+/// This enumerates connectivity only. Check the actual embedding after replacement.
+///
+/// ```
+/// use sculta_core::{spatial::patch_layouts,math::Vec3};
+/// let points=(0..6).map(|i|{
+///     let a=std::f64::consts::TAU * i as f64 / 6.;
+///     Vec3::new(a.cos(),a.sin(),0.)
+/// }).collect::<Vec<_>>();
+/// let choices=patch_layouts(&points,&[&[0,1,2,3,4,5]],1e-5,0.02).unwrap();
+/// assert_eq!(choices.len(),3);
+/// assert!(choices.iter().all(|c|c.len()==2 && c.iter().all(|q|q.len()==4)));
+/// ```
+pub fn patch_layouts(
+    points: &[Vec3],
+    rows: &[&[usize]],
+    min_edge: f64,
+    min_turn: f64,
+) -> Result<Vec<Vec<Vec<usize>>>, String> {
+    use crate::boundary::PolygonFrame;
+    use std::collections::BTreeSet;
+    type Layout = Vec<Vec<usize>>;
+    if !min_edge.is_finite() || min_edge <= 0. || !(0.0..=1.0).contains(&min_turn) {
+        return Err("Invalid patch thresholds".into());
+    }
+    let rim = patch_rim(rows, false)?;
+    if !(4..=8).contains(&rim.len()) || rows.iter().flat_map(|q| q.iter()).any(|i| !rim.contains(i))
+    {
+        return Err("Expected a small disk without interior vertices".into());
+    }
+    let xyz = rim
+        .iter()
+        .map(|&i| {
+            points
+                .get(i)
+                .copied()
+                .map(|p| p.to_array())
+                .ok_or("Missing rim corner")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let frame = PolygonFrame::measure(&xyz, true, 1e-14)?;
+    let allowed = |q: &[usize]| {
+        let p = q
+            .iter()
+            .map(|&id| points[id].to_array())
+            .collect::<Vec<_>>();
+        frame.minimum_turn(&p, min_edge) > min_turn
+    };
+    fn split(r: &[usize], allowed: &impl Fn(&[usize]) -> bool) -> Vec<Layout> {
+        if r.len() == 2 {
+            return vec![vec![]];
+        }
+        let last = r.len() - 1;
+        let mut results = Vec::new();
+        // One polygon touches the closing side. Each gap bounds a subdisk.
+        for size in [4, 3] {
+            if size == 3 && r.len() % 2 == 0 {
+                continue;
+            }
+            for a in 1..last {
+                for b in a + 1..=last {
+                    if (size == 3) != (b == last) {
+                        continue;
+                    }
+                    let mut at = vec![0, a, b];
+                    if b != last {
+                        at.push(last)
+                    }
+                    // Each odd subdisk needs at least one triangle. Charge all gaps together.
+                    if at.windows(2).filter(|p| (p[1] - p[0]) % 2 == 0).count()
+                        + usize::from(size == 3)
+                        > r.len() % 2
+                    {
+                        continue;
+                    }
+                    let face = at.iter().map(|&k| r[k]).collect::<Vec<_>>();
+                    if !allowed(&face) {
+                        continue;
+                    }
+                    let mut layouts = vec![vec![face]];
+                    for pair in at.windows(2) {
+                        let tails = split(&r[pair[0]..=pair[1]], allowed);
+                        layouts = layouts
+                            .into_iter()
+                            .flat_map(|head| {
+                                tails.iter().map(move |tail| {
+                                    let mut next = head.clone();
+                                    next.extend_from_slice(tail);
+                                    next
+                                })
+                            })
+                            .collect();
+                        if layouts.is_empty() {
+                            break;
+                        }
+                    }
+                    results.extend(layouts);
+                }
+            }
+        }
+        results
+    }
+    let key = |q: &[usize]| q.iter().copied().collect::<BTreeSet<_>>();
+    let original = rows.iter().map(|q| key(q)).collect::<BTreeSet<_>>();
+    let mut choices = split(&rim, &allowed);
+    let budget = rim.len() % 2;
+    choices.retain(|group| {
+        group.iter().filter(|q| q.len() == 3).count() == budget
+            && group.iter().map(|q| key(q)).collect::<BTreeSet<_>>() != original
+    });
+    Ok(choices)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
