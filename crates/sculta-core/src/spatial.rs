@@ -1521,6 +1521,38 @@ pub struct SurfaceCells {
     pub bounds: [[f64; 3]; 2],
 }
 
+/// Choose the first minimum per polygon, keeping input order on ties.
+fn directed_starts<T: PartialOrd>(keys: &[T], faces: &[Vec<usize>]) -> Result<Vec<usize>, String> {
+    let mut starts = Vec::with_capacity(faces.len());
+    for ring in faces {
+        if ring.len() < 3 || ring.iter().any(|&v| v >= keys.len()) {
+            return Err("invalid surface ring".into());
+        }
+        let mut first = 0;
+        for i in 1..ring.len() {
+            let order = keys[ring[i]].partial_cmp(&keys[ring[first]]).ok_or("unordered corner")?;
+            if order.is_lt() {
+                first = i;
+            }
+        }
+        starts.push(first);
+    }
+    Ok(starts)
+}
+
+/// Rotate each directed loop by its vertex keys without rounding, sorting
+/// faces, or reversing their winding. Return the original vertex addresses.
+pub fn directed_rings<T: PartialOrd>(
+    keys: &[T],
+    mut faces: Vec<Vec<usize>>,
+) -> Result<Vec<Vec<usize>>, String> {
+    let starts = directed_starts(keys, &faces)?;
+    for (ring, start) in faces.iter_mut().zip(starts) {
+        ring.rotate_left(start);
+    }
+    Ok(faces)
+}
+
 impl SurfaceCells {
     pub fn measure(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Self, String> {
         let mut mm = Vec::with_capacity(points.len());
@@ -1535,15 +1567,7 @@ impl SurfaceCells {
             cells.push(cell.map(|v| v as i64));
         }
         let bounds = point_bounds(mm.iter().copied().map(Vec3::from_array))?;
-        let mut starts = Vec::with_capacity(faces.len());
-        for ring in faces {
-            if ring.len() < 3 || ring.iter().any(|&id| id >= cells.len()) {
-                return Err("invalid surface ring".into());
-            }
-            // The first minimum determines the origin. Do not reverse a
-            // contact face or change the tie rule for rounded corners.
-            starts.push((0..ring.len()).min_by_key(|&i| cells[ring[i]]).ok_or("empty ring")?);
-        }
+        let starts = directed_starts(&cells, faces)?;
         Ok(Self { mm, cells, starts, bounds: [bounds.min.to_array(), bounds.max.to_array()] })
     }
 
@@ -3177,6 +3201,396 @@ impl WitnessFit {
         }
         if result.iter().any(|v| !v.is_finite()) {
             return Err("Invalid review frame".into());
+        }
+        Ok(result)
+    }
+}
+
+
+impl WitnessSampling {
+    /// Continuous 2x raster coordinates for visibility probes. Callers index
+    /// winners only after projection, without display rounding or clipping.
+    pub fn review_points(
+        relative: &[[f64; 3]],
+        axes: [[f64; 3]; 2],
+        size: f64,
+        span: f64,
+        output: &mut [[f64; 2]],
+    ) -> Result<(), String> {
+        if output.len() != relative.len() || !size.is_finite() || size <= 0.
+            || !span.is_finite() || span <= 0.
+        {
+            return Err("Invalid review probe frame".into());
+        }
+        let [right, up] = axes.map(Vec3::from_array);
+        let scale = 2. * Self::overview_scale(size, span);
+        for (&row, result) in relative.iter().zip(output) {
+            let point = Vec3::from_array(row);
+            let x = point.dot(right) * scale + size;
+            let y = -point.dot(up) * scale + size;
+            if !x.is_finite() || !y.is_finite() {
+                return Err("Invalid review probe".into());
+            }
+            *result = [x, y];
+        }
+        Ok(())
+    }
+}
+
+
+/// Facing cues for the existing orthographic inspection views.
+pub struct ReviewOrientation {
+    pub axes: [(usize, bool); 3],
+    pub back: bool,
+    pub left: bool,
+    pub left_quarter: bool,
+}
+
+impl ReviewOrientation {
+    pub fn from_offset(delta: Vec3) -> Result<Self, String> {
+        if !delta.is_finite() {
+            return Err("Invalid review direction".into());
+        }
+        let v = delta.to_array();
+        let mut order = [0_usize, 1, 2];
+        order.sort_by(|&a, &b| v[b].abs().total_cmp(&v[a].abs()));
+        let back = delta.z > 0.;
+        let left = delta.x < 0.;
+        Ok(Self {
+            axes: order.map(|axis| (axis, v[axis] > 0.)),
+            back,
+            left,
+            // On the centerline prefer the default front and rear views.
+            left_quarter: if back { left } else { delta.x <= 0. },
+        })
+    }
+}
+
+
+impl WitnessFit {
+    /// Local inspection uses the longest scene axis. A before/after edit
+    /// instead uses the whole scene diagonal and a shared inclusion margin.
+    pub fn detail_extent(
+        diagonal: f64,
+        scene: f64,
+        edit: bool,
+        single: bool,
+    ) -> Result<[f64; 2], String> {
+        if !diagonal.is_finite() || !scene.is_finite() || diagonal < 0. || scene < 0. {
+            return Err("Invalid detail measurement".into());
+        }
+        let span = if edit {
+            (diagonal * 1.3).max(scene * 0.045)
+        } else {
+            (diagonal * 1.24).max(scene * if single { 0.045 } else { 0.014 })
+        }.max(1e-6);
+        if !span.is_finite() {
+            return Err("Invalid detail extent".into());
+        }
+        Ok([span, span * 0.55])
+    }
+
+    /// Dolly from one fitted perspective without fitting each distance again.
+    /// Each row holds the target-plane span and the eye distance in metres.
+    pub fn dolly(size: f64, scale: f64, inverse: f64) -> Result<[[f64; 2]; 3], String> {
+        if [size, scale, inverse].iter().any(|v| !v.is_finite() || *v <= 0.) {
+            return Err("Invalid dolly lens".into());
+        }
+        let rows = [1., 2., 4.].map(|factor| [factor * size / scale, factor / inverse]);
+        if rows.iter().flatten().any(|v| !v.is_finite() || *v <= 0.) {
+            return Err("Invalid dolly extent".into());
+        }
+        Ok(rows)
+    }
+}
+
+/// A straight fit to a projected track. Distances are in raster samples.
+pub struct LineTrack {
+    pub slope: f64,
+    pub residual: f64,
+}
+
+pub struct JointSection {
+    pub length: f64,
+    pub score: f64,
+    pub run: f64,
+    pub residual: f64,
+    pub margin: f64,
+    pub step: f64,
+    /// Coverage and flat fraction in percent, then median dip and half-depth width.
+    pub profile: Option<[f64; 4]>,
+}
+
+impl LineTrack {
+    /// Each row holds scanline, boundary column, first and last visible columns.
+    /// The last two columns are unused for a ridge fit.
+    pub fn fit(rows: &[[u32; 4]]) -> Result<Self, String> {
+        if rows.len() < 2 || rows.windows(2).any(|p| p[0][0].checked_add(1) != Some(p[1][0])) {
+            return Err("Expected consecutive scanlines".into());
+        }
+        let count = rows.len() as f64;
+        let mid = (count - 1.) * 0.5;
+        let mean = rows.iter().map(|r| r[1] as f64).sum::<f64>() / count;
+        let mut cov = 0.;
+        let mut var = 0.;
+        for (i, row) in rows.iter().enumerate() {
+            let y = i as f64 - mid;
+            cov += y * (row[1] as f64 - mean);
+            var += y * y;
+        }
+        let slope = cov / var;
+        let mut errors: Vec<_> = rows.iter().enumerate()
+            .map(|(i, r)| (r[1] as f64 - (mean + slope * (i as f64 - mid))).abs())
+            .collect();
+        errors.sort_by(f64::total_cmp);
+        let rank = (count - 1.) * 0.95;
+        let lo = errors[rank.floor() as usize];
+        let hi = errors[rank.ceil() as usize];
+        Ok(Self { slope, residual: lo + (hi - lo) * rank.fract() })
+    }
+
+    /// Reject a projected step above eight samples. A missing profile does not
+    /// invalidate the joint itself, e.g. near an outer silhouette.
+    pub fn joint(
+        rows: &[[u32; 4]],
+        depth: &[f64],
+        size: usize,
+        transpose: bool,
+        scale: f64,
+    ) -> Result<Option<JointSection>, String> {
+        if size.checked_mul(size) != Some(depth.len()) || scale <= 0. || !scale.is_finite() {
+            return Err("Invalid joint plane".into());
+        }
+        let mut steps = Vec::with_capacity(rows.len());
+        let mut margins = Vec::with_capacity(rows.len());
+        let mut peaks = Vec::new();
+        let mut widths = Vec::new();
+        for &[y, x, left, right] in rows {
+            if y as usize >= size || right as usize >= size || x < left || x >= right {
+                return Err("Invalid joint bounds".into());
+            }
+            let (y, x) = (y as usize, x as usize);
+            let at = |i| depth[if transpose { i * size + y } else { y * size + i }];
+            let step = (at(x) - at(x + 1)).abs();
+            if !step.is_finite() {
+                return Err("Missing joint depth".into());
+            }
+            steps.push(step);
+            margins.push((x as f64 - left as f64 + 0.5).min(right as f64 - x as f64 - 0.5));
+            if x < 8 || x + 8 >= size {
+                continue;
+            }
+            let values: [f64; 16] = std::array::from_fn(|i| at(x - 7 + i));
+            if let Some((peak, width)) = Self::relief(values) {
+                peaks.push(peak);
+                widths.push(width);
+            }
+        }
+        let fit = Self::fit(rows)?;
+        let step = pair_median(steps);
+        if step > 8. {
+            return Ok(None);
+        }
+        let length = rows.len() as f64 * 1_f64.hypot(fit.slope);
+        let profile = (!peaks.is_empty()).then(|| {
+            let flat = peaks.iter().filter(|&&v| v < 0.25).count();
+            [
+                100. * peaks.len() as f64 / rows.len() as f64,
+                100. * (flat as f64 / peaks.len() as f64),
+                pair_median(peaks) * scale,
+                pair_median(widths) * scale,
+            ]
+        });
+        Ok(Some(JointSection {
+            length,
+            score: length * (1. + fit.residual.min(6.) * 0.1),
+            run: length * scale,
+            residual: fit.residual * scale,
+            margin: pair_median(margins) * scale,
+            step: step * scale,
+            profile,
+        }))
+    }
+
+    fn relief(mut values: [f64; 16]) -> Option<(f64, f64)> {
+        if values.iter().any(|z| !z.is_finite())
+            || values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - values.iter().copied().fold(f64::INFINITY, f64::min) >= 16.
+        {
+            return None;
+        }
+        let start = values[0];
+        let delta = values[15] - start;
+        for (i, v) in values.iter_mut().enumerate() {
+            *v -= start + delta * (i as f64 * (1. / 15.));
+        }
+        // Keep the first maximum nearest the ownership transition. Only
+        // count the contiguous half-depth run, ignoring other engravings.
+        let mut mid = 6;
+        for i in 7..10 {
+            if values[i] > values[mid] {
+                mid = i;
+            }
+        }
+        let peak = values[mid].max(0.);
+        if peak < 0.25 {
+            return Some((peak, 0.));
+        }
+        let mut lo = mid;
+        let mut hi = mid;
+        while lo > 0 && values[lo - 1] > peak * 0.5 {
+            lo -= 1;
+        }
+        while hi < 15 && values[hi + 1] > peak * 0.5 {
+            hi += 1;
+        }
+        Some((peak, (hi - lo + 1) as f64))
+    }
+}
+
+/// Endpoints are actual peak winners, in the scan orientation.
+pub struct RidgeBreak {
+    pub from: [usize; 2],
+    pub to: [usize; 2],
+    pub gap: f64,
+    pub score: f64,
+    pub interruption: f64,
+    pub flank_runs: [f64; 2],
+    pub offset: f64,
+}
+
+struct Ridge {
+    start: [usize; 2],
+    end: [usize; 2],
+    length: usize,
+    slope: f64,
+}
+
+impl Ridge {
+    fn retain(rows: &[[u32; 4]], best: &mut Vec<Self>) -> Result<(), String> {
+        if rows.len() < 28 {
+            return Ok(());
+        }
+        let track = LineTrack::fit(rows)?;
+        if track.residual >= 2. {
+            return Ok(());
+        }
+        let point = |r: [u32; 4]| [r[0] as usize, r[1] as usize];
+        let ridge = Self {
+            start: point(rows[0]),
+            end: point(rows[rows.len() - 1]),
+            length: rows.len(),
+            slope: track.slope,
+        };
+        // Same order as a stable sort of tracks by descending length,
+        // even though open tracks finish in a different order.
+        let index = best.partition_point(|r| {
+            r.length > ridge.length || (r.length == ridge.length && r.start < ridge.start)
+        });
+        if index < 96 {
+            best.insert(index, ridge);
+            best.truncate(96);
+        }
+        Ok(())
+    }
+}
+
+impl RidgeBreak {
+    /// Detect aligned interruptions in a square depth plane measured in samples.
+    /// Input owners are negative outside the visible surface.
+    pub fn measure(
+        depth: &[f64],
+        owners: &[i32],
+        size: usize,
+        scale: f64,
+    ) -> Result<Vec<Self>, String> {
+        if size < 8 || size.checked_mul(size) != Some(depth.len())
+            || depth.len() != owners.len() || !scale.is_finite() || scale <= 0.
+        {
+            return Err("Invalid ridge plane".into());
+        }
+        let mut peaks = vec![false; depth.len()];
+        let mut best = Vec::new();
+        let mut previous = vec![Vec::<[u32; 4]>::new(); size];
+        let mut current = previous.clone();
+        let mut ridge = vec![0.; size];
+        for (y, row) in depth.chunks_exact(size).enumerate() {
+            for x in 3..size - 3 {
+                let left = row[x - 3] - row[x];
+                let right = row[x + 3] - row[x];
+                ridge[x] = left + right;
+                peaks[y * size + x] = left.abs() < 6. && right.abs() < 6. && ridge[x] > 0.8;
+            }
+            peaks[y * size + 3] = false;
+            peaks[y * size + size - 4] = false;
+            for x in 4..size - 4 {
+                let peak = &mut peaks[y * size + x];
+                *peak &= ridge[x] > ridge[x - 1] && ridge[x] >= ridge[x + 1];
+                if *peak {
+                    for prev in [x, x - 1, x + 1] {
+                        if !previous[prev].is_empty() {
+                            std::mem::swap(&mut current[x], &mut previous[prev]);
+                            break;
+                        }
+                    }
+                    current[x].push([y as u32, x as u32, 0, 0]);
+                }
+            }
+            for rows in &mut previous {
+                Ridge::retain(rows, &mut best)?;
+                rows.clear();
+            }
+            std::mem::swap(&mut current, &mut previous);
+        }
+        for rows in previous {
+            Ridge::retain(&rows, &mut best)?;
+        }
+
+        let mut result = Vec::new();
+        for first in &best {
+            let [y, x] = first.end;
+            for second in &best {
+                let [u, v] = second.start;
+                let gap = u.saturating_sub(y);
+                if !(10..=600.min(6 * (first.length + second.length))).contains(&gap)
+                    || (first.slope - second.slope).abs() > 0.09
+                {
+                    continue;
+                }
+                let span = gap as f64;
+                let dx = v as f64 - x as f64;
+                let drift = (dx - 0.5 * (first.slope + second.slope) * span).abs();
+                let start = depth[y * size + x];
+                let dz = depth[u * size + v] - start;
+                if drift > 4. + span * 0.04 || dz.abs() > span * 0.26 + 3. {
+                    continue;
+                }
+                let mut hits = 0;
+                let mut raised = 0;
+                let mut errors = Vec::with_capacity(gap - 1);
+                for i in 1..gap {
+                    let col = (x as f64 + i as f64 * (dx / span)).round_ties_even() as usize;
+                    let k = (y + i) * size + col;
+                    hits += usize::from(owners[k] >= 0);
+                    raised += usize::from(peaks[k - 1] || peaks[k] || peaks[k + 1]);
+                    errors.push((depth[k] - (start + i as f64 * (dz / span))).abs());
+                }
+                let inside = (gap - 1) as f64;
+                if hits as f64 / inside < 0.85 || raised as f64 / inside > 0.35
+                    || pair_median(errors) > 12_f64.max(span * 0.20)
+                {
+                    continue;
+                }
+                result.push(Self {
+                    from: first.end,
+                    to: second.start,
+                    gap: span,
+                    score: first.length.min(second.length) as f64 * span.sqrt(),
+                    interruption: span.hypot(dx) * scale,
+                    flank_runs: [first.length as f64 * scale, second.length as f64 * scale],
+                    offset: drift * scale,
+                });
+            }
         }
         Ok(result)
     }

@@ -6828,3 +6828,232 @@ impl LocalRings {
         Ok(indices)
     }
 }
+
+/// First-occurrence representatives of an exact-position weld.
+/// Unlike proximity clustering, any missing member invalidates the selection.
+/// See Blender Authors, GPL-2.0-or-later, bmo_removedoubles.cc and MOD_weld.cc
+/// (fbe6228777e7) for the distinction between selection and distance criteria.
+pub struct ExactSeams {
+    pub labels: Vec<usize>,
+    retained: Vec<usize>,
+    pub retired: Vec<[usize; 2]>,
+}
+
+impl ExactSeams {
+    /// Supply either one unordered selection or explicitly partitioned groups.
+    /// Both must cover every non-singleton class exactly once.
+    pub fn from_selection(
+        points: &[[f64; 3]],
+        groups: &[Vec<usize>],
+        flat: bool,
+        max_abs: f64,
+    ) -> Result<Self, String> {
+        if !max_abs.is_finite()
+            || max_abs <= 0.
+            || points.iter().flatten().any(|v| v.abs() > max_abs)
+        {
+            return Err("Invalid station coordinates".into());
+        }
+        let labels = crate::spatial::exact_labels(points)?;
+        let mut classes: Vec<Vec<usize>> = Vec::new();
+        for (i, &label) in labels.iter().enumerate() {
+            if label == classes.len() {
+                classes.push(Vec::new());
+            }
+            classes[label].push(i);
+        }
+        if groups.is_empty() || (flat && groups.len() != 1) {
+            return Err("Expected coincident point groups".into());
+        }
+        let mut claimed = vec![false; points.len()];
+        for group in groups {
+            if group.len() < 2 {
+                return Err("Select complete coincident seams only".into());
+            }
+            for &i in group {
+                let &id = labels.get(i).ok_or("Unknown seam vertex")?;
+                if classes[id].len() < 2
+                    || std::mem::replace(&mut claimed[i], true)
+                    || (!flat && (labels[group[0]] != id || classes[id].len() != group.len()))
+                {
+                    return Err("Station groups must be disjoint, exact and complete".into());
+                }
+            }
+        }
+        let mut retired = Vec::new();
+        let mut retained = Vec::with_capacity(classes.len());
+        for class in classes {
+            if class.len() > 1 && class.iter().any(|&v| !claimed[v]) {
+                return Err("Unclaimed coincident profile station".into());
+            }
+            retained.push(class[0]);
+            retired.extend(class[1..].iter().map(|&v| [v, class[0]]));
+        }
+        Ok(Self {
+            labels,
+            retained,
+            retired,
+        })
+    }
+}
+/// Check independent edge components after validating the combined mesh.
+/// A point contact between otherwise separate components is ambiguous.
+pub fn check_components(
+    mesh: &crate::mesh::PolyMesh,
+    mut inspect: impl FnMut(&crate::mesh::PolyMesh) -> Result<(), String>,
+) -> Result<usize, String> {
+    let parts = crate::boolean::connected_face_groups(mesh);
+    let count = parts.len();
+    if count < 2 {
+        return Ok(count);
+    }
+    let mut occupied = std::collections::HashSet::new();
+    for indices in parts {
+        let mut piece = crate::mesh::PolyMesh::new();
+        let mut map = std::collections::HashMap::new();
+        for fi in indices {
+            let mut poly = mesh.faces[fi].clone();
+            for label in &mut poly.verts {
+                let next = piece.verts.len();
+                let local = *map.entry(*label).or_insert(next);
+                if local == next {
+                    let p = *mesh.verts.get(*label).ok_or("Unknown component vertex")?;
+                    if !occupied.insert(*label) {
+                        return Err("Separate shells cannot share a vertex".into());
+                    }
+                    piece.verts.push(p);
+                }
+                *label = local;
+            }
+            piece.faces.push(poly);
+        }
+        inspect(&piece)?;
+    }
+    Ok(count)
+}
+
+/// Distance welding with strict corner preservation. The input may contain
+/// a boundary, but neither a face collapse nor a displaced corner is valid.
+pub fn weld_preserving_corners(
+    mesh: &crate::mesh::PolyMesh,
+    tolerance: f64,
+    limits: SurfaceLimits,
+    contact: Option<ContactCheck>,
+) -> Result<crate::mesh::PolyMesh, String> {
+    if !tolerance.is_finite() || tolerance < 0. {
+        return Err("Invalid weld distance".into());
+    }
+    limits.check(mesh).map_err(|_| "Invalid weld input")?;
+    let mut out = mesh.clone();
+    out.weld_and_clean(tolerance);
+    limits.check(&out).map_err(|_| "Invalid welded surface")?;
+    if out.faces.len() != mesh.faces.len() {
+        return Err("Weld would remove source polygons".into());
+    }
+    for (a, b) in mesh.faces.iter().zip(&out.faces) {
+        if a.lineage != b.lineage || a.verts.len() != b.verts.len() {
+            return Err("Weld would collapse or reorder polygon corners".into());
+        }
+        if !a
+            .verts
+            .iter()
+            .map(|&v| mesh.verts[v])
+            .eq(b.verts.iter().map(|&v| out.verts[v]))
+        {
+            return Err(
+                "Weld would move a corner. Only coincident seam points are supported".into(),
+            );
+        }
+    }
+    let valid = |part: &crate::mesh::PolyMesh| -> Result<(), String> {
+        manifold_or_open(part).then_some(()).ok_or_else(|| {
+            "Weld requires a consistently wound manifold, with or without boundary".into()
+        })
+    };
+    valid(&out)?;
+    let single = check_components(&out, valid)? == 1;
+    let same = mesh.verts.len() == out.verts.len();
+    let closed = single && same && crate::MeshInvariants::compute(&out).is_valid_solid();
+    strict_supports(&out, if closed { contact } else { None })
+        .map_err(|e| format!("Invalid weld support: {e:?}"))?;
+    if same {
+        Ok(mesh.clone())
+    } else {
+        Ok(out)
+    }
+}
+/// Match an independently ordered weld to the original point classes.
+/// All positions are compared before any rounding for storage. Return the
+/// packed points and directed faces in order of first source vertex.
+impl ExactSeams {
+    pub fn reconcile(
+        &self,
+        source: &crate::mesh::PolyMesh,
+        output: &crate::mesh::PolyMesh,
+        flags: &[Vec<u8>],
+        normals: &[[f64; 3]],
+        normal_tolerance: f64,
+    ) -> Result<crate::mesh::PolyMesh, String> {
+        let n = self.retained.len();
+        if self.labels.len() != source.verts.len()
+            || output.verts.len() != n
+            || source.faces.len() != output.faces.len()
+            || flags.len() != source.faces.len()
+        {
+            return Err("Weld changed the requested station map".into());
+        }
+        let mut positions = Vec::with_capacity(n * 2);
+        for &id in &self.retained {
+            positions.push(
+                source
+                    .verts
+                    .get(id)
+                    .ok_or("Missing seam representative")?
+                    .to_array(),
+            );
+        }
+        positions.extend(output.verts.iter().map(|p| p.to_array()));
+        let classes = crate::spatial::exact_labels(&positions)?;
+        let mut permutation = vec![false; n];
+        for &label in &classes[n..] {
+            if label >= n || std::mem::replace(&mut permutation[label], true) {
+                return Err("Weld moved or collapsed an unselected station".into());
+            }
+        }
+        let mut restored = source.clone();
+        restored.verts = self.retained.iter().map(|&v| source.verts[v]).collect();
+        let mut corners = 0;
+        for (face, after) in restored.faces.iter_mut().zip(&output.faces) {
+            if face.verts.len() != after.verts.len() {
+                return Err("Lost weld corner".into());
+            }
+            corners += face.verts.len();
+            for (v, &j) in face.verts.iter_mut().zip(&after.verts) {
+                *v = *self.labels.get(*v).ok_or("Missing seam vertex")?;
+                if j >= n || *v != classes[n + j] {
+                    return Err("Weld changed a directed station corner".into());
+                }
+            }
+        }
+        if !normals.is_empty()
+            && (normals.len() != corners
+                || !normal_tolerance.is_finite()
+                || normal_tolerance < 0.
+                || normals.iter().any(|&v| {
+                    let len = crate::math::Vec3::from_array(v).len();
+                    !len.is_finite() || (len - 1.).abs() > normal_tolerance
+                }))
+        {
+            return Err("Expected unit corner normals".into());
+        }
+        let marks: Vec<_> = flags.iter().map(Vec::as_slice).collect();
+        check_sheet_positions(&restored, &marks, None, f32::MAX).map_err(|why| match why {
+            SurfaceFault::Opposite => "Mismatched seam or sharp flags",
+            _ => "Invalid welded positions or marks at stored precision",
+        })?;
+        for p in &mut restored.verts {
+            *p = crate::math::Vec3::from_array(p.to_f32_array().map(f64::from));
+        }
+        Ok(restored)
+    }
+}

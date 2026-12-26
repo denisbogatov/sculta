@@ -2271,6 +2271,14 @@ impl Side {
     }
 }
 
+/// Temporary connectivity for indexed operands, never a saved corner address.
+fn indexed_rings(mesh: &PolyMesh) -> Vec<Vec<u64>> {
+    mesh.faces
+        .iter()
+        .map(|face| face.verts.iter().map(|&v| v as u64).collect())
+        .collect()
+}
+
 /// Indexed operands use ordered mesh indices as the local address space.
 fn verify_indexed_borders(
     mesh: &PolyMesh,
@@ -2278,11 +2286,7 @@ fn verify_indexed_borders(
     after: &[[f32; 2]],
 ) -> Result<(), String> {
     let keys: Vec<_> = (0..mesh.faces.len() as u64).collect();
-    let rings: Vec<Vec<_>> = mesh
-        .faces
-        .iter()
-        .map(|face| face.verts.iter().map(|&v| v as u64).collect())
-        .collect();
+    let rings = indexed_rings(mesh);
     verify_physical_change(before, after, &keys, &rings, None)
 }
 
@@ -2641,22 +2645,20 @@ impl Atlas {
         targets: &[u64],
         anchors: [[u64; 2]; 2],
     ) -> Result<PinSelection, String> {
-        let target: HashSet<_> = targets.iter().copied().collect();
-        let indices: Vec<_> = keys
-            .iter()
-            .enumerate()
-            .filter_map(|(i, id)| target.contains(id).then_some(i))
-            .collect();
-        if indices.is_empty() || indices.len() != targets.len() || target.len() != indices.len() {
-            return Err("select distinct polygons of one UV island".into());
+        let (charts, _) = self.chart_selection(keys, targets)?;
+        let mut selected = charts.iter().map(|&c| &self.groups[c]);
+        let first = selected.next().ok_or("select one UV island")?;
+        if let Some(other) = selected.next() {
+            return Err(format!(
+                "select exactly one complete UV island: polygons {} and {} are separate",
+                keys[first[0]], keys[other[0]]
+            ));
         }
+        // The solver takes mesh order, not the connectivity traversal order.
+        let mut indices = first.clone();
+        indices.sort_unstable();
         self.inspect(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
-        let chart = self.labels[indices[0]];
-        if indices.len() != self.groups[chart].len()
-            || indices.iter().any(|&i| self.labels[i] != chart)
-        {
-            return Err("select exactly one complete UV island".into());
-        }
+        let target: HashSet<_> = targets.iter().copied().collect();
         // A chart can loop back to the same mesh point across a slit.
         // Join only corners linked by an uncut fan, never by position.
         use crate::invariants::{dsu_find, dsu_union};
@@ -2689,11 +2691,17 @@ impl Atlas {
             }
             domain.add_face(ring, 0, None);
         }
-        let [Some(&a), Some(&b)] = anchors.map(|key| addresses.get(&key)) else {
-            return Err("anchor is not a selected polygon corner".into());
+        let locate = |key| {
+            addresses
+                .get(&key)
+                .copied()
+                .ok_or_else(|| format!("anchor {key:?} is not a selected polygon corner"))
         };
+        let [a, b] = [locate(anchors[0])?, locate(anchors[1])?];
         if uv[a] == uv[b] {
-            return Err("select two distinct pin positions".into());
+            return Err(format!(
+                "select two distinct pin positions: {anchors:?} coincide"
+            ));
         }
         Ok(PinSelection {
             indices,
@@ -2748,7 +2756,10 @@ impl Atlas {
             }
             let mut values: Vec<_> = original.iter().map(|uv| uv.map(f64::from)).collect();
             if !super::relax_chart_arap(&domain, &verts, &tris, &mut values, surface, 5) {
-                return Err("no fold-safe relaxation step".into());
+                return Err(format!(
+                    "no fold-safe relaxation step for pins {:?}",
+                    edit.anchors
+                ));
             }
             for (&i, face) in indices.iter().zip(&domain.faces) {
                 for (j, &v) in face.verts.iter().enumerate() {
@@ -2759,7 +2770,10 @@ impl Atlas {
             let faces: Vec<_> = (0..indices.len()).collect();
             let result = super::solve_chart_lscm(&domain, &faces);
             if result.bad_tris != 0 {
-                return Err("unfold produced inverted or collapsed triangles".into());
+                return Err(format!(
+                    "unfold produced {} inverted or collapsed triangles for pins {:?}",
+                    result.bad_tris, edit.anchors
+                ));
             }
             for (&i, local) in result.faces.iter().zip(&result.face_local_verts) {
                 for (j, &v) in local.iter().enumerate() {
@@ -2773,7 +2787,7 @@ impl Atlas {
         let origin = point(solved[a]);
         let base = point(solved[b]) - origin;
         if axis.len() == 0. || base.len() == 0. {
-            return Err("coincident anchors".into());
+            return Err(format!("coincident solved anchors {:?}", edit.anchors));
         }
         let angle = base.cross(axis).z.atan2(base.dot(axis));
         let ratio = axis.len() / base.len();
@@ -3394,13 +3408,37 @@ fn project_into(
     {
         return Err("projected chart boundaries did not survive storage".into());
     }
-    let all: Vec<_> = (0..mesh.faces.len()).collect();
-    for face in result.inspect(mesh, &stored, seams, keys, corners, &all, usize::MAX)? {
-        if face.signed_area <= 0. || face.folded || face.degenerate {
-            return Err(format!("invalid projection at polygon {}", face.polygon));
-        }
-    }
+    verify_projection(&result, mesh, &stored, seams, keys, corners)?;
     Ok((stored, result))
+}
+
+/// Check final stored corners with the same degeneracy and winding criteria
+/// reported by surface inspection, including after a tile inset.
+fn verify_projection(
+    atlas: &Atlas,
+    mesh: &PolyMesh,
+    stored: &[[f32; 2]],
+    seams: &[bool],
+    keys: &[u64],
+    corners: &[Vec<u64>],
+) -> Result<(), String> {
+    let all: Vec<_> = (0..mesh.faces.len()).collect();
+    for face in atlas.inspect(mesh, stored, seams, keys, corners, &all, usize::MAX)? {
+        let reason = if face.degenerate {
+            "degenerate triangle"
+        } else if face.folded {
+            "folded triangles"
+        } else if face.signed_area <= 0. {
+            "nonpositive area"
+        } else {
+            continue;
+        };
+        return Err(format!(
+            "invalid projection at polygon {}: {reason}",
+            face.polygon
+        ));
+    }
+    Ok(())
 }
 
 /// Build a first atlas without changing the source mesh. Reserve the tile
@@ -3452,6 +3490,7 @@ pub fn auto_layout(
     if atlas.groups.len() != stats.charts {
         return Err("automatic charts split after storage".into());
     }
+    verify_projection(&atlas, mesh, &out, seams, keys, &indexed_rings(mesh))?;
     atlas.validate_edit(mesh, &out, keys, pixels, gap, &[], None)?;
     Ok((out, atlas))
 }

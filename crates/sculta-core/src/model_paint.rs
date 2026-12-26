@@ -375,6 +375,8 @@ pub struct Layer {
     /// Convex local mask in the same directed surface coordinates as a stroke.
     #[serde(default, deserialize_with = "supplied")]
     pub clip: Option<Vec<Vec<f64>>>,
+    #[serde(default, deserialize_with = "supplied")]
+    pub edge_band: Option<EdgeBand>,
     /// Target coverage for the entire filled region, independent of RGB opacity.
     pub alpha: Option<f64>,
     pub pigment: String,
@@ -400,6 +402,36 @@ pub struct Mirror {
     pub plane: f64,
     pub targets: Vec<String>,
     pub linked: bool,
+}
+
+/// A surface-relative strip bounded by the two edges adjoining a directed edge.
+/// Fraction refers to each adjoining side, not a constant distance in metres.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeBand {
+    edge: [u32; 2],
+    fraction: f64,
+}
+
+impl EdgeBand {
+    fn contour(&self, face: &Face) -> Result<Vec<Vec<f64>>, String> {
+        let n = face.vertices.len();
+        let start = (0..n)
+            .find(|&i| [face.vertices[i], face.vertices[(i + 1) % n]] == self.edge)
+            .ok_or("Choose two consecutive vertices in the face's directed order")?;
+        if !(self.fraction > 0. && self.fraction < 1.) {
+            return Err("Choose an edge band fraction strictly between zero and one".into());
+        }
+        let end = (start + 1) % n;
+        let mut ring = vec![vec![0.; n]; 4];
+        ring[0][start] = 1.;
+        ring[1][end] = 1.;
+        ring[2][end] = 1. - self.fraction;
+        ring[2][(end + 1) % n] = self.fraction;
+        ring[3][start] = 1. - self.fraction;
+        ring[3][(start + n - 1) % n] = self.fraction;
+        Ok(ring)
+    }
 }
 
 fn clip_projection(
@@ -496,13 +528,41 @@ fn full() -> f64 {
 pub enum Fill {
     Solid,
     AtlasRamp { to: String, angle: f64 },
+    FaceRamp { to: String, anchors: [Vec<f64>; 2] },
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Field {
     Solid,
-    AtlasRamp { end: [f64; 3], angle: f64 },
+    AtlasRamp {
+        end: [f64; 3],
+        angle: f64,
+    },
+    FaceRamp {
+        end: [f64; 3],
+        angle: f64,
+        stops: [f64; 2],
+    },
+}
+
+// The gradient node projects the unit tile onto its direction and normalizes
+// by the projected tile width. Recompute the stops from the saved corners.
+fn face_ramp(face: &Face, anchors: [Vec<f64>; 2], end: [f64; 3]) -> Result<Field, String> {
+    let [x, y] = knot(face, &anchors[0])?;
+    let [u, v] = knot(face, &anchors[1])?;
+    let (dx, dy) = (u - x, y - v);
+    let extent = dx.abs() + dy.abs();
+    if extent < 1e-5 || !end.into_iter().all(unit) {
+        return Err("Choose distinct face ramp anchors and a valid end color".into());
+    }
+    let position =
+        |a: f64, b: f64| (0.5 + ((a - 0.5) * dx + (0.5 - b) * dy) / extent).clamp(0., 1.);
+    Ok(Field::FaceRamp {
+        end,
+        angle: dy.atan2(dx).to_degrees(),
+        stops: [position(x, y), position(u, v)],
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -749,6 +809,14 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             .ok_or("Unknown paint pigment")?;
         let fill = match layer.fill {
             Some(Fill::Solid) => Some(Field::Solid),
+            Some(Fill::FaceRamp { to, anchors }) => {
+                let [span] = layer.spans.as_slice() else {
+                    return Err("Select one face for a local ramp".into());
+                };
+                let (face, _) = faces.get(&span.face).ok_or("Missing paint face")?;
+                let end = *finish.palette.get(&to).ok_or("Unknown ramp pigment")?;
+                Some(face_ramp(face, anchors, end)?)
+            }
             Some(Fill::AtlasRamp { to, angle }) => {
                 let end = *finish.palette.get(&to).ok_or("Unknown ramp pigment")?;
                 if !end.into_iter().all(unit) || !(-180.0..=180.0).contains(&angle) {
@@ -802,6 +870,12 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
         };
         let mut spans = project(&layer.spans)?;
         let mut clip = layer.clip;
+        if let Some(band) = layer.edge_band {
+            if spans.len() != 1 || clip.is_some() {
+                return Err("Use an edge band on one source face without another clip".into());
+            }
+            clip = Some(band.contour(faces[&spans[0].face].0)?);
+        }
         if let Some(ring) = &clip {
             clip_projection(&faces, &mut spans, ring)?;
         }
@@ -1194,17 +1268,18 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     Ok(spans)
 }
 
-/// A single texel from a verified GPU preview. Coordinates are top-left,
+/// Texels from a verified GPU preview. Coordinates are top-left,
 /// while directed surface addresses use bottom-left UVs.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Readback {
+pub struct Readback<P = [u32; 2]> {
     pub binding: String,
     pub expected: String,
     pub points: Vec<[f64; 3]>,
     pub faces: Vec<Face>,
     pub face: String,
-    pub pixel: [u32; 2],
+    #[serde(alias = "pixels")]
+    pub pixel: P,
     pub size: u32,
     /// Row-major RGBA8 bytes encoded as hex. The alpha preview is grayscale.
     pub color: String,
@@ -1222,9 +1297,26 @@ pub struct Swatch {
 }
 
 pub fn sample(input: Readback) -> Result<Swatch, String> {
-    let [x, y] = input.pixel;
+    sample_set(input, |pixel| vec![pixel])?
+        .pop()
+        .ok_or("Missing texel address".into())
+}
+
+pub fn samples(input: Readback<Vec<[u32; 2]>>) -> Result<Vec<Swatch>, String> {
+    sample_set(input, std::convert::identity)
+}
+
+// Resolve every address against one triangulation before reading a single color.
+fn sample_set<P>(
+    input: Readback<P>,
+    pixels: impl FnOnce(P) -> Vec<[u32; 2]>,
+) -> Result<Vec<Swatch>, String> {
+    let pixels = pixels(input.pixel);
     let size = input.size;
-    if size > 16384 || x >= size || y >= size {
+    if !(1..=128).contains(&pixels.len()) {
+        return Err("Supply 1..128 texels on one face".into());
+    }
+    if size > 16384 || pixels.iter().any(|&[x, y]| x >= size || y >= size) {
         return Err("Select a texel inside the baked atlas".into());
     }
     let center = |i| (f64::from(i) + 0.5) / f64::from(size);
@@ -1234,24 +1326,42 @@ pub fn sample(input: Readback) -> Result<Swatch, String> {
         points: input.points,
         faces: input.faces,
         face: input.face,
-        atlas: vec![[center(x), center(size - 1 - y)]],
+        atlas: pixels
+            .iter()
+            .map(|&[x, y]| [center(x), center(size - 1 - y)])
+            .collect(),
     })?;
-    let address = hits.pop().ok_or("Missing texel address")?;
-    let weights = &address.weights[0];
-    let on_face_boundary = (0..weights.len()).any(|i| on_edge(weights, i, (i + 1) % weights.len()));
-    let rgba8 = read_texel(
-        size as usize,
-        (y * size + x) as usize,
-        &input.color,
-        input.coverage.as_deref(),
-    )?;
-    let linear = crate::export::srgb_rgba_to_linear(rgba8.map(|v| f32::from(v) / 255.));
-    Ok(Swatch {
-        rgba8,
-        linear,
-        address,
-        on_face_boundary,
-    })
+    let Some(address) = hits.pop() else {
+        return Err("Missing texel address".into());
+    };
+    if !hits.is_empty() || address.weights.len() != pixels.len() {
+        return Err("Select texels from a single face".into());
+    }
+    let mut out = Vec::with_capacity(pixels.len());
+    for ([x, y], weights) in pixels.into_iter().zip(address.weights) {
+        let on_face_boundary =
+            (0..weights.len()).any(|i| on_edge(&weights, i, (i + 1) % weights.len()));
+        let rgba8 = read_texel(
+            size as usize,
+            (y * size + x) as usize,
+            &input.color,
+            input.coverage.as_deref(),
+        )?;
+        let linear = crate::export::srgb_rgba_to_linear(rgba8.map(|v| f32::from(v) / 255.));
+        out.push(Swatch {
+            rgba8,
+            linear,
+            address: Span {
+                face: address.face.clone(),
+                vertices: address.vertices.clone(),
+                weights: vec![weights],
+                width: None,
+                samples: None,
+            },
+            on_face_boundary,
+        });
+    }
+    Ok(out)
 }
 
 fn read_texel(
@@ -1328,6 +1438,60 @@ pub fn tip_alpha8(size: usize, image: &str) -> Result<Vec<u8>, String> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Region {
+    pub role: String,
+    pub slot: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionReview {
+    pub binding: String,
+    pub expected: String,
+    pub faces: Vec<Face>,
+    pub regions: Vec<(String, u32)>,
+    pub region: Region,
+    pub resolution: u32,
+}
+
+/// A review must cover the entire region. Do not silently drop locked faces
+/// from the comparison, or use a stroke's local clip as the region outline.
+pub fn region_mask(input: RegionReview) -> Result<Vec<Projection>, String> {
+    if input.binding.is_empty() || input.binding != input.expected {
+        return Err("Reinspect the current paint layout".into());
+    }
+    if input.region.role.is_empty()
+        || input.resolution == 0
+        || !(1..=65536).contains(&input.faces.len())
+        || input.regions.len() != input.faces.len()
+    {
+        return Err("Supply the saved atlas and one complete role and slot".into());
+    }
+    let faces = index_faces(&input.faces)?;
+    let mut spans = Vec::new();
+    for (face, (role, slot)) in input.faces.iter().zip(input.regions) {
+        if role != input.region.role || slot != input.region.slot {
+            continue;
+        }
+        if !face.writable || spans.len() >= 128 {
+            return Err("Review at most 128 faces, all inside the paint grant".into());
+        }
+        spans.push(Span {
+            face: face.id.clone(),
+            vertices: face.vertices.clone(),
+            weights: Vec::new(),
+            width: None,
+            samples: None,
+        });
+    }
+    if spans.is_empty() {
+        return Err("No face belongs to that role and slot".into());
+    }
+    project_spans(&faces, &spans, 0., clearance(Some(input.resolution))?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recolor {
     pub role: String,
     pub slot: u32,
@@ -1379,7 +1543,7 @@ pub fn recolor(input: PaletteEdit) -> Result<HashMap<String, [f64; 3]>, String> 
         .collect();
     let mut used = false;
     for layer in ordered_layers(input.marks)? {
-        let endpoint = matches!(&layer.fill,Some(Fill::AtlasRamp{to,..}) if *to==edit.pigment);
+        let endpoint = matches!(&layer.fill,Some(Fill::AtlasRamp{to,..} | Fill::FaceRamp{to,..}) if *to==edit.pigment);
         if layer.pigment != edit.pigment && !endpoint {
             continue;
         }
