@@ -277,25 +277,66 @@ pub fn check_corner_winding(
     triangles: &[[usize; 3]],
     reverse: bool,
 ) -> Result<(), String> {
-    use crate::math::Vec3;
-    if positions.len() != normals.len() || triangles.is_empty() {
-        return Err("expected matching corner positions and normals".into());
+    if inspect_triangles(positions, Some(normals), triangles, reverse, 0.)?.1 {
+        return Err("corner normal conflicts with triangle winding".into());
     }
-    for &[i, j, k] in triangles {
-        let read = |q: usize| -> Result<Vec3, String> {
-            let p = positions.get(q).ok_or("invalid corner index")?;
-            Ok(Vec3::from_array(p.map(f64::from)))
-        };
-        let a = read(i)?;
-        let area = (read(j)? - a).cross(read(k)? - a);
-        for id in [i, j, k] {
-            let dot = area.dot(Vec3::from_array(normals[id].map(f64::from)));
-            if !dot.is_finite() || dot == 0. || (dot < 0.) != reverse {
-                return Err("corner normal conflicts with triangle winding".into());
+    Ok(())
+}
+
+/// Measure degeneracy and corner orientation independently, without
+/// averaging adjacent normals. The minimum refers to twice the triangle
+/// area. Coordinates are promoted before subtraction to retain narrow faces.
+///
+/// ```
+/// use sculta_core::quad_refine::inspect_triangles;
+/// let p=[[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]];
+/// let mut n=[[0.,0.,1.];3];
+/// let indices=[[0u32,1,2]];
+/// assert_eq!(inspect_triangles(&p,Some(&n),&indices,false,1e-12).unwrap(),(false,false));
+/// n[2][2]=-1.;
+/// assert_eq!(inspect_triangles(&p,Some(&n),&indices,false,1e-12).unwrap(),(false,true));
+/// assert_eq!(inspect_triangles(&p,None,&[[0u32,1,1]],false,1e-12).unwrap(),(true,false));
+/// ```
+pub fn inspect_triangles<I: Copy + TryInto<usize>>(
+    positions: &[[f32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    triangles: &[[I; 3]],
+    reverse: bool,
+    minimum: f64,
+) -> Result<(bool, bool), String> {
+    use crate::math::Vec3;
+    if normals.is_some_and(|n| n.len() != positions.len())
+        || triangles.is_empty()
+        || !minimum.is_finite()
+        || minimum < 0.
+    {
+        return Err("invalid triangle samples".into());
+    }
+    let mut collapsed = false;
+    let mut conflict = false;
+    let index = |i: I| i.try_into().map_err(|_| "invalid corner index");
+    let read = |i: usize| {
+        positions
+            .get(i)
+            .map(|p| Vec3::from_array(p.map(f64::from)))
+            .ok_or("invalid corner index")
+    };
+    for &[a, b, c] in triangles {
+        let (i, j, k) = (index(a)?, index(b)?, index(c)?);
+        let origin = read(i)?;
+        let area = (read(j)? - origin).cross(read(k)? - origin);
+        if !area.is_finite() {
+            return Err("nonfinite triangle".into());
+        }
+        collapsed |= area.len() < minimum;
+        if let Some(samples) = normals {
+            for id in [i, j, k] {
+                let dot = area.dot(Vec3::from_array(samples[id].map(f64::from)));
+                conflict |= !dot.is_finite() || dot == 0. || (dot < 0.) != reverse;
             }
         }
     }
-    Ok(())
+    Ok((collapsed, conflict))
 }
 
 /// Check actual f32 readback for contiguous sheets. Original coincident
