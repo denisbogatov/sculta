@@ -3442,6 +3442,40 @@ pub fn unique_plane_outlier(
     corner
 }
 
+/// Verify that a single extra station slides strictly within a straight
+/// axis-aligned side. The caller has matched the ordered polygon corners.
+pub fn sliding_station(
+    plane: &crate::AnalyticSurface,
+    normal: BoundaryPoint,
+    pair: impl Fn(usize) -> [BoundaryPoint; 2],
+    tolerance: f64,
+) -> bool {
+    let mut moved = None;
+    for i in 0..5 {
+        let [a, b] = pair(i);
+        if a.to_f32_array() != b.to_f32_array() && moved.replace(i).is_some() {
+            return false;
+        }
+    }
+    let Some(i) = moved else {
+        return false;
+    };
+    let p = pair((i + 4) % 5)[0].to_f32_array();
+    let q = pair((i + 1) % 5)[0].to_f32_array();
+    let Some(axis) = (0..3).find(|&j| p[j] != q[j]) else {
+        return false;
+    };
+    for point in pair(i) {
+        let v = point.to_f32_array();
+        if !(p[axis].min(q[axis]) < v[axis] && v[axis] < p[axis].max(q[axis]))
+            || (0..3).any(|j| j != axis && (p[j] != q[j] || v[j] != p[j]))
+        {
+            return false;
+        }
+    }
+    planar_revision(plane, normal, 5, pair, None, tolerance)
+}
+
 /// Validate two corresponding, equally wound loops against one analytic
 /// plane. With a sliding side the result must be strictly convex and its
 /// endpoints stay on their original rays. Otherwise allow simple concavity.

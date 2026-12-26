@@ -1532,8 +1532,11 @@ pub fn region_mask(input: RegionReview) -> Result<Vec<Projection>, String> {
         if role != input.region.role || slot != input.region.slot {
             continue;
         }
-        if !face.writable || spans.len() >= 128 {
-            return Err("Review at most 128 faces, all inside the paint grant".into());
+        if !face.writable {
+            return Err("Choose a role and slot entirely inside the saved paint grant".into());
+        }
+        if spans.len() >= 128 {
+            return Err("Choose a role and slot with at most 128 faces".into());
         }
         spans.push(Span {
             face: face.id.clone(),
