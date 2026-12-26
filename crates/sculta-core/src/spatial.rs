@@ -4544,11 +4544,17 @@ pub fn verify_patch_chart(
     {
         return Err("inconsistent planar chart".into());
     }
+    // Projection tolerances do not authorize a split at a shared point.
+    let mut joined = std::collections::BTreeMap::new();
     for (j, f) in after.faces[..8].iter().enumerate() {
         for (k, &v) in f.verts.iter().enumerate() {
+            let uv = current[4 * j + k];
+            if joined.insert(v, uv).is_some_and(|other| other != uv) {
+                return Err("discontinuous inset chart".into());
+            }
             if !matches(
                 after.verts[v] - origin,
-                coords(current[4 * j + k]) - base,
+                coords(uv) - base,
                 sample_tol,
             ) {
                 return Err("changed patch chart".into());
