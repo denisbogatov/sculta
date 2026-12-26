@@ -2306,6 +2306,7 @@ pub enum MetricConversion {
     /// Preserve coordinates recorded by dividing by the unit scale.
     /// Multiplication by its rounded reciprocal can differ by one ULP.
     MillimetresByDivision,
+    SquareMetresToSquareMillimetres,
 }
 
 impl MetricConversion {
@@ -2318,6 +2319,7 @@ impl MetricConversion {
                 Self::MetresToMillimetres => value * 1000.,
                 Self::MillimetresToMetres => value * 0.001,
                 Self::MillimetresByDivision => value / 1000.,
+                Self::SquareMetresToSquareMillimetres => value * 1_000_000.,
                 Self::MillimetresToSquaredMetres => {
                     let metres = value * 0.001;
                     metres * metres
@@ -3020,11 +3022,354 @@ impl WitnessMap {
 }
 
 
+/// Four signed silhouette boundaries sampled on the two image axes.
+/// The outer stations of each 56-bin run are excluded.
+#[repr(C)]
+pub struct SilhouetteProfile {
+    pub span: f64,
+    low: [f64; 2],
+    high: [f64; 2],
+    values: [f64; 216],
+}
+
+impl SilhouetteProfile {
+    pub const NARROW: &'static str = "Insufficient silhouette extent";
+    pub const FRAGMENTED: &'static str = "Fragmented subject";
+
+    fn scan(&self, points: &[[f64; 2]]) -> [f64; 216] {
+        let mut result = [f64::NEG_INFINITY; 216];
+        for axis in 0..2 {
+            let step = 56. / (self.high[axis] - self.low[axis]);
+            for p in points {
+                let bin = ((p[axis] - self.low[axis]) * step).floor() as usize;
+                if (1..55).contains(&bin) {
+                    let i = axis * 108 + bin - 1;
+                    result[i] = result[i].max(-p[1 - axis]);
+                    result[i + 54] = result[i + 54].max(p[1 - axis]);
+                }
+            }
+        }
+        result
+    }
+
+    /// Fit robust bounds to the 0.05 and 99.95 percentiles in source pixels.
+    pub fn measure(points: &[[f64; 2]]) -> Result<Self, String> {
+        if points.is_empty() || points.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Invalid silhouette samples".into());
+        }
+        let mut low = [0.; 2];
+        let mut high = [0.; 2];
+        for axis in 0..2 {
+            let mut values: Vec<_> = points.iter().map(|p| p[axis]).collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let percentile = |q: f64| {
+                let rank = (values.len() - 1) as f64 * q;
+                let a = values[rank.floor() as usize];
+                let b = values[rank.ceil() as usize];
+                let f = rank.fract();
+                if f < 0.5 { a + (b - a) * f } else { b - (b - a) * (1. - f) }
+            };
+            low[axis] = percentile(0.05 / 100.);
+            high[axis] = percentile(99.95 / 100.);
+        }
+        let (w, h) = (high[0] - low[0], high[1] - low[1]);
+        let span = w.max(h);
+        if !span.is_finite() || span <= 0. || w.min(h) < 0.08 * span {
+            return Err(Self::NARROW.into());
+        }
+        let mut profile = Self { span, low, high, values: [0.; 216] };
+        profile.values = profile.scan(points);
+        if profile.values.iter().filter(|v| v.is_finite()).count() * 100 < 95 * 216 {
+            return Err(Self::FRAGMENTED.into());
+        }
+        Ok(profile)
+    }
+
+    /// Return profile loss and the scale and translation used for the candidate.
+    /// A zero input scale requests the initial least-squares extent match.
+    pub fn compare(
+        &self, cloud: &[[f64; 3]], [yaw, pitch, roll, k, scale, x, y]: [f64; 7],
+    ) -> Result<[f64; 4], String> {
+        if cloud.is_empty() || !self.span.is_finite() || self.span <= 0.
+            || [k, scale, x, y].iter().any(|v| !v.is_finite())
+        {
+            return Err("Invalid silhouette pose".into());
+        }
+        let [right, up, forward] = WitnessMap::camera_axes([yaw, pitch, roll])?;
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        let mut points = Vec::with_capacity(cloud.len());
+        for &point in cloud {
+            let q = Vec3::from_array(point);
+            let w = 1. + q.dot(forward) * k;
+            let xy = [q.dot(right) / w, -q.dot(up) / w];
+            if w <= 0. || !w.is_finite() || !xy.iter().all(|v| v.is_finite()) {
+                return Err("Invalid silhouette projection".into());
+            }
+            for i in 0..2 {
+                lo[i] = lo[i].min(xy[i]);
+                hi[i] = hi[i].max(xy[i]);
+            }
+            points.push(xy);
+        }
+        let extent = [hi[0] - lo[0], hi[1] - lo[1]];
+        let target = [self.high[0] - self.low[0], self.high[1] - self.low[1]];
+        let (scale, offset) = if scale == 0. {
+            let [u, v] = extent;
+            let fit = (u * target[0] + v * target[1]) / (u * u + v * v);
+            let mid = |i: usize| (self.high[i] + self.low[i]) / 2. - fit * (hi[i] + lo[i]) / 2.;
+            (fit, [mid(0), mid(1)])
+        } else {
+            (scale, [x, y])
+        };
+        for xy in &mut points {
+            for i in 0..2 {
+                xy[i] = xy[i] * scale + offset[i];
+            }
+        }
+        let mut sum = 0.;
+        let mut total = 0.;
+        for (i, value) in self.scan(&points).into_iter().enumerate() {
+            let expected = self.values[i];
+            if expected.is_finite() {
+                let weight = match i {
+                    54..=107 => 0.22,
+                    144..=161 | 198..=215 => 0.12,
+                    _ => 1.,
+                };
+                sum += weight * ((value - expected).abs() / self.span).min(0.16);
+                total += weight;
+            }
+        }
+        let gap = (extent[0] * scale - target[0]).hypot(extent[1] * scale - target[1]);
+        let loss = sum / total + 0.18 * gap / self.span;
+        let result = [loss, scale, offset[0], offset[1]];
+        if !result.iter().all(|v| v.is_finite()) {
+            return Err("Invalid silhouette score".into());
+        }
+        Ok(result)
+    }
+}
+
 impl WitnessMap {
-    fn surface_axes([yaw, elevation]: [f64; 2]) -> [Vec3; 2] {
+    fn unrolled_axes(yaw: f64, pitch: f64) -> [Vec3; 3] {
         let (s, d) = yaw.to_radians().sin_cos();
-        let (t, e) = (-elevation).to_radians().sin_cos();
-        [Vec3::new(d, 0., -s), Vec3::new(-s * t, e, -d * t)]
+        let (t, e) = pitch.to_radians().sin_cos();
+        [
+            Vec3::new(d, 0., -s),
+            Vec3::new(-s * t, e, -d * t),
+            Vec3::new(s * e, t, d * e),
+        ]
+    }
+
+    fn surface_axes([yaw, elevation]: [f64; 2]) -> [Vec3; 2] {
+        let [right, up, _] = Self::unrolled_axes(yaw, -elevation);
+        [right, up]
+    }
+
+    /// Score projected front-facing creases against eight unsigned gradient
+    /// bins. Each crease contributes nine interior samples weighted by length.
+    pub fn crease_support(
+        lines: &[[[[f64; 3]; 2]; 2]], field: &[f64], width: usize, height: usize,
+        factor: f64, [yaw, pitch, roll, inverse, scale, x, y]: [f64; 7],
+    ) -> Result<f64, String> {
+        if width == 0 || height == 0 || !factor.is_finite() || factor <= 0.
+            || width.checked_mul(height).and_then(|v| v.checked_mul(8)) != Some(field.len())
+            || [inverse, scale, x, y].iter().any(|v| !v.is_finite())
+        {
+            return Err("Invalid crease field".into());
+        }
+        let [right, up, forward] = Self::camera_axes([yaw, pitch, roll])?;
+        let project = |point: Vec3| -> Result<[f64; 2], String> {
+            let w = 1. + inverse * point.dot(forward);
+            let u = (point.dot(right) * scale / w + x) * factor;
+            let v = (point.dot(up) * -scale / w + y) * factor;
+            if w <= 0. || !w.is_finite() || !u.is_finite() || !v.is_finite() {
+                return Err("Invalid crease projection".into());
+            }
+            Ok([u, v])
+        };
+        let (mut sum, mut total) = (0., 0.);
+        for &[ends, normals] in lines {
+            let [a, b] = ends.map(Vec3::from_array);
+            let view = forward + a * inverse;
+            let sides = normals.map(Vec3::from_array);
+            if !a.is_finite() || !b.is_finite() || !sides.iter().all(|v| v.is_finite()) {
+                return Err("Invalid crease samples".into());
+            }
+            if !sides.iter().any(|v| v.dot(view) < 0.) {
+                continue;
+            }
+            let [u, v] = project(a)?;
+            let [s, t] = project(b)?;
+            let (dx, dy) = (s - u, t - v);
+            let bin = (dx.atan2(-dy) * (8. / std::f64::consts::PI))
+                .round_ties_even().rem_euclid(8.) as usize;
+            let mut hits = 0.;
+            for i in 0..9 {
+                let fraction = if i == 8 { 0.92 } else { 0.08 + i as f64 * ((0.92 - 0.08) / 8.) };
+                let col = ((u + dx * fraction) as usize).min(width - 1);
+                let row = ((v + dy * fraction) as usize).min(height - 1);
+                hits += field[(bin * height + row) * width + col];
+            }
+            let weight = dx.hypot(dy).max(0.001);
+            sum += hits / 9. * weight;
+            total += weight;
+        }
+        if !sum.is_finite() || !total.is_finite() {
+            return Err("Invalid crease score".into());
+        }
+        Ok(if total == 0. { 0. } else { sum / total })
+    }
+
+    /// One bounded Gauss-Newton update for yaw, pitch and scaled inverse
+    /// distance. A deficient Jacobian leaves the caller's current pose intact.
+    pub fn landmark_step(
+        world: &[[f64; 3]], pixels: &[[f64; 2]], center: Vec3, size: f64, radius: f64,
+        pose: [f64; 7],
+    ) -> Result<Option<[f64; 8]>, String> {
+        if world.len() != pixels.len() || world.is_empty() || !radius.is_finite() || radius <= 0.
+            || !size.is_finite() || size <= 0. || pose.iter().any(|v| !v.is_finite())
+        {
+            return Err("Invalid landmark step".into());
+        }
+        let current = [pose[0], pose[1], pose[3] * radius];
+        let at = |[yaw, pitch, scaled]: [f64; 3]| -> Result<[f64; 8], String> {
+            let k = scaled.clamp(0., 0.67) / radius;
+            let [loss, roll, scale, x, y] =
+                Self::landmark_fit(world, pixels, center, size, [yaw, pitch, k])?;
+            Ok([loss, yaw, pitch, roll, k, scale, x, y])
+        };
+        let residual = |p: &[f64]| -> Result<Vec<f64>, String> {
+            let camera = PhotoWindow {
+                axes: Self::camera_axes([p[0], p[1], p[2]])?.map(|v| v.to_array()),
+                center, inverse: p[3], scale: p[4], principal: [p[5], p[6]],
+            };
+            let mut r = Vec::with_capacity(world.len() * 2);
+            for (&point, &[u, v]) in world.iter().zip(pixels) {
+                let [x, y, _] = camera.screen(point, 0.12)?;
+                r.extend([x - u, y - v]);
+            }
+            Ok(r)
+        };
+        let r = residual(&pose)?;
+        let mut jac = vec![[0.; 3]; r.len()];
+        for (i, dt) in [0.01, 0.01, 0.0001].into_iter().enumerate() {
+            let mut x = current;
+            x[i] += dt;
+            let shifted = residual(&at(x)?[1..])?;
+            for ((row, base), value) in jac.iter_mut().zip(&r).zip(shifted) {
+                row[i] = (value - base) / dt;
+            }
+        }
+        // Orthogonalized columns are U times singular value. Project the
+        // residual into that basis, then rotate back to camera parameters.
+        let (axes, scales) = orthogonal_columns(&mut jac)?;
+        let cutoff = scales.into_iter().fold(0., f64::max) * 1e-7;
+        if scales.iter().any(|&v| v <= cutoff) {
+            return Ok(None);
+        }
+        let coeff = Vec3::from_array(std::array::from_fn(|i| {
+            let dot = jac.iter().zip(&r).map(|(row, v)| row[i] * v).sum::<f64>();
+            -dot / (scales[i] * scales[i])
+        }));
+        let limits = [8., 8., 0.12];
+        let step: [f64; 3] = std::array::from_fn(|i| {
+            Vec3::from_array(axes[i]).dot(coeff).clamp(-limits[i], limits[i])
+        });
+        let mut best = None;
+        for t in [1., 0.5, 0.25] {
+            let candidate = at(std::array::from_fn(|i| current[i] + step[i] * t))?;
+            if best.is_none_or(|old| candidate < old) {
+                best = Some(candidate);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Fit a planar similarity from camera coordinates to observed pixels.
+    /// Image Y points down, so camera roll negates the fitted planar angle.
+    /// Return normalized error with roll penalty, roll in degrees, scale and XY.
+    pub fn landmark_fit(
+        world: &[[f64; 3]], pixels: &[[f64; 2]], center: Vec3, size: f64,
+        [yaw, pitch, inverse]: [f64; 3],
+    ) -> Result<[f64; 5], String> {
+        if world.is_empty() || world.len() != pixels.len() || !size.is_finite() || size <= 0.
+            || !center.is_finite() || !inverse.is_finite() || inverse < 0.
+        {
+            return Err("Invalid landmark camera".into());
+        }
+        let [right, up, forward] = Self::unrolled_axes(yaw, pitch);
+        let mut projected = Vec::with_capacity(world.len());
+        let mut mean = [0.; 2];
+        let mut target = [0.; 2];
+        for (&point, &pixel) in world.iter().zip(pixels) {
+            let q = Vec3::from_array(point) - center;
+            let w = 1. + q.dot(forward) * inverse;
+            if !w.is_finite() || w <= 0. {
+                return Err("Invalid landmark depth".into());
+            }
+            let xy = [q.dot(right) / w, -q.dot(up) / w];
+            projected.push(xy);
+            for axis in 0..2 {
+                mean[axis] += xy[axis];
+                target[axis] += pixel[axis];
+            }
+        }
+        let n = world.len() as f64;
+        let [mx, my] = mean.map(|v| v / n);
+        let [tx, ty] = target.map(|v| v / n);
+        let (mut dot, mut cross, mut sum) = (0., 0., 0.);
+        for (&[x, y], &[u, v]) in projected.iter().zip(pixels) {
+            let (dx, dy) = (x - mx, y - my);
+            dot += dx * (u - tx) + dy * (v - ty);
+            cross += dx * (v - ty) - dy * (u - tx);
+            sum += dx * dx + dy * dy;
+        }
+        let norm = sum.max(1e-10);
+        let (a, b) = (dot / norm, cross / norm);
+        let origin = [tx - (a * mx - b * my), ty - (a * my + b * mx)];
+        let roll = -b.atan2(a).to_degrees();
+        let squared = projected.iter().zip(pixels).map(|(&[x, y], &[u, v])| {
+            let dx = a * x - b * y + origin[0] - u;
+            let dy = b * x + a * y + origin[1] - v;
+            dx * dx + dy * dy
+        }).sum::<f64>();
+        let loss = (squared / n).sqrt() / size + (roll.abs() - 25.).max(0.) / 90.;
+        let result = [loss, roll, a.hypot(b), origin[0], origin[1]];
+        if result.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid landmark fit".into());
+        }
+        Ok(result)
+    }
+
+    /// Compare optical directions, ignoring roll. Equality is distinct
+    /// from both strict rejection and strict separation in view searches.
+    pub fn camera_alignment(
+        reference: [f64; 2], views: &[[f64; 2]], output: &mut [i8],
+    ) -> Result<(), String> {
+        if output.len() != views.len() || reference.iter().any(|v| !v.is_finite())
+            || views.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err("Invalid camera direction".into());
+        }
+        let forward = Self::unrolled_axes(reference[0], reference[1])[2];
+        for (&[yaw, pitch], result) in views.iter().zip(output) {
+            let dot = forward.dot(Self::unrolled_axes(yaw, pitch)[2]);
+            *result = if dot < 0.8 { -1 } else if dot > 0.8 { 1 } else { 0 };
+        }
+        Ok(())
+    }
+
+    /// World-to-camera rows for yaw, pitch and in-plane roll in degrees.
+    /// Positive pitch is negative elevation in the surface view convention.
+    pub fn camera_axes([yaw, pitch, roll]: [f64; 3]) -> Result<[Vec3; 3], String> {
+        if !yaw.is_finite() || !pitch.is_finite() || !roll.is_finite() {
+            return Err("Invalid camera angles".into());
+        }
+        let [right, up, forward] = Self::unrolled_axes(yaw, pitch);
+        let (s, c) = roll.to_radians().sin_cos();
+        Ok([right * c - up * s, right * s + up * c, forward])
     }
 
     /// Read a direction directly, or look back along a camera axis with
@@ -4252,6 +4597,25 @@ impl WitnessSampling {
             }
         }
         Ok(bins.len())
+    }
+}
+
+impl WitnessMap {
+    /// Distinct source pixels must span at least 13% of each image axis.
+    pub fn landmark_spread(pixels: &[[f64; 2]], size: [f64; 2]) -> Result<bool, String> {
+        if !size.iter().all(|v| v.is_finite() && *v > 0.)
+            || pixels.iter().any(|p| (0..2).any(|k| !(0.0..size[k]).contains(&p[k])))
+        {
+            return Err("Invalid landmark image coordinates".into());
+        }
+        if pixels.iter().enumerate().any(|(i, p)| pixels[..i].contains(p)) {
+            return Ok(false);
+        }
+        Ok((0..2).all(|k| {
+            let lo = pixels.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+            let hi = pixels.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max);
+            (hi - lo) / size[k] >= 0.13
+        }))
     }
 }
 
@@ -9898,7 +10262,42 @@ pub struct LiftRange {
     normal: Vec3,
 }
 
+/// The requested distance in display units and its unrounded model-space effects.
+pub struct LiftMeasurement {
+    pub depth: f64,
+    pub display: f64,
+    pub offset: Vec3,
+    pub ratio: f64,
+}
+
 impl LiftRange {
+    /// Compare the signed request by magnitude in its original units. Round
+    /// only the displayed distance, never the displacement or eligibility.
+    pub fn measure(
+        &self,
+        requested: Option<f64>,
+        minimum: f64,
+        units: f64,
+        places: usize,
+    ) -> Result<(f64, Option<LiftMeasurement>), String> {
+        if !minimum.is_finite() || minimum < 0. || !units.is_finite() || units <= 0. {
+            return Err("invalid lift measurement scale".into());
+        }
+        let maximum = self.maximum * units;
+        let depth = requested.unwrap_or(self.default * units);
+        if !(minimum * units..=maximum).contains(&depth.abs()) {
+            return Ok((maximum, None));
+        }
+        let (offset, ratio) = self.displacement(depth / units)?;
+        let lift = LiftMeasurement {
+            depth,
+            display: MotionProfile::rounded(depth, places)?,
+            offset,
+            ratio,
+        };
+        Ok((maximum, Some(lift)))
+    }
+
     pub fn displacement(&self, depth: f64) -> Result<(Vec3, f64), String> {
         let movement = self.normal * depth;
         let ratio = depth / self.extent;
@@ -14552,6 +14951,23 @@ impl SampleFrame {
         Ok((point, extent.max(floor)))
     }
 
+    /// Return the rounded frame extent only for motion reaching the minimum distance.
+    pub fn motion_span(
+        delta: Vec3,
+        minimum: f64,
+        radius: f64,
+        factor: f64,
+    ) -> Result<Option<f64>, String> {
+        if !radius.is_finite() || radius <= 0. || !factor.is_finite() || factor <= 0. {
+            return Err("invalid motion frame".into());
+        }
+        let gap = WitnessGap::measure(Vec3::from_array([0.; 3]), delta, minimum)?;
+        if gap.distance < minimum {
+            return Ok(None);
+        }
+        MotionProfile::rounded(radius * factor, 3).map(Some)
+    }
+
     /// Keep the ordinary witness norm for relative focus comparisons.
     pub fn within_span(
         a: [f64; 4],
@@ -15233,6 +15649,23 @@ pub fn normal_offset(strength: f64, mid: f64) -> Result<f64, String> {
         return Err("invalid normal displacement".into());
     }
     Ok(distance)
+}
+
+/// Sum unit face normals in mesh order for an outward displacement.
+/// Every selected face must have positive travel. Leave normalization to
+/// the extrusion operator so the direction is rounded only once.
+pub fn outward_face_sum(mesh: &PolyMesh, sorted_faces: &[usize]) -> Option<Vec3> {
+    if *sorted_faces.last()? >= mesh.faces.len()
+        || sorted_faces.windows(2).any(|p| p[0] >= p[1])
+    {
+        return None;
+    }
+    let normals: Vec<_> = sorted_faces.iter().map(|&id| mesh.face_normal(id)).collect();
+    let mut axis = Vec3::ZERO;
+    for &normal in &normals {
+        axis += normal;
+    }
+    normals.iter().all(|n| axis.dot(*n) > 0.).then_some(axis)
 }
 
 /// Invert full-intensity travel. At a neutral sample the strength is indeterminate.

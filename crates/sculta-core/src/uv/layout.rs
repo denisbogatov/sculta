@@ -1579,6 +1579,7 @@ impl Atlas {
             let mut collapsed = None;
             let mut worst_triangle = None;
             let mut degenerate = tris.len() != ring.len() - 2;
+            let mut surface_area = 0.;
             let mut worst = 1.0_f64;
             for &[a, b, c] in &tris {
                 let [p, q, r] = [a, b, c].map(|j| coords[j]);
@@ -1597,6 +1598,9 @@ impl Atlas {
                     collapsed.get_or_insert(triangle);
                     continue;
                 }
+                // A bent polygon's area vector measures its projection. Use
+                // the same surface triangles as the stretch diagnostics.
+                surface_area += 0.5 * area2;
                 // Gradients rotated in the tangent plane and scaled by twice
                 // the triangle area. Divide the largest Gram eigenvalue by
                 // the product of singular values to avoid subtractive loss.
@@ -1625,9 +1629,7 @@ impl Atlas {
                 .then(|| super::chart_uv_distortion(mesh, ring, &tris, &coords).0);
             let signed_area = polygon_measure(&uv[self.rings[i].clone()], &mut polygon);
             let local_texels_per_unit = mean_stretch
-                .map(|_| {
-                    (signed_area.abs() / mesh.face_area(i)).sqrt() * f64::from(self.resolution)
-                })
+                .map(|_| (signed_area.abs() / surface_area).sqrt() * f64::from(self.resolution))
                 .filter(|rate| rate.is_finite() && *rate > 0.);
             result.push(Facet {
                 polygon: polygons[i],
@@ -1736,6 +1738,23 @@ fn reflection(p: &[[f32; 2]], q: &[[f32; 2]]) -> Option<usize> {
 }
 
 impl Atlas {
+    /// Resolve a whole-tile packing margin at this atlas's measured resolution.
+    /// This sets the threshold for one inspection, not a preservation claim.
+    pub fn coverage_threshold(
+        &self,
+        pixels: Option<f64>,
+        tile_margin: Option<f64>,
+    ) -> Result<Option<f64>, String> {
+        match (pixels, tile_margin) {
+            (None, None) => Ok(None),
+            (Some(value), None) if value.is_finite() && value >= 0. => Ok(Some(value)),
+            (None, Some(value)) if (0.0..=0.1).contains(&value) => {
+                Ok(Some(value * f64::from(self.resolution)))
+            }
+            _ => Err("specify one valid pixel clearance or tile margin".into()),
+        }
+    }
+
     /// Honor reflected pairs only for independent whole faces of the same
     /// nonempty material domain. This does not grant permission to paint.
     pub fn domain_coverage(

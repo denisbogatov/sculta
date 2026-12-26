@@ -1157,6 +1157,7 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
     }
     let rays = SurfaceRays::new(triangles.iter().copied())?;
     let mut picks = Vec::new();
+    let mut checked_panels = HashSet::new();
     let adjacency = std::cell::OnceCell::new();
     for ray in &input.rays {
         let dir = Vec3::from_array(ray.direction);
@@ -1189,6 +1190,15 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         // samples inside both panels so crossing() can resolve the seam.
         if atlas_face.is_none() {
             let ring = &mesh.faces[polygon].verts;
+            // The visibility sweep skips the hit panels. Segments between
+            // hits must stay inside one plane even across a triangulation cut.
+            if ring.len() > 3 && checked_panels.insert(polygon) {
+                let points: Vec<_> = ring.iter().map(|&v| mesh.verts[v]).collect();
+                let normal = mesh.face_normal(polygon);
+                if !crate::boundary::PackingError::convex_domain(&points, normal, 0.) {
+                    return Err("Trace on convex planar panels or split the face first".into());
+                }
+            }
             for i in 0..ring.len() {
                 let j = (i + 1) % ring.len();
                 if on_edge(&weights, i, j) {

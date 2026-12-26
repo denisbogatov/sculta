@@ -1283,6 +1283,34 @@ pub fn packed_loop_move(
     Ok((ids, delta, packed))
 }
 
+/// Relative coordinate on the open segment. Use the same relative
+/// off-line tolerance for a removed geometric sample and its corner chart.
+pub fn interior_fraction(start: Vec3, end: Vec3, sample: Vec3) -> Option<f64> {
+    let edge = end - start;
+    let offset = sample - start;
+    let t = offset.dot(edge) / edge.len_sq();
+    (t > 0. && t < 1. && (offset - edge * t).len() <= edge.len() * 1e-10).then_some(t)
+}
+
+/// Check a sliding cross-cut through a convex quad in two coordinate
+/// representations. The last two samples lie on edges 01 and 32. Both
+/// representations must preserve the winding, including near a flat turn.
+pub fn same_quad_partition(source: [Vec3; 6], stored: [Vec3; 6]) -> bool {
+    fn orientation([a, b, c, d, first, last]: [Vec3; 6]) -> Option<Vec3> {
+        interior_fraction(a, b, first)?;
+        interior_fraction(d, c, last)?;
+        let axis = (b - a).cross(d - a).normalized();
+        let size = (b - a).len().max((c - a).len()).max((d - a).len());
+        let sides = [b - a, c - b, d - c, a - d];
+        let mut turns = sides.iter().zip(sides.iter().cycle().skip(1));
+        let floor = size * size * 1e-12;
+        let convex = turns.all(|(&u, &v)| u.cross(v).dot(axis) > floor);
+        (convex && (c - a).dot(axis).abs() <= 1e-10 * size).then_some(axis)
+    }
+
+    matches!((orientation(source), orientation(stored)), (Some(a), Some(b)) if a.dot(b) > 0.)
+}
+
 /// Recover the four UV corners after removing a straight cut through a planar
 /// quad. Positions are [a,b,c,d,m,n], with m on ab and n on dc. The two
 /// input charts follow [a,m,n,d] and [m,b,c,n]. The output follows [a,b,c,d].
@@ -1305,11 +1333,9 @@ pub fn dissolved_quad_uvs(
         return None;
     }
     let chart = [left[0], right[1], right[2], left[3]];
-    for (p, edge, i, j, sample) in [(m - a, b - a, 0, 1, left[1]), (n - d, c - d, 3, 2, left[2])] {
-        let t = p.dot(edge) / edge.len_sq();
-        if !(t > 0.0 && t < 1.0 && (p - edge * t).len() <= edge.len() * 1e-10)
-            || interpolate(&chart, i, j, t) != sample
-        {
+    for (start, end, p, i, j, sample) in [(a, b, m, 0, 1, left[1]), (d, c, n, 3, 2, left[2])] {
+        let t = interior_fraction(start, end, p)?;
+        if interpolate(&chart, i, j, t) != sample {
             return None;
         }
     }

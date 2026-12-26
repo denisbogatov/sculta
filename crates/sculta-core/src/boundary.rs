@@ -7397,3 +7397,172 @@ impl StripOrigins {
         Ok(Self { points, faces })
     }
 }
+
+/// Directed support boundaries for the changed faces of a chamfer.
+/// Keys on the new boundary run opposite to the trimmed faces, so a strip
+/// can query them in its own winding. The old corner index belongs to the
+/// complete source including any faces that were not trimmed.
+pub struct TrimmedSides {
+    pub ordered: Vec<[usize; 3]>,
+    pub rim: std::collections::BTreeMap<(usize, usize), usize>,
+    pub shared: std::collections::HashMap<(usize, usize), (usize, usize)>,
+    source: std::collections::HashMap<(usize, usize), (usize, usize, usize)>,
+}
+impl TrimmedSides {
+    pub fn inspect(
+        old: &[&[usize]],
+        new: &[&[usize]],
+        changed: &[(usize, usize)],
+    ) -> Result<Self, String> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        let mut source = HashMap::new();
+        let mut rim = BTreeMap::new();
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        let mut used = HashSet::new();
+        let mut cursor = 0usize;
+        let mut offsets = Vec::with_capacity(old.len());
+        for row in old {
+            offsets.push(cursor);
+            cursor = cursor
+                .checked_add(row.len())
+                .ok_or("Corner index overflow")?;
+        }
+        for &(i, j) in changed {
+            let face = old.get(i).ok_or("Missing source support")?;
+            let child = new.get(j).ok_or("Missing trimmed support")?;
+            if face.len() < 3 || child.len() < 3 || !seen.insert(i) || !used.insert(j) {
+                return Err("Invalid trimmed support".into());
+            }
+            for (k, (a, b)) in sides(face).enumerate() {
+                if a == b
+                    || source
+                        .insert(
+                            (a, b),
+                            (i, offsets[i] + k, offsets[i] + (k + 1) % face.len()),
+                        )
+                        .is_some()
+                {
+                    return Err("Repeated directed source edge".into());
+                }
+            }
+            for (a, b) in child
+                .iter()
+                .copied()
+                .cycle()
+                .skip(child.len() - 1)
+                .zip(child.iter().copied())
+            {
+                ordered.push([b, a, i]);
+                if a == b || rim.insert((b, a), i).is_some() {
+                    return Err("Repeated directed rim".into());
+                }
+            }
+        }
+        let mut shared = HashMap::new();
+        for (&(a, b), &(i, _, _)) in &source {
+            if let Some(&(j, _, _)) = source.get(&(b, a)) {
+                if i == j || shared.insert((i, j), (a, b)).is_some() {
+                    return Err("Ambiguous shared bevel sides".into());
+                }
+            }
+        }
+        Ok(Self {
+            ordered,
+            rim,
+            shared,
+            source,
+        })
+    }
+    /// [from, to, face, opposite face, outgoing source corner].
+    pub fn selected(
+        &self,
+        edges: &[[usize; 2]],
+        flags: Option<&[u32]>,
+    ) -> Result<Vec<[usize; 5]>, String> {
+        let mut seen = std::collections::HashSet::new();
+        edges
+            .iter()
+            .map(|&[a, b]| {
+                let (&(i, p, _), &(j, q, _)) = self
+                    .source
+                    .get(&(a, b))
+                    .zip(self.source.get(&(b, a)))
+                    .ok_or("Bevel requires two directed face donors per edge")?;
+                if flags.is_some_and(|mask| mask.get(p) != Some(&0) || mask.get(q) != Some(&0)) {
+                    return Err("Marked bevel edges need explicit channel transfer".into());
+                }
+                if !seen.insert(crate::mesh::edge_key(i, j)) {
+                    return Err("Ambiguous shared bevel sides".into());
+                }
+                Ok([a, b, i, j, p])
+            })
+            .collect()
+    }
+    /// Exact continuity of both directed endpoints in the input layers.
+    /// This comparison is independent of interpolation tolerances.
+    pub fn continuous(
+        &self,
+        edge: [usize; 2],
+        same: impl Fn(usize, usize) -> bool,
+    ) -> Option<bool> {
+        let [a, b] = edge;
+        let &(_, p, t) = self.source.get(&(a, b))?;
+        let &(_, q, u) = self.source.get(&(b, a))?;
+        Some(same(p, u) && same(q, t))
+    }
+    /// Describe which runs need sampling, in caller order. A run without
+    /// a matching pair may be a rotated wall handled by a separate verifier.
+    pub fn chart_routes(
+        &self,
+        rows: &[&[usize]],
+        strips: &[usize],
+        segments: usize,
+        selected: &[[usize; 5]],
+        all: bool,
+        slots: &[u32],
+        layers: &[Vec<Vec<f32>>],
+    ) -> Result<Vec<Option<[usize; 4]>>, String> {
+        if segments == 0 || strips.len() % segments != 0 {
+            return Err("Invalid bevel strip boundaries".into());
+        }
+        let continuous = |[a, b, i, j]: [usize; 4]| {
+            slots.get(i).is_some_and(|slot| Some(slot) == slots.get(j))
+                && self.continuous([a, b], |u, v| {
+                    layers
+                        .iter()
+                        .all(|layer| layer.get(u).is_some_and(|x| Some(x) == layer.get(v)))
+                }) == Some(true)
+        };
+        let active = selected
+            .iter()
+            .map(|&[a, b, ..]| crate::mesh::edge_key(a, b))
+            .collect::<std::collections::HashSet<_>>();
+        strips
+            .chunks(segments)
+            .map(|run| {
+                if run
+                    .iter()
+                    .any(|&i| rows.get(i).map(|row| row.len()) != Some(4))
+                {
+                    return Err("Invalid bevel strip boundaries".into());
+                }
+                Ok(self
+                    .across(rows[run[0]], rows[run[segments - 1]])
+                    .filter(|&route| {
+                        active.contains(&crate::mesh::edge_key(route[0], route[1]))
+                            && (all || !continuous(route))
+                    }))
+            })
+            .collect()
+    }
+    /// Return the oriented source endpoints followed by the two source faces.
+    pub fn across(&self, first: &[usize], last: &[usize]) -> Option<[usize; 4]> {
+        let &[p, _, _, q] = first else { return None };
+        let &[_, r, s, _] = last else { return None };
+        let i = *self.rim.get(&(q, p))?;
+        let j = *self.rim.get(&(r, s))?;
+        let &(a, b) = self.shared.get(&(i, j))?;
+        Some([a, b, i, j])
+    }
+}
