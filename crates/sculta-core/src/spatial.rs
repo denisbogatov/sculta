@@ -8461,6 +8461,165 @@ pub fn check_bound_scale(
     )
 }
 
+/// Dissolve a shared seam on the boundary of a two-cell rectangular grid.
+/// All input edges must join consecutive samples on one coordinate axis.
+/// This is a stricter domain than PolyMesh::planar_quad_join.
+pub fn two_cell_join(
+    mesh: &crate::mesh::PolyMesh,
+    faces: [usize; 2],
+    limit: f64,
+) -> Result<crate::boundary::QuadJoin, String> {
+    use std::collections::BTreeSet;
+    if mesh.faces.len() != 10 || mesh.verts.len() != 12 || mesh.verts.iter().any(|v| !v.is_finite())
+    {
+        return Err("expected two rectangular cells".into());
+    }
+    let grid: [Vec<_>; 3] = std::array::from_fn(|i| {
+        let mut column: Vec<_> = mesh.verts.iter().map(|p| p.to_array()[i]).collect();
+        column.sort_by(f64::total_cmp);
+        column.dedup();
+        column
+    });
+    let mut counts = grid.each_ref().map(Vec::len);
+    counts.sort_unstable();
+    let mut keys = BTreeSet::new();
+    if counts != [2, 2, 3] {
+        return Err("unexpected grid dimensions".into());
+    }
+    let mut coords = Vec::<[usize; 3]>::new();
+    for p in &mesh.verts {
+        let mut cell = [0; 3];
+        for i in 0..3 {
+            cell[i] = grid[i]
+                .iter()
+                .position(|&x| x == p.to_array()[i])
+                .ok_or("missing coordinate")?;
+        }
+        if !keys.insert(cell) {
+            return Err("duplicate grid vertex".into());
+        }
+        coords.push(cell);
+    }
+    let mut panels = BTreeSet::new();
+    let exterior = |ids: &[usize]| {
+        (0..3).any(|axis| {
+            let x = coords[ids[0]][axis];
+            (x == 0 || x + 1 == grid[axis].len()) && ids.iter().all(|&id| coords[id][axis] == x)
+        })
+    };
+    for face in &mesh.faces {
+        let ids = &face.verts;
+        let mut key = ids.to_vec();
+        key.sort_unstable();
+        key.dedup();
+        if ids.len() != 4 || key.len() != 4 || key[3] >= 12 || !panels.insert(key) || !exterior(ids)
+        {
+            return Err("invalid exterior grid panel".into());
+        }
+        for j in 0..4 {
+            let (a, b) = (coords[ids[j]], coords[ids[(j + 1) % 4]]);
+            if (0..3).map(|k| a[k].abs_diff(b[k])).sum::<usize>() != 1 {
+                return Err("grid edge skips a station".into());
+            }
+        }
+    }
+    let plan = mesh.planar_quad_join(faces, limit)?;
+    if !exterior(&plan.vertices) {
+        return Err("join crosses a grid corner".into());
+    }
+    Ok(plan)
+}
+
+/// Select the native diagonal through a single reflex corner (no limit)
+/// or across an acute fold above the supplied limit in radians.
+/// Coordinates are in metres. Only the latter returns an angle.
+///
+/// ```
+/// use sculta_core::spatial::connect_quad;
+/// let q=[[0.,0.,0.],[2.,0.,0.],[0.5,0.5,0.],[0.,2.,0.]];
+/// let (children,angle)=connect_quad(q,None).unwrap();
+/// assert!(children.iter().all(|t|t.contains(&2)) && angle.is_none());
+/// assert!(connect_quad(q,Some(0.1)).is_err());
+/// ```
+pub fn connect_quad(
+    q: [[f64; 3]; 4],
+    limit: Option<f64>,
+) -> Result<([[usize; 3]; 2], Option<f64>), String> {
+    use crate::boundary::{CornerTriangulator, PolygonFrame, quad_fold};
+    let pair = CornerTriangulator::default()
+        .triangles(&q)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| "missing quad split")?;
+    let (diagonal, angle) = quad_fold(&q, pair)?;
+    if let Some(minimum) = limit {
+        if !(minimum > 0. && angle > minimum && angle < std::f64::consts::FRAC_PI_2) {
+            return Err("expected an acute fold above the requested limit".into());
+        }
+        return Ok((pair, Some(angle)));
+    }
+    let n = quad_direction(q, 1e-12)?;
+    let v = q.map(Vec3::from_array);
+    if v.iter().any(|&p| (p - v[0]).dot(n).abs() > 1e-6) {
+        return Err("expected a planar reflex quad".into());
+    }
+    let turns = [0, 1, 2, 3].map(|i| (v[i] - v[(i + 3) % 4]).cross(v[(i + 1) % 4] - v[i]).dot(n));
+    if turns.iter().filter(|&&a| a > 0.).count() != 3 || !diagonal.iter().any(|&i| turns[i] < 0.) {
+        return Err("expected a diagonal through the only reflex vertex".into());
+    }
+    for tri in pair {
+        let points = tri.map(|i| q[i]);
+        let mut frame = PolygonFrame::measure(&points, true, 1e-14)?;
+        frame.normal = n;
+        if frame.minimum_turn(&points, 0.00025) <= 0.02 {
+            return Err("poor triangle at reflex corner".into());
+        }
+    }
+    Ok((pair, None))
+}
+
+/// Check the two directed triangles of every ordered quad against its
+/// source direction, allowing a different coordinate precision after packing.
+pub fn flat_quad_samples(
+    source: &[[[f64; 3]; 4]],
+    stored: &[[[f64; 3]; 4]],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> Result<(Vec<usize>, Vec<[f64; 3]>, Vec<[f64; 3]>), String> {
+    use crate::boundary::{quad_split_sides, triangle_owners};
+    if source.is_empty()
+        || source.len() != stored.len()
+        || !tolerance.is_finite()
+        || !(0.0..1.0).contains(&tolerance)
+    {
+        return Err("invalid panel comparison".into());
+    }
+    let owners = triangle_owners(&vec![4; source.len()], source.len() * 4, triangles)?;
+    let mut before = Vec::with_capacity(source.len());
+    let mut after = Vec::with_capacity(triangles.len());
+    for (i, pair) in triangles.chunks_exact(2).enumerate() {
+        if owners[2 * i..2 * i + 2] != [i, i] {
+            return Err("unexpected triangle order".into());
+        }
+        let corners = pair
+            .iter()
+            .flatten()
+            .map(|&j| j as usize % 4)
+            .collect::<Vec<_>>();
+        quad_split_sides(&corners)?;
+        let n = ring_unit(&source[i])?.to_array();
+        before.push(n);
+        for tri in pair {
+            let m = ring_unit(&tri.map(|j| stored[i][j as usize % 4]))?.to_array();
+            if n.into_iter().zip(m).any(|(x, y)| (x - y).abs() > tolerance) {
+                return Err("panel direction changed after triangulation".into());
+            }
+            after.push(m);
+        }
+    }
+    Ok((owners, before, after))
+}
+
 /// Orthogonal rulers from the unbounded line of an edge to four strip corners.
 /// The simple strip has no projected-sector exceptions.
 ///
