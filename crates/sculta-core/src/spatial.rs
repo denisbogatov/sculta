@@ -4641,6 +4641,190 @@ impl CrossBands {
     }
 }
 
+/// Source labels and local polygon indices of a patch. Faces retain request
+/// order, vertex labels are sorted. No welding or corner rotation.
+pub struct FacePatch {
+    pub ids: Vec<usize>,
+    pub vertices: Vec<usize>,
+    pub faces: Vec<Vec<usize>>,
+}
+
+/// Cancel opposite half edges with multiplicity. Return the remaining
+/// directions in order of first appearance, with their excess count.
+pub fn patch_boundary(rows: &[Vec<usize>]) -> Vec<(usize, usize, usize)> {
+    let mut counts =
+        crate::mesh::EdgeAdjacency::from_loops(rows.iter().map(Vec::as_slice)).directed_counts;
+    let mut edges = Vec::new();
+    for (a, b) in rows.iter().flat_map(|q| crate::boundary::sides(q)) {
+        if let Some(n) = counts.remove(&(a, b)) {
+            let m = counts.remove(&(b, a)).unwrap_or(0);
+            if n > m {
+                edges.push((a, b, n - m))
+            }
+            if m > n {
+                counts.insert((b, a), m - n);
+            }
+        }
+    }
+    edges
+}
+
+impl FacePatch {
+    pub fn read(mesh: &PolyMesh, ids: &[usize]) -> Result<Self, String> {
+        use std::collections::BTreeSet;
+        if ids.is_empty() || ids.iter().copied().collect::<BTreeSet<_>>().len() != ids.len() {
+            return Err("Expected distinct source faces".into());
+        }
+        let mut labels = BTreeSet::new();
+        for &i in ids {
+            let row = &mesh.faces.get(i).ok_or("Unknown face")?.verts;
+            if row.len() < 3 || row.iter().any(|&v| v >= mesh.verts.len()) {
+                return Err("Invalid patch polygon".into());
+            }
+            labels.extend(row.iter().copied());
+        }
+        let vertices = labels.into_iter().collect::<Vec<_>>();
+        let faces = ids
+            .iter()
+            .map(|&i| {
+                mesh.faces[i]
+                    .verts
+                    .iter()
+                    .map(|v| vertices.binary_search(v).unwrap())
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            ids: ids.to_vec(),
+            vertices,
+            faces,
+        })
+    }
+
+    /// Select the closest face centroid and expand by shared edges inside
+    /// the optional mask. Ties prefer the lowest original face index.
+    ///
+    /// ```
+    /// use sculta_core::{spatial::{FacePatch,patch_boundary},primitives::make_box};
+    /// let mesh=make_box(1.,2.,3.,0);
+    /// let patch=FacePatch::around(&mesh,mesh.face_centroid(0),None,1).unwrap();
+    /// assert_eq!(patch.ids.len(),5);
+    /// assert_eq!(patch_boundary(&patch.faces).len(),4);
+    /// let result=FacePatch::replace(&mesh,&patch.ids,&[],&patch.faces).unwrap();
+    /// assert_eq!(result.retained.len(),1);
+    /// let mut bad=patch.faces.clone();
+    /// bad[0].reverse();
+    /// assert!(FacePatch::replace(&mesh,&patch.ids,&[],&bad).is_err());
+    /// ```
+    pub fn around(
+        mesh: &PolyMesh,
+        at: Vec3,
+        scope: Option<&[usize]>,
+        rings: usize,
+    ) -> Result<Self, String> {
+        use std::collections::BTreeSet;
+        let allowed: BTreeSet<_> = match scope {
+            Some(ids) => ids.iter().copied().collect(),
+            None => (0..mesh.faces.len()).collect(),
+        };
+        let mut centers = Vec::with_capacity(allowed.len());
+        for &i in &allowed {
+            let f = mesh.faces.get(i).ok_or("Invalid face mask")?;
+            if f.verts.len() < 3 || f.verts.iter().any(|&v| v >= mesh.verts.len()) {
+                return Err("Invalid face".into());
+            }
+            centers.push(mesh.face_centroid(i));
+        }
+        let id = nearest_points(&[at], &centers)?[0].0;
+        let mut selected = BTreeSet::from([*allowed.iter().nth(id).unwrap()]);
+        if rings > 0 {
+            let adj = mesh.build_adjacency();
+            for _ in 0..rings {
+                let mut next = BTreeSet::new();
+                for pair in adj.edge_faces.values() {
+                    if pair.iter().any(|j| selected.contains(j)) {
+                        next.extend(
+                            pair.iter()
+                                .copied()
+                                .filter(|j| allowed.contains(j) && !selected.contains(j)),
+                        );
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                selected.extend(next);
+            }
+        }
+        Self::read(mesh, &selected.into_iter().collect::<Vec<_>>())
+    }
+
+    /// Replace selected polygons using patch-local indices followed by new
+    /// points. Validate the directed seam and connectivity to the retained
+    /// mesh. The caller still needs to check solid validity and channels.
+    pub fn replace(
+        mesh: &PolyMesh,
+        ids: &[usize],
+        extra: &[[f64; 3]],
+        rows: &[Vec<usize>],
+    ) -> Result<PatchReplay, String> {
+        use std::collections::BTreeSet;
+        let src = Self::read(mesh, ids)?;
+        let mut seam = patch_boundary(&src.faces);
+        let mut dst = patch_boundary(rows);
+        seam.sort_unstable();
+        dst.sort_unstable();
+        if seam.is_empty() || seam != dst {
+            return Err("Replacement must match every directed boundary edge".into());
+        }
+        let mut points = mesh.verts.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+        if extra.iter().flatten().any(|x| !x.is_finite()) {
+            return Err("Invalid patch coordinate".into());
+        }
+        points.extend_from_slice(extra);
+        let mut map = src.vertices;
+        map.extend(mesh.verts.len()..points.len());
+        let removed = ids.iter().copied().collect::<BTreeSet<_>>();
+        let retained = (0..mesh.faces.len())
+            .filter(|i| !removed.contains(i))
+            .collect::<Vec<_>>();
+        if retained.is_empty() {
+            return Err("Local replacement must preserve surrounding faces".into());
+        }
+        let mut faces = retained
+            .iter()
+            .map(|&i| mesh.faces[i].verts.to_vec())
+            .collect::<Vec<_>>();
+        let mut seen = faces.iter().flatten().copied().collect::<BTreeSet<_>>();
+        for row in rows {
+            patch_key(row, &map)?;
+            faces.push(row.iter().map(|&i| map[i]).collect());
+        }
+        let mut remaining = faces[retained.len()..].iter().collect::<Vec<_>>();
+        while !remaining.is_empty() {
+            let n = remaining.len();
+            remaining.retain(|q| {
+                if !q.iter().any(|i| seen.contains(i)) {
+                    return true;
+                }
+                seen.extend(q.iter().copied());
+                false
+            });
+            if remaining.len() == n {
+                return Err("Disconnected replacement".into());
+            }
+        }
+        if (mesh.verts.len()..points.len()).any(|i| !seen.contains(&i)) {
+            return Err("Unused patch point".into());
+        }
+        Ok(PatchReplay {
+            points,
+            faces,
+            retained,
+        })
+    }
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
