@@ -7229,7 +7229,7 @@ impl BevelRuns {
         let mut widths = vec![n; self.edges];
         for (&v, &d) in &self.degrees {
             if let Some(&terminal) = self.terminals.get(&v) {
-                widths.push(if terminal == 4 { n } else { 1 })
+                widths.push(terminal_face_count(terminal, n))
             } else if d >= 3 {
                 widths.push(size(d)?)
             }
@@ -7800,15 +7800,7 @@ impl<'a> TrimFan<'a> {
                 .ok_or("Missing bevel spoke")?
                 .1
                 - self.origin;
-            let d = p - self.origin;
-            let len = ray.len_sq();
-            if !len.is_finite() || len <= 1e-24 {
-                return Err("Degenerate bevel spoke".into());
-            }
-            let t = d.dot(ray) / len;
-            if !(t > 0. && t < 1. && (d - ray * t).len() <= 2e-6) {
-                return Err("Bevel moved a support off the intermediate spoke".into());
-            }
+            check_spoke(ray, p - self.origin)?;
         }
         Ok(())
     }
@@ -7882,6 +7874,275 @@ impl<'a> TrimFan<'a> {
         }
         Ok((p, result))
     }
+}
+
+/// Number of retained cap faces for an isolated strip endpoint.
+/// Standard profiles use a triangle fan at valence four and one polygon
+/// above that. Blender Authors, GPL-2.0-or-later, fbe6228777e7
+/// bmesh_bevel.cc build_boundary_terminal_edge and bevel_build_trifan.
+/// Custom curves with an in-plane support are not handled here.
+pub fn terminal_face_count(valence: usize, segments: usize) -> usize {
+    if valence == 4 {
+        segments
+    } else if valence > 4 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Confirm directed strip incidence and recover the original faces bordering
+/// the terminal cuts. The lookup is in reverse child boundary order.
+///
+/// ```
+/// use sculta_core::spatial::terminal_border;
+/// let grid=&[&[7,8,9][..],&[7,9,6][..]];
+/// let owner=|edge|match edge{(6,7)=>Some(2),(7,8)=>Some(3),_=>None};
+/// let (roots,faces)=terminal_border(4,&[6,9,8],grid,owner).unwrap();
+/// assert_eq!((roots,faces),(vec![7],vec![2,3]));
+/// assert!(terminal_border(4,&[8,9,6],grid,owner).is_err());
+/// ```
+pub fn terminal_border(
+    valence: usize,
+    rail: &[usize],
+    grid: &[&[usize]],
+    owner: impl Fn((usize, usize)) -> Option<usize>,
+) -> Result<(Vec<usize>, Vec<usize>), String> {
+    use std::collections::BTreeSet;
+    if rail.len() < 2
+        || grid.is_empty()
+        || grid.len() != terminal_face_count(valence, rail.len() - 1)
+    {
+        return Err("Missing terminal faces".into());
+    }
+    let first = grid[0];
+    let roots = if valence == 4 {
+        let &root = first.first().ok_or("Missing terminal root")?;
+        if grid
+            .iter()
+            .zip(rail.windows(2).rev())
+            .any(|(&face, q)| face != [root, q[1], q[0]])
+        {
+            return Err("Terminal fan does not reverse the strip".into());
+        }
+        vec![root]
+    } else {
+        if first.len().checked_sub(rail.len()) != Some(valence - 3)
+            || !first.iter().take(rail.len()).eq(rail.iter().rev())
+        {
+            return Err("Terminal polygon does not reverse the strip".into());
+        }
+        first[rail.len()..].to_vec()
+    };
+    if rail.iter().chain(&roots).collect::<BTreeSet<_>>().len() != rail.len() + roots.len() {
+        return Err("Repeated terminal point".into());
+    }
+    let mut border = vec![rail[0]];
+    border.extend_from_slice(&roots);
+    border.push(rail[rail.len() - 1]);
+    let owners = border
+        .windows(2)
+        .map(|p| owner((p[0], p[1])).ok_or("Missing terminal support"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if owners.iter().collect::<BTreeSet<_>>().len() != owners.len() {
+        return Err("Repeated terminal support".into());
+    }
+    Ok((roots, owners))
+}
+
+/// Blender Authors, GPL-2.0-or-later, fbe6228777e7 build_boundary_terminal_edge.
+/// Keep solver and verification on the same inward profile scale.
+pub fn terminal_slide(distance: f64, profile: f64) -> LegSlide {
+    LegSlide::Absolute(if profile < 0.25 {
+        distance * 2.0_f64.sqrt()
+    } else {
+        distance
+    })
+}
+
+pub fn check_spoke(ray: Vec3, d: Vec3) -> Result<(), String> {
+    let len = ray.len_sq();
+    if !len.is_finite() || len <= 1e-24 {
+        return Err("Degenerate bevel spoke".into());
+    }
+    let t = d.dot(ray) / len;
+    if !(t > 0. && t < 1. && (d - ray * t).len() <= 2e-6) {
+        return Err("Bevel moved a support off the intermediate spoke".into());
+    }
+    Ok(())
+}
+/// Validate cut locations on a terminal patch against the same leg slide
+/// used to construct it. Face and point IDs are local to the supplied meshes.
+pub struct TerminalPatch<'a> {
+    pub center: usize,
+    pub neighbor: usize,
+    pub sides: [usize; 2],
+    pub source: &'a [(usize, Vec<(usize, Vec3)>)],
+    pub child: &'a [(usize, Vec3)],
+}
+impl TerminalPatch<'_> {
+    pub fn verify(
+        &self,
+        roots: &[usize],
+        owners: &[usize],
+        slide: LegSlide,
+        profile: f64,
+    ) -> Result<(), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut points = BTreeMap::new();
+        let mut before = None;
+        let mut faces = BTreeMap::new();
+        for (i, q) in self.source {
+            let n = q.len();
+            if n < 3 || faces.insert(*i, q).is_some() {
+                return Err("Invalid terminal source".into());
+            }
+            let k = q
+                .iter()
+                .position(|p| p.0 == self.center)
+                .ok_or("Missing terminal point")?;
+            for &(id, p) in q {
+                if !p.is_finite()
+                    || points
+                        .insert(id, p)
+                        .is_some_and(|x: Vec3| x.to_array() != p.to_array())
+                {
+                    return Err("Invalid terminal point".into());
+                }
+            }
+            if self.sides.contains(i)
+                && q[(k + n - 1) % n].0 == self.neighbor
+                && before.replace(q[(k + 1) % n].1).is_some()
+            {
+                return Err("Ambiguous terminal direction".into());
+            }
+        }
+        if roots.is_empty()
+            || owners.len() != roots.len() + 1
+            || self.source.len() != owners.len() + 2
+            || !owners
+                .iter()
+                .chain(&self.sides)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .eq(faces.keys())
+        {
+            return Err("Unbound terminal supports".into());
+        }
+        let origin = points[&self.center];
+        let distance = match slide {
+            LegSlide::Percent(_) => {
+                slide.distance((before.ok_or("Missing terminal direction")? - origin).len())?
+            }
+            LegSlide::Absolute(d) => d,
+        };
+        let step = terminal_slide(distance, profile);
+        let child: BTreeMap<_, _> = self.child.iter().copied().collect();
+        if child.len() != self.child.len() {
+            return Err("Ambiguous terminal locations".into());
+        }
+        for (root, pair) in roots.iter().zip(owners.windows(2)) {
+            let first = faces[&pair[0]];
+            let second = faces[&pair[1]];
+            let mut shared = first
+                .iter()
+                .filter(|p| p.0 != self.center && second.iter().any(|q| q.0 == p.0));
+            let opposite = shared.next().ok_or("Missing opposite leg")?.1;
+            if shared.next().is_some() {
+                return Err("Ambiguous opposite leg".into());
+            }
+            let expected = step.along(opposite - origin)?;
+            let actual = *child.get(root).ok_or("Missing terminal location")? - origin;
+            if !actual.is_finite() || (expected - actual).len() > 2e-6 {
+                return Err("Terminal root does not match the opposite leg".into());
+            }
+        }
+        Ok(())
+    }
+}
+/// Check the four exterior corners in the strip's directed order.
+/// Only a previously projected sector intersection may miss an offset.
+pub fn verify_rail_offset(
+    [a, b]: [Vec3; 2],
+    outer: [Vec3; 4],
+    width: f64,
+    ids: [usize; 4],
+    projected: [Option<usize>; 2],
+) -> Result<(), String> {
+    let ray = b - a;
+    let len = ray.len();
+    if !len.is_finite() || len <= 1e-12 || !width.is_finite() || width <= 0. {
+        return Err("Unresolvable profile offset".into());
+    }
+    let axis = ray / len;
+    for (i, p) in outer.into_iter().enumerate() {
+        let distance = (p - a).cross(axis).len();
+        if !distance.is_finite()
+            || ((distance - width).abs() > 2e-6 && projected[i % 2] != Some(ids[i]))
+        {
+            return Err("Profile offset mismatch".into());
+        }
+    }
+    Ok(())
+}
+
+/// Produce a disposable triangle mesh for bevel overlap checks without
+/// replacing editable face loops. Generated corner patches can span more
+/// than one support plane. Untouched surfaces still require a planar fan.
+pub fn bevel_validation_mesh(
+    mesh: &PolyMesh,
+    first: usize,
+    linear: bool,
+    warped_strips: bool,
+) -> Result<PolyMesh, String> {
+    if first > mesh.faces.len() {
+        return Err("Invalid bevel boundary".into());
+    }
+    let mut check = PolyMesh::new();
+    check.verts.clone_from(&mesh.verts);
+    for (id, face) in mesh.faces.iter().enumerate() {
+        let ring = &face.verts;
+        if ring.len() < 3
+            || ring
+                .iter()
+                .any(|&v| !mesh.verts.get(v).is_some_and(|p| p.is_finite()))
+        {
+            return Err("Invalid bevel face".into());
+        }
+        let flexible =
+            id >= first && (warped_strips || (ring.len() > 4 && face.has_tag("bevel_corner")));
+        let normal = mesh.face_normal(id);
+        let begin = check.faces.len();
+        if linear && !flexible {
+            // Straight profiles can introduce collinear boundary runs.
+            let c = check.add_vert(
+                ring.iter().fold(Vec3::ZERO, |a, &v| a + mesh.verts[v]) / ring.len() as f64,
+            );
+            for (i, &v) in ring.iter().enumerate() {
+                check.add_face(
+                    smallvec::smallvec![c, v, ring[(i + 1) % ring.len()]],
+                    1,
+                    None,
+                );
+            }
+        } else {
+            let tris = mesh.triangulate_face(id);
+            if tris.len() != ring.len() - 2 {
+                return Err("Incomplete bevel cap triangulation".into());
+            }
+            for tri in tris {
+                check.add_face(smallvec::SmallVec::<[usize; 4]>::from_slice(&tri), 1, None);
+            }
+        }
+        let min_dot = if flexible { 1e-6 } else { 1. - 1e-7 };
+        for i in begin..check.faces.len() {
+            let dot = check.face_normal(i).dot(normal);
+            if !dot.is_finite() || dot < min_dot {
+                return Err("Folded bevel cap".into());
+            }
+        }
+    }
+    Ok(check)
 }
 
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {

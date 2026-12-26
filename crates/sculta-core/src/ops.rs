@@ -4630,8 +4630,7 @@ fn bevel_general_polyhedron(
                 } else {
                     width * scale.ratio(vi, w_sel)
                 };
-                let factor = if shape < 0.25 { 2.0_f64.sqrt() } else { 1.0 };
-                let slide = LegSlide::Absolute(distance * factor);
+                let slide = crate::spatial::terminal_slide(distance, f64::from(shape));
                 let mut cuts = Vec::with_capacity(d - 3);
                 let mut prev = vr;
                 for k in 2..d - 1 {
@@ -4935,7 +4934,7 @@ fn bevel_general_polyhedron(
             .len()
             .saturating_add(selected_edges.len().saturating_mul(segments))
             .saturating_add(
-                terminal_cuts.values().map(|cuts| if cuts.len() == 1 { segments } else { 1 }).sum(),
+                terminal_cuts.values().map(|cuts| crate::spatial::terminal_face_count(cuts.len() + 3, segments)).sum(),
             )
             .saturating_add(patches.saturating_mul(match scale.profile {
                 Some(0.) => segments % 2,
@@ -5199,9 +5198,10 @@ fn bevel_general_polyhedron(
                 out.verts[rail[k]] = origin + a * (1. - x) + b * (1. - y);
             }
             if let Some(cuts) = terminal_cuts.get(&v) {
-                if let [root] = cuts.as_slice() {
+                if crate::spatial::terminal_face_count(cuts.len() + 3, segments) > 1 {
+                    let root = cuts[0];
                     for pair in rail.windows(2) {
-                        let tri = smallvec![*root, pair[0], pair[1]];
+                        let tri = smallvec![root, pair[0], pair[1]];
                         let fi = out.add_face(tri, op_id, Some("bevel_corner"));
                         out.faces[fi].mat_id = mat;
                     }
