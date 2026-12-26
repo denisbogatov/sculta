@@ -6969,6 +6969,170 @@ pub fn retiled_corners<const N: usize>(
     Ok(Some(mapped.iter().flatten().map(|v| donors[v]).collect()))
 }
 
+/// Keep component order and local face numbers when a sequence of
+/// contiguous face groups is resized. Refuse selection loss or accidental
+/// reassignment to a neighboring group. Prefix faces are unchanged.
+///
+/// ```
+/// use sculta_core::spatial::resized_face_selection;
+/// assert_eq!(resized_face_selection(4,[8,9],&[2,2],&[3,2],&[2,4,5]).unwrap(),[2,4,5]);
+/// assert_eq!(resized_face_selection(4,[8,9],&[2,2],&[3,2],&[7,6]).unwrap(),[8,7]);
+/// assert!(resized_face_selection(4,[9,8],&[3,2],&[2,2],&[6]).is_err());
+/// ```
+pub fn resized_face_selection(
+    prefix: usize,
+    totals: [usize; 2],
+    old: &[usize],
+    new: &[usize],
+    selected: &[usize],
+) -> Result<Vec<usize>, String> {
+    let mut groups = Vec::new();
+    let mut a = prefix;
+    let mut b = prefix;
+    for (&n, &m) in old.iter().zip(new) {
+        groups.push((a, b, m));
+        a = a.checked_add(n).ok_or("Face count overflow")?;
+        b = b.checked_add(m).ok_or("Face count overflow")?;
+    }
+    if old.len() != new.len() || totals != [a, b] {
+        return Err("Unexpected face group layout".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    selected
+        .iter()
+        .map(|&i| {
+            if i >= a || !seen.insert(i) {
+                return Err("Invalid face selection".into());
+            }
+            if i < prefix {
+                return Ok(i);
+            }
+            let (start, out, count) = groups[groups.partition_point(|g| g.0 <= i) - 1];
+            if i - start >= count {
+                return Err("Resizing would remove a selected face".into());
+            }
+            Ok(out + (i - start))
+        })
+        .collect()
+}
+
+/// Selection on an ordered set of equal-width strips.
+pub fn resized_strip_selection(
+    prefix: usize,
+    totals: [usize; 2],
+    runs: usize,
+    selected: &[usize],
+) -> Result<Vec<usize>, String> {
+    if runs == 0
+        || runs > 1_000_000
+        || totals
+            .iter()
+            .any(|&n| n <= prefix || (n - prefix) % runs != 0)
+    {
+        return Err("Invalid strip dimensions".into());
+    }
+    let [old, new] = totals.map(|n| vec![(n - prefix) / runs; runs]);
+    resized_face_selection(prefix, totals, &old, &new, selected)
+}
+
+/// Validate ordered quad runs appended after the retained faces. Both
+/// rails must remain attached to the same terminal faces, in order.
+pub fn revised_strip_caps(
+    source: &[Vec3],
+    target: &[Vec3],
+    before: &[&[usize]],
+    after: &[&[usize]],
+    points: &[(usize, usize)],
+    faces: &[(usize, usize)],
+    totals: [usize; 2],
+    runs: usize,
+) -> Result<Vec<usize>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let prefix = before
+        .len()
+        .checked_sub(totals[0])
+        .ok_or("Missing strip faces")?;
+    if after.len().checked_sub(totals[1]) != Some(prefix)
+        || prefix < 4
+        || runs == 0
+        || [before, after].iter().any(|rows| {
+            rows.len() <= prefix
+                || (rows.len() - prefix) % runs != 0
+                || rows.iter().any(|q| q.len() < 3)
+        })
+    {
+        return Err("Invalid strip dimensions".into());
+    }
+    if source.len() as i128 - target.len() as i128
+        != 2 * (before.len() as i128 - after.len() as i128)
+        || before.iter().any(|q| q.iter().any(|&v| v >= source.len()))
+        || after.iter().any(|q| q.iter().any(|&v| v >= target.len()))
+    {
+        return Err("Invalid strip positions".into());
+    }
+    let caps = (0..prefix)
+        .filter(|&j| before[j].len() != after[j].len())
+        .collect::<BTreeSet<_>>();
+    let point_map = points.iter().copied().collect::<BTreeMap<_, _>>();
+    let face_map = faces.iter().copied().collect::<BTreeMap<_, _>>();
+    if caps.is_empty()
+        || face_map.len() != faces.len()
+        || faces.len() != prefix - caps.len()
+        || points.len() != point_map.len()
+    {
+        return Err("Invalid retained strip labels".into());
+    }
+    for j in (0..prefix).filter(|j| !caps.contains(j)) {
+        if face_map.get(&j) != Some(&j)
+            || after[j].iter().any(|v| {
+                !target[*v].is_finite()
+                    || point_map.get(v).and_then(|&id| source.get(id)) != Some(&target[*v])
+            })
+        {
+            return Err("Strip revision changed unrelated faces or points".into());
+        }
+    }
+    let supports = |rows: &[&[usize]]| -> Result<Vec<usize>, String> {
+        let count = (rows.len() - prefix) / runs;
+        let mut ends = Vec::new();
+        for chain in rows[prefix..].chunks_exact(count) {
+            if chain.iter().any(|q| q.len() != 4)
+                || chain
+                    .windows(2)
+                    .any(|p| p[0][1] != p[1][0] || p[0][2] != p[1][3])
+            {
+                return Err("Unexpected bevel strip order".into());
+            }
+            for (a, b) in [(0, 1), (3, 2)] {
+                let rail = std::iter::once(chain[0][a])
+                    .chain(chain.iter().map(|q| q[b]))
+                    .collect::<BTreeSet<_>>();
+                let mut donors = caps
+                    .iter()
+                    .copied()
+                    .filter(|&j| rail.iter().all(|v| rows[j].contains(v)));
+                let id = donors.next().ok_or("Missing strip support")?;
+                if rail.len() != count + 1 || donors.next().is_some() {
+                    return Err("Ambiguous strip support".into());
+                }
+                ends.push(id);
+            }
+        }
+        Ok(ends)
+    };
+    let ends = supports(before)?;
+    let delta = (after.len() as i128 - before.len() as i128) / runs as i128;
+    if ends != supports(after)?
+        || caps.iter().any(|&j| {
+            after[j].len() as i128 - before[j].len() as i128
+                != delta * ends.iter().filter(|&&id| id == j).count() as i128
+        })
+    {
+        return Err("Bevel revision changed terminal supports".into());
+    }
+    Ok(caps.into_iter().collect())
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
