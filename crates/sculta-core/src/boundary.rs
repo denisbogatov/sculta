@@ -81,6 +81,164 @@ pub(crate) fn sides(row: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ 
     row.iter().copied().zip(row.iter().copied().cycle().skip(1))
 }
 
+/// A diagnostic sample of an indexed open edge, in face traversal order.
+pub struct BoundarySample {
+    pub endpoints: [usize; 2],
+    pub length: f64,
+    pub midpoint: [f64; 3],
+    pub covered: bool,
+}
+
+/// Results are read-only. Complete geometric coverage does not weld edges.
+pub struct BoundaryCoverage {
+    pub length: f64,
+    pub samples: Option<Vec<BoundarySample>>,
+}
+
+/// Measure coverage by oppositely directed, collinear boundary intervals.
+/// Longer edges can be covered by multiple shorter segments. Above the
+/// supplied limit, report total length without the quadratic pairing pass.
+///
+/// ```
+/// use sculta_core::boundary::boundary_coverage;
+/// let p=[[0.,0.,0.],[2.,0.,0.],[0.,1.,0.],[2.,0.,0.],[1.,0.,0.],[0.,0.,0.],[0.,-1.,0.]];
+/// let f:&[&[usize]]=&[&[0,1,2],&[3,4,5,6]];
+/// let c=boundary_coverage(&p,f,1e-6,64).unwrap();
+/// assert_eq!(c.samples.unwrap().iter().filter(|s|s.covered).count(),3);
+/// ```
+pub fn boundary_coverage(
+    points: &[[f64; 3]],
+    faces: &[&[usize]],
+    tolerance: f64,
+    limit: usize,
+) -> Result<BoundaryCoverage, String> {
+    use crate::math::Vec3;
+    if tolerance < 0.
+        || !tolerance.is_finite()
+        || faces
+            .iter()
+            .any(|f| f.len() < 3 || f.iter().any(|&i| i >= points.len()))
+    {
+        return Err("invalid boundary samples".into());
+    }
+    let adjacency = crate::mesh::EdgeAdjacency::from_loops(faces.iter().copied());
+    let mut length = 0.;
+    let count = adjacency
+        .edge_faces
+        .values()
+        .filter(|f| f.len() == 1)
+        .count();
+    let mut spans = Vec::with_capacity(if count > limit { 0 } else { count });
+    for &face in faces {
+        for (u, v) in sides(face) {
+            if u == v {
+                return Err("collapsed edge".into());
+            }
+            if adjacency.edge_faces[&crate::mesh::edge_key(u, v)].len() != 1 {
+                continue;
+            }
+            let p = Vec3::from_array(points[u]);
+            let q = Vec3::from_array(points[v]);
+            let span = q - p;
+            let size = span.len();
+            length += size;
+            if !length.is_finite() {
+                return Err("nonfinite boundary length".into());
+            }
+            if count <= limit {
+                spans.push(([u, v], p, q, span / size.max(1e-15), size));
+            }
+        }
+    }
+    if count > limit {
+        return Ok(BoundaryCoverage {
+            length,
+            samples: None,
+        });
+    }
+    let mut samples = Vec::with_capacity(count);
+    let mut intervals = Vec::new();
+    for &(endpoints, p, _, axis, size) in &spans {
+        intervals.clear();
+        for &(_, start, end, other, _) in &spans {
+            if other.dot(axis) >= -0.99999 {
+                continue;
+            }
+            let a = start - p;
+            let b = end - p;
+            let hi = a.dot(axis);
+            let lo = b.dot(axis);
+            if (a - axis * hi).len() <= tolerance && (b - axis * lo).len() <= tolerance {
+                intervals.push((lo, hi));
+            }
+        }
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut stop = 0f64;
+        for &(lo, hi) in &intervals {
+            if lo > stop + tolerance {
+                break;
+            }
+            stop = stop.max(hi);
+        }
+        samples.push(BoundarySample {
+            endpoints,
+            length: size,
+            midpoint: (p + axis * size / 2.).to_array(),
+            covered: size > tolerance && stop >= size - tolerance,
+        });
+    }
+    Ok(BoundaryCoverage {
+        length,
+        samples: Some(samples),
+    })
+}
+
+/// Validate an indexed solid for replay. This checks local polygons,
+/// edge incidence, connected fans and net volume, not self-intersections.
+pub fn check_solid(mesh: &crate::mesh::PolyMesh, minimum_area_vector: f64) -> Result<(), String> {
+    let points = &mesh.verts;
+    if points.is_empty()
+        || mesh.faces.is_empty()
+        || points.iter().any(|v| !v.is_finite())
+        || !minimum_area_vector.is_finite()
+        || minimum_area_vector <= 0.
+    {
+        return Err("Invalid solid geometry".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for face in &mesh.faces {
+        seen.clear();
+        let row = &face.verts;
+        if row.len() < 3 || row.iter().any(|&v| v >= points.len() || !seen.insert(v)) {
+            return Err("Collapsed polygon".into());
+        }
+        let area = crate::math::Vec3::from_array(polygon_vector(
+            row.iter().map(|&i| points[i].to_array()),
+            true,
+        ))
+        .len();
+        if !area.is_finite() || area < minimum_area_vector {
+            return Err("Zero-area polygon".into());
+        }
+    }
+    let report = mesh.build_adjacency().surface_report()?;
+    for (name, total) in [
+        ("boundary edges", report.boundary_edges),
+        ("overused edges", report.overused_edges),
+        ("inconsistent edges", report.inconsistent_edges),
+        ("disconnected fans", report.disconnected_fans.len()),
+    ] {
+        if total != 0 {
+            return Err(format!("{name}: {total}"));
+        }
+    }
+    let volume = mesh.signed_volume();
+    if !volume.is_finite() || volume <= 0. {
+        return Err("Inverted or flat solid".into());
+    }
+    Ok(())
+}
+
 /// Index parent corners for diagonal splits without relying on planarity.
 /// This subset relation differs from an exact directed face match: one
 /// polygon may donate to several children.
