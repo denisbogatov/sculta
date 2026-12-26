@@ -4825,6 +4825,169 @@ impl FacePatch {
     }
 }
 
+impl FacePatch {
+    /// Validate a caller-supplied partition of planar caps in source indices.
+    /// All corners must be pinned on the surrounding surface. Child triangles
+    /// and quads are returned in patch-local indices for Self::replace.
+    ///
+    /// ```
+    /// use sculta_core::spatial::{section_grid,FacePatch};
+    /// let ring=[[0.,0.],[1.,0.],[2.,0.],[2.,1.],[1.,1.],[0.,1.]];
+    /// let mesh=section_grid(&[0.,1.].map(|z|ring.map(|[x,y]|[x,y,z]).to_vec()),true).unwrap();
+    /// let rows=vec![vec![6,7,10,11],vec![7,8,9,10]];
+    /// let local=FacePatch::partition(&mesh,&[7],&[rows],2e-6,0.00025).unwrap();
+    /// assert_eq!(local,vec![vec![0,1,4,5],vec![1,2,3,4]]);
+    /// assert_eq!(FacePatch::replace(&mesh,&[7],&[],&local).unwrap().faces.len(),9);
+    /// ```
+    pub fn partition(
+        mesh: &PolyMesh,
+        ids: &[usize],
+        groups: &[Vec<Vec<usize>>],
+        plane_tolerance: f64,
+        min_edge: f64,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        use std::collections::BTreeSet;
+        if groups.len() != ids.len()
+            || ![plane_tolerance, min_edge]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.)
+        {
+            return Err("Invalid partition arguments".into());
+        }
+        let source = Self::read(mesh, ids)?;
+        if source.vertices.len() != source.faces.iter().map(Vec::len).sum::<usize>() {
+            return Err("Select disjoint caps with independent boundary anchors".into());
+        }
+        let removed = ids.iter().copied().collect::<BTreeSet<_>>();
+        let retained = mesh
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !removed.contains(i))
+            .flat_map(|(_, q)| q.verts.iter().copied())
+            .collect::<BTreeSet<_>>();
+        if source.vertices.iter().any(|i| !retained.contains(i)) {
+            return Err("All cap corners must remain pinned to surrounding faces".into());
+        }
+        let mut out = Vec::new();
+        for (&i, rows) in ids.iter().zip(groups) {
+            let cap = mesh.faces[i].verts.as_slice();
+            let corners = cap
+                .iter()
+                .map(|&v| mesh.verts[v].to_array())
+                .collect::<Vec<_>>();
+            let frame = crate::boundary::PolygonFrame::measure(&corners, true, 1e-14)?;
+            if frame.magnitude < 1e-12
+                || cap.iter().any(|&v| {
+                    (mesh.verts[v] - mesh.verts[cap[0]]).dot(frame.normal).abs() > plane_tolerance
+                })
+            {
+                return Err("The cap must be planar".into());
+            }
+            if rows.len() < 2
+                || rows.len() > cap.len() - 2
+                || rows.iter().any(|q| !(3..=4).contains(&q.len()))
+                || rows.iter().map(|q| q.len() - 2).sum::<usize>() != cap.len() - 2
+            {
+                return Err("Invalid cap partition size".into());
+            }
+            let mut edges = patch_boundary(rows);
+            edges.sort_unstable();
+            let mut rim = patch_boundary(&[cap.to_vec()]);
+            rim.sort_unstable();
+            if edges != rim {
+                return Err("Partition does not cover the directed cap boundary".into());
+            }
+            for row in rows {
+                if row.iter().any(|v| !cap.contains(v)) {
+                    return Err("Only inspected cap corners can be used".into());
+                }
+                let child = row
+                    .iter()
+                    .map(|&v| mesh.verts[v].to_array())
+                    .collect::<Vec<_>>();
+                if frame.minimum_turn(&child, min_edge) <= 0. {
+                    return Err("Expected convex, outward faces".into());
+                }
+                out.push(
+                    row.iter()
+                        .map(|v| source.vertices.binary_search(v).unwrap())
+                        .collect(),
+                );
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Preserve the parent chart on a four-triangle fan with a new vertex
+/// on the normal through the quad center. No inference from proximity.
+/// The outer loop must retain its directed source vertices and coordinates.
+///
+/// ```
+/// use sculta_core::{spatial::quad_fan_uv,math::Vec3};
+/// let q=[Vec3::ZERO,Vec3::X,Vec3::X+Vec3::Y,Vec3::Y];
+/// let points=[q[0],q[1],q[2],q[3],Vec3::new(0.5,0.5,0.2)];
+/// let rows=[[0,1,4],[1,2,4],[4,2,3],[3,0,4]];
+/// let uv=[[0.,0.],[1.,0.],[1.,1.],[0.,1.]];
+/// let labels=[(0,0),(1,1),(2,2),(3,3)];
+/// let result=quad_fan_uv(q,[0,1,2,3],(4,&labels),&points,rows,uv,1e-6).unwrap();
+/// let mut stale=labels.to_vec();
+/// stale.push((4,4));
+/// assert!(quad_fan_uv(q,[0,1,2,3],(5,&stale),&points,rows,uv,1e-6).is_none());
+/// assert_eq!(result[2],[[0.5,0.5],uv[2],uv[3]]);
+/// ```
+pub fn quad_fan_uv(
+    source: [Vec3; 4],
+    base: [usize; 4],
+    labels: (usize, &[(usize, usize)]),
+    points: &[Vec3],
+    faces: [[usize; 3]; 4],
+    uv: [[f32; 2]; 4],
+    tolerance: f64,
+) -> Option<[[[f32; 2]; 3]; 4]> {
+    let remap = crate::boundary::ComponentRemap::new(labels.0, points.len(), labels.1).ok()?;
+    let rim: [usize; 4] = remap.picks(&base).ok()?.try_into().ok()?;
+    let pole = *faces[0].iter().find(|i| !rim.contains(i))?;
+    if labels.1.iter().any(|&(v, _)| v == pole) {
+        return None;
+    }
+    if !tolerance.is_finite() || tolerance < 0. {
+        return None;
+    }
+    let frame =
+        crate::boundary::PolygonFrame::measure(&source.map(Vec3::to_array), true, 1e-14).ok()?;
+    if frame.minimum_turn(&source.map(Vec3::to_array), 0.) <= 0.
+        || !crate::boundary::PackingError::convex_domain(&source, frame.normal, tolerance)
+    {
+        return None;
+    }
+    let offset = *points.get(pole)? - frame.center;
+    if !offset.is_finite() || offset.cross(frame.normal).len() > tolerance {
+        return None;
+    }
+    for (i, &v) in rim.iter().enumerate() {
+        let d = *points.get(v)? - source[i];
+        if rim[..i].contains(&v) || !d.is_finite() || d.len() > tolerance {
+            return None;
+        }
+    }
+    let mut seen = [false; 4];
+    let center = crate::quad_refine::sample_rows(&uv, &[vec![0, 1, 2, 3]]).ok()?[0];
+    let mut out = [[center; 3]; 4];
+    for (row, target) in faces.iter().zip(&mut out) {
+        let k = row.iter().position(|&i| i == pole)?;
+        let i = rim.iter().position(|&i| i == row[(k + 1) % 3])?;
+        if seen[i] || row[(k + 2) % 3] != rim[(i + 1) % 4] {
+            return None;
+        }
+        seen[i] = true;
+        target[(k + 1) % 3] = uv[i];
+        target[(k + 2) % 3] = uv[(i + 1) % 4];
+    }
+    Some(out)
+}
+
 fn centroid(rows: &[[f64; 3]]) -> Vec3 {
     rows.iter()
         .fold(Vec3::ZERO, |sum, &v| sum + Vec3::from_array(v))
