@@ -8540,6 +8540,9 @@ pub fn two_cell_join(
 /// let (children,angle)=connect_quad(q,None).unwrap();
 /// assert!(children.iter().all(|t|t.contains(&2)) && angle.is_none());
 /// assert!(connect_quad(q,Some(0.1)).is_err());
+/// let saddle=[[0.,0.,0.],[1.,0.,0.1],[1.,1.,0.],[0.,1.,0.1]];
+/// let (children,_) = connect_quad(saddle,Some(0.05)).unwrap();
+/// assert_eq!(children, [[1,2,0],[0,2,3]]);
 /// ```
 pub fn connect_quad(
     q: [[f64; 3]; 4],
@@ -8547,7 +8550,7 @@ pub fn connect_quad(
 ) -> Result<([[usize; 3]; 2], Option<f64>), String> {
     use crate::boundary::{CornerTriangulator, PolygonFrame, quad_fold};
     let pair = CornerTriangulator::default()
-        .triangles(&q)?
+        .ordered_triangles(&q, limit.is_none())?
         .as_slice()
         .try_into()
         .map_err(|_| "missing quad split")?;
@@ -8702,6 +8705,149 @@ pub fn check_component_shift(
         return Err("translation merged two point positions".into());
     }
     Ok(())
+}
+
+/// Validate directions for a heterogeneous stream of flat polygon corners.
+/// Unlike a packed f32 comparison this retains the precision of the measured plane.
+pub fn flat_loop_samples(
+    rings: &[Vec<[f64; 3]>],
+    samples: &[[f64; 3]],
+    tolerance: f64,
+) -> Result<(), String> {
+    if rings.is_empty()
+        || rings.iter().any(|r| r.len() < 3)
+        || rings.iter().map(Vec::len).sum::<usize>() != samples.len()
+        || !(0.0..1.0).contains(&tolerance)
+    {
+        return Err("invalid flat sample layout".into());
+    }
+    let mut at = 0;
+    for ring in rings {
+        let dir = ring_unit(ring)?.to_array();
+        for row in &samples[at..at + ring.len()] {
+            if row
+                .iter()
+                .zip(dir)
+                .any(|(&n, x)| !n.is_finite() || (n - x).abs() > tolerance)
+            {
+                return Err("corner differs from flat direction".into());
+            }
+        }
+        at += ring.len();
+    }
+    Ok(())
+}
+
+/// Verify smooth normals on one split quad. Construct just the local
+/// fan so that no unrelated adjacent face enters the diagonal average.
+/// Input triangles address the four corners in source winding.
+pub fn split_fan_samples(
+    q: [[f64; 3]; 4],
+    pair: [[usize; 3]; 2],
+    samples: [[f64; 3]; 6],
+    tolerance: f64,
+) -> Result<(), String> {
+    crate::boundary::quad_split_sides(pair.as_flattened())?;
+    if !(0.0..1.0).contains(&tolerance) {
+        return Err("invalid sample tolerance".into());
+    }
+    let n = ring_unit(&q)?;
+    let mut patch = crate::mesh::PolyMesh::new();
+    patch.smooth_angle_deg = Some(180.);
+    patch.weighted_normals = true;
+    patch.verts = q.map(Vec3::from_array).to_vec();
+    for tri in pair {
+        let ring = tri.map(|i| q[i]);
+        if ring_unit(&ring)?.dot(n) <= 0. {
+            return Err("split triangle reversed".into());
+        }
+        patch.add_face(tri.to_vec(), 0, None);
+    }
+    let (normals, _) = patch.compute_corner_normals_flat();
+    if normals.len() != 6
+        || normals.iter().zip(samples).any(|(n, row)| {
+            n.to_array()
+                .into_iter()
+                .zip(row)
+                .any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() > tolerance)
+        })
+    {
+        return Err("split samples differ from the isolated fan".into());
+    }
+    Ok(())
+}
+
+/// Find the two opposite exact midpoint stations of a six-corner panel.
+/// A supplied chart must agree at the stations and span a nondegenerate
+/// parallelogram on the four remaining corners.
+///
+/// ```
+/// use sculta_core::spatial::half_stations;
+/// let mut uv=[[0.,0.],[1.,0.],[2.,0.],[2.,1.],[1.,1.],[0.,1.]];
+/// let points=uv.map(|[x,y]|[x,y,0.]);
+/// assert_eq!(half_stations(points,Some(uv)).unwrap(),Some([1,4]));
+/// uv[4][0]+=1e-10;
+/// assert!(half_stations(points,Some(uv)).is_err());
+/// ```
+pub fn half_stations(
+    points: [[f64; 3]; 6],
+    chart: Option<[[f64; 2]; 6]>,
+) -> Result<Option<[usize; 2]>, String> {
+    if points.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("invalid panel".into());
+    }
+    let q = points.map(Vec3::from_array);
+    let mid: Vec<_> = (0..6)
+        .filter(|&i| q[i] * 2. == q[(i + 5) % 6] + q[(i + 1) % 6])
+        .collect();
+    if mid.len() != 2 || mid[1] != mid[0] + 3 {
+        if chart.is_none() {
+            return Ok(None);
+        }
+        return Err("expected opposite midpoint stations".into());
+    }
+    if let Some(uv) = chart {
+        if uv.iter().flatten().any(|x| !x.is_finite())
+            || mid
+                .iter()
+                .any(|&i| (0..2).any(|k| 2. * uv[i][k] != uv[(i + 5) % 6][k] + uv[(i + 1) % 6][k]))
+        {
+            return Err("inexact midpoint in panel chart".into());
+        }
+        let corners: Vec<_> = (0..6).filter(|i| !mid.contains(i)).map(|i| uv[i]).collect();
+        let (a, b, c, d) = (corners[0], corners[1], corners[2], corners[3]);
+        let area = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+        if (0..2).any(|k| a[k] + c[k] != b[k] + d[k]) || !area.is_finite() || area.abs() <= 1e-12 {
+            return Err("expected a nondegenerate affine panel chart".into());
+        }
+    }
+    Ok(Some([mid[0], mid[1]]))
+}
+
+/// Compare minimum signed turn for two directed triangles before and
+/// after a checked rotation, using the original first face as reference.
+pub fn improved_diagonal(
+    before: [[[f64; 3]; 3]; 2],
+    after: [[[f64; 3]; 3]; 2],
+    min_edge: f64,
+    gain: f64,
+) -> Result<[f64; 2], String> {
+    if !(min_edge.is_finite() && min_edge >= 0. && gain.is_finite() && gain >= 0.) {
+        return Err("invalid turn thresholds".into());
+    }
+    let n = ring_unit(&before[0])?;
+    let mut scores = [1f64; 2];
+    for (quality, pair) in scores.iter_mut().zip([before, after]) {
+        for triangle in pair {
+            let mut frame = crate::boundary::PolygonFrame::measure(&triangle, true, 1e-14)?;
+            frame.normal = n;
+            *quality = quality.min(frame.minimum_turn(&triangle, min_edge))
+        }
+    }
+    if scores[0] <= 0. || scores[1] <= scores[0] + gain {
+        return Err("rotation must improve both triangles' minimum quality".into());
+    }
+    Ok(scores)
 }
 
 /// Orthogonal rulers from the unbounded line of an edge to four strip corners.

@@ -2287,6 +2287,16 @@ impl CornerTriangulator {
         &mut self,
         points: &[[f64; 3]],
     ) -> Result<smallvec::SmallVec<[[usize; 3]; 2]>, String> {
+        self.ordered_triangles(points, true)
+    }
+
+    /// Keep a folded face on the original mesh diagonal, including ties.
+    /// A rotated first corner is only suitable for a new polygon.
+    pub(crate) fn ordered_triangles(
+        &mut self,
+        points: &[[f64; 3]],
+        rotate_quad: bool,
+    ) -> Result<smallvec::SmallVec<[[usize; 3]; 2]>, String> {
         use crate::math::Vec3;
         let n = points.len();
         if n < 3 || points.iter().flatten().any(|v| !v.is_finite()) {
@@ -2299,7 +2309,7 @@ impl CornerTriangulator {
         let ring = &mut mesh.faces[0].verts;
         ring.clear();
         ring.extend(0..n);
-        if n == 4 {
+        if n == 4 && rotate_quad {
             // Present the preferred diagonal first to the existing tie rule.
             ring.rotate_left(1);
         }
@@ -2308,7 +2318,7 @@ impl CornerTriangulator {
             return Err("incomplete polygon fill".into());
         }
         if n == 4 {
-            let pair = if out[0] == [0, 1, 2] {
+            let pair = if (out[0] == [0, 1, 2]) == rotate_quad {
                 [[0, 1, 3], [3, 1, 2]]
             } else {
                 [[1, 2, 0], [0, 2, 3]]
