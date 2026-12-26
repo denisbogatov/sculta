@@ -603,6 +603,16 @@ impl Atlas {
         Ok((stored, measured))
     }
 
+    /// A clearance claim concerns the same islands on both sides of an edit.
+    /// Passing a smaller local gutter does not imply the old padding survived.
+    pub fn preserves_margin(&self, updated: &Self, margin: f64) -> bool {
+        if self.labels != updated.labels || self.groups.len() != updated.groups.len() {
+            return false;
+        }
+        let charts: Vec<_> = (0..self.groups.len()).collect();
+        self.clear(&charts, margin, margin) && updated.clear(&charts, margin, margin)
+    }
+
     /// Check the final stored rectangles, including the tile boundary.
     pub fn clear(&self, charts: &[usize], inset: f64, spacing: f64) -> bool {
         if !inset.is_finite() || !spacing.is_finite() || inset < 0. || spacing < 0. {
@@ -1385,16 +1395,22 @@ pub fn edit_seams(
     Ok(updated)
 }
 
-/// Join one boundary to its reversed mate. Only the complete moving chart
+pub enum BorderAction {
+    Sew,
+    Separate([f64; 2]),
+}
+
+/// Edit a boundary and its reversed mate. Only the complete moving chart
 /// can change. Marked edges must be explicitly released before sewing.
-pub struct Join<'a> {
+pub struct BorderEdit<'a> {
+    pub action: BorderAction,
     pub fixed: [u64; 3],
     pub moving: &'a [u64],
     pub clearance: f64,
 }
 
 impl Atlas {
-    pub fn sewn(
+    pub fn edit_border(
         &self,
         mesh: &PolyMesh,
         uv: &[[f32; 2]],
@@ -1402,7 +1418,7 @@ impl Atlas {
         keys: &[u64],
         ids: &[Vec<u64>],
         pixels: u32,
-        join: Join<'_>,
+        join: BorderEdit<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use crate::math::Vec3;
         let [owner, a, b] = join.fixed;
@@ -1444,6 +1460,30 @@ impl Atlas {
         };
         let (to_a, to_b) = edge(fi, j);
         let (from_b, from_a) = edge(mi, k);
+        if let BorderAction::Separate(translate) = join.action {
+            if !seams[to_a] || !seams[from_b] || uv[to_a] != uv[from_a] || uv[to_b] != uv[from_b] {
+                return Err(format!("expected a marked, coincident boundary {a}/{b}"));
+            }
+            if join.clearance <= 0. {
+                return Err("separating charts requires positive clearance".into());
+            }
+            return self.transformed(
+                mesh,
+                uv,
+                seams,
+                keys,
+                pixels,
+                ChartTransform {
+                    targets: join.moving,
+                    point_ids: ids,
+                    arrangement: None,
+                    translate,
+                    degrees: 0.,
+                    scale: 1.,
+                    clearance: join.clearance,
+                },
+            );
+        }
         if seams[to_a] || seams[from_b] {
             return Err("clear the explicit seam first".into());
         }
@@ -1633,6 +1673,294 @@ impl Atlas {
         after.validate_edit(mesh, &result, keys, pixels, edit.clearance, &[])?;
         Ok((result, after))
     }
+}
+
+/// Develop a path of quadrilaterals by measuring each station in the
+/// frame of the incoming edge. The two rails need not have equal length.
+fn flatten_ribbon(
+    mesh: &mut PolyMesh,
+    faces: &[usize],
+    adjacency: &crate::mesh::EdgeAdjacency,
+) -> Result<(), String> {
+    use crate::{math::Vec3, mesh::edge_key};
+    let mut links = HashMap::new();
+    let mut ends = Vec::new();
+    for &f in faces {
+        let ring = &mesh.faces[f].verts;
+        if ring.len() != 4 {
+            return Err(format!("non-quad ribbon polygon {f}"));
+        }
+        let mut incident = Vec::new();
+        for (k, &a) in ring.iter().enumerate() {
+            let edge = edge_key(a, ring[(k + 1) % 4]);
+            if let Some(&next) = adjacency.edge_faces[&edge].iter().find(|&&n| n != f) {
+                links.insert((f, edge), next);
+                incident.push(k);
+            }
+        }
+        match incident.as_slice() {
+            [side] => ends.push((f, (side + 2) % 4)),
+            [left, right] if right - left == 2 => {}
+            _ => return Err(format!("invalid ribbon topology at polygon {f}")),
+        }
+    }
+    ends.sort_unstable();
+    if ends.len() != 2 {
+        return Err("a ribbon needs two ends".into());
+    }
+    let (mut current, start) = ends[0];
+    let first = &mesh.faces[current].verts;
+    let mut entry = edge_key(first[start], first[(start + 1) % 4]);
+    let mut visited = HashSet::new();
+    let mut positions = HashMap::new();
+    let mut distance = 0.;
+    loop {
+        if !visited.insert(current) {
+            return Err("cyclic ribbon".into());
+        }
+        let vertices = &mesh.faces[current].verts;
+        let offset = (0..4)
+            .find(|&j| edge_key(vertices[j], vertices[(j + 1) % 4]) == entry)
+            .ok_or("missing ribbon station")?;
+        let [left, right, far_right, far_left] =
+            std::array::from_fn(|j| vertices[(offset + j) % 4]);
+        let tangent = mesh.verts[right] - mesh.verts[left];
+        let opposite = mesh.verts[far_right] - mesh.verts[far_left];
+        let (w, h) = (tangent.len(), opposite.len());
+        if w.min(h) <= 0. {
+            return Err(format!("zero width at polygon {current}"));
+        }
+        let unit = tangent * w.recip();
+        let run = mesh.verts[far_left] - mesh.verts[left];
+        let along = run.dot(unit);
+        let step = (run - unit * along).len();
+        if (opposite - unit * h).len() > w.min(h) * 1e-6 || step <= w.max(h) * 1e-10 {
+            return Err(format!("invalid parallel strip at polygon {current}"));
+        }
+        if visited.len() == 1 {
+            positions.insert(left, Vec3::new(0., w, 0.));
+            positions.insert(right, Vec3::ZERO);
+        }
+        distance += step;
+        let level = positions[&left].y - along;
+        for (v, y) in [(far_left, level), (far_right, level - h)] {
+            if positions.insert(v, Vec3::new(distance, y, 0.)).is_some() {
+                return Err(format!("repeated ribbon vertex {v}"));
+            }
+        }
+        entry = edge_key(far_left, far_right);
+        let Some(&next) = links.get(&(current, entry)) else {
+            break;
+        };
+        current = next;
+    }
+    if visited.len() != faces.len() {
+        return Err("disconnected ribbon".into());
+    }
+    for (v, flat) in positions {
+        mesh.verts[v] = flat;
+    }
+    Ok(())
+}
+
+/// Parameterize the seam partition independently of any previous UV layer.
+/// A shared point has a separate index in each incident chart. A slit that
+/// does not disconnect a chart cannot be represented by this construction.
+pub fn project_seams(
+    mesh: &PolyMesh,
+    seams: &[bool],
+    ribbons: bool,
+) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    use crate::mesh::edge_key;
+    if seams.len() > 8192 {
+        return Err("too many directed corners".into());
+    }
+    let topology = Atlas::analyze(mesh, &vec![[0.; 2]; seams.len()], seams, 1)?;
+    if topology.groups.len() > 128 {
+        return Err("too many seam regions".into());
+    }
+    let adjacency = mesh.build_adjacency();
+    let mut split = PolyMesh::new();
+    let mut copies = vec![HashMap::new(); topology.groups.len()];
+    for (f, polygon) in mesh.faces.iter().enumerate() {
+        let c = topology.labels[f];
+        let mut indices = polygon.verts.clone();
+        for (k, v) in indices.iter_mut().enumerate() {
+            if seams[topology.rings[f].start + k] {
+                let edge = edge_key(*v, polygon.verts[(k + 1) % polygon.verts.len()]);
+                if adjacency.edge_faces[&edge]
+                    .iter()
+                    .any(|&i| i != f && topology.labels[i] == c)
+                {
+                    return Err(format!("internal seam on polygon {f}"));
+                }
+            }
+            let original = *v;
+            *v = *copies[c]
+                .entry(original)
+                .or_insert_with(|| split.add_vert(mesh.verts[original]));
+        }
+        split.add_face(indices, 0, None);
+    }
+    let neighbors = split.build_adjacency();
+    for group in &topology.groups {
+        let seed = group[0];
+        let normal = mesh.face_normal(seed);
+        let base = mesh.verts[mesh.faces[seed].verts[0]];
+        let planar = group.iter().all(|&f| {
+            mesh.face_normal(f).dot(normal) >= 1. - 1e-10
+                && mesh.faces[f]
+                    .verts
+                    .iter()
+                    .all(|&v| (mesh.verts[v] - base).dot(normal).abs() <= 1e-7)
+        });
+        if !planar {
+            if !ribbons {
+                return Err(format!("non-planar chart at polygon {seed}"));
+            }
+            flatten_ribbon(&mut split, group, &neighbors)?;
+        }
+    }
+    if ribbons {
+        let policy = crate::uv_policy::UvPolicy {
+            split_max_depth: 0,
+            strip_max_depth: 0,
+            ..super::UV_POLICY_ARMS[0]
+        };
+        super::unwrap_lscm_with_policy(&mut split, 5., 1e-3, policy)?;
+    } else {
+        super::unwrap_lscm(&mut split, 5., 1e-3)?;
+    }
+    let coords: Vec<_> = split
+        .faces
+        .iter()
+        .flat_map(|f| f.uvs.iter().copied())
+        .collect();
+    let result = Atlas::analyze(mesh, &coords, seams, 1)?;
+    if !result.in_unit_square() || topology.labels != result.labels {
+        return Err("projection changed the seam partition or left the tile".into());
+    }
+    let mut reference = vec![None; result.groups.len()];
+    for (f, poly) in mesh.faces.iter().enumerate() {
+        let values = &split.faces[f].uvs;
+        let triangles = mesh.triangulate_face_corners(f);
+        if values.len() != poly.verts.len() || triangles.len() + 2 != values.len() {
+            return Err(format!("incomplete projection of polygon {f}"));
+        }
+        for tri in triangles {
+            let [a, b, c] = tri.map(|k| values[k].map(f64::from).into());
+            if crate::curves::cross2d(a, b, c) <= 0. {
+                return Err(format!("inverted projection at polygon {f}"));
+            }
+            for (i, j) in tri.into_iter().zip(tri.into_iter().cycle().skip(1)) {
+                let delta = |axis: usize| f64::from(values[i][axis]) - f64::from(values[j][axis]);
+                let len = (mesh.verts[poly.verts[i]] - mesh.verts[poly.verts[j]]).len();
+                let rate = delta(0).hypot(delta(1)) / len;
+                let ratio = *reference[result.labels[f]].get_or_insert(rate);
+                if !rate.is_finite() || (rate - ratio).abs() > 1e-5 * ratio {
+                    return Err(format!("nonuniform projection at polygon {f}"));
+                }
+            }
+        }
+    }
+    Ok((coords, result))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Projection {
+    Planar,
+    Strip,
+    Box,
+}
+
+/// Orthographic projection along the dominant normal component. Adjacent
+/// faces projected from different sides must stay separate even if their
+/// projected edge coordinates happen to agree before packing.
+fn box_planes(mesh: &PolyMesh, cuts: &mut [bool]) -> Result<Vec<[f32; 2]>, String> {
+    use crate::mesh::edge_key;
+    let mut owners = HashMap::new();
+    let mut result = Vec::with_capacity(cuts.len());
+    let origin = mesh.verts.first().ok_or("missing box vertices")?;
+    for (i, face) in mesh.faces.iter().enumerate() {
+        let normal = mesh.face_normal(i).to_array();
+        let mut axis = 0;
+        for j in 1..3 {
+            if normal[j].abs() > normal[axis].abs() {
+                axis = j;
+            }
+        }
+        if !normal[axis].is_finite() || normal[axis] == 0. {
+            return Err(format!("invalid box normal at polygon {i}"));
+        }
+        let plane = (axis, normal[axis].is_sign_negative());
+        for (k, &v) in face.verts.iter().enumerate() {
+            let edge = edge_key(v, face.verts[(k + 1) % face.verts.len()]);
+            if let Some(other) = owners.insert(edge, plane) {
+                if other != plane {
+                    cuts[result.len()] = true;
+                }
+            }
+            let p = (mesh.verts[v] - *origin).to_array();
+            result.push([
+                (p[(axis + 1) % 3] * normal[axis].signum()) as f32,
+                p[(axis + 2) % 3] as f32,
+            ]);
+        }
+    }
+    Ok(result)
+}
+
+pub fn project(
+    mesh: &PolyMesh,
+    seams: &[bool],
+    keys: &[u64],
+    corners: &[Vec<u64>],
+    pixels: u32,
+    method: Projection,
+    gap: f64,
+    rotate: bool,
+) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    let mut cuts = seams.to_vec();
+    let (coords, initial) = match method {
+        Projection::Box => {
+            super::indexed_islands(mesh, &vec![[0.; 2]; seams.len()], seams)?;
+            let data = box_planes(mesh, &mut cuts)?;
+            let atlas = Atlas::analyze(mesh, &data, &cuts, pixels)?;
+            (data, atlas)
+        }
+        _ => project_seams(mesh, seams, matches!(method, Projection::Strip))?,
+    };
+    let (stored, packed) = initial.pack_pixels(
+        mesh,
+        &coords,
+        &cuts,
+        keys,
+        corners,
+        pixels,
+        PixelPlacement {
+            rotate,
+            gap,
+            region: None,
+            filter: None,
+            domains: None,
+            mirrors: &[],
+        },
+    )?;
+    let result = Atlas::analyze(mesh, &stored, seams, pixels)?;
+    if result.labels != packed.labels
+        || cut_signature(&stored, seams, keys, corners)?
+            != cut_signature(&stored, &cuts, keys, corners)?
+    {
+        return Err("projected chart boundaries did not survive storage".into());
+    }
+    let all: Vec<_> = (0..mesh.faces.len()).collect();
+    for face in result.inspect(mesh, &stored, seams, keys, corners, &all, usize::MAX)? {
+        if face.signed_area <= 0. || face.folded || face.degenerate {
+            return Err(format!("invalid projection at polygon {}", face.polygon));
+        }
+    }
+    Ok((stored, result))
 }
 
 /// Build a first atlas without changing the source mesh. Reserve the tile

@@ -687,7 +687,7 @@ fn compute_group_tangents(
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
 fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
-    pack_glb_primitives_with_mode(mesh, yup, scale, false)
+    pack_glb_primitives_with_mode(mesh, yup, scale, false, true)
 }
 
 fn pack_glb_primitives_with_mode(
@@ -695,6 +695,7 @@ fn pack_glb_primitives_with_mode(
     yup: bool,
     scale: f64,
     by_corner: bool,
+    auto_tangents: bool,
 ) -> Vec<PackedGlbPrim> {
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
@@ -1030,7 +1031,7 @@ fn pack_glb_primitives_with_mode(
         .enumerate()
         .filter(|(_, g)| !g.indices.is_empty() && !g.positions.is_empty())
         .map(|(gid, g)| {
-            let tangents = if !g.uvs.is_empty() {
+            let tangents = if (auto_tangents || force_tangents) && !g.uvs.is_empty() {
                 compute_group_tangents(&g.positions, &g.normals, &g.uvs, &g.indices, tm, yup, scale)
             } else {
                 Vec::new()
@@ -1575,6 +1576,16 @@ pub(crate) fn write_grouped_scene_glb(
     opts: crate::instancing::GlbSceneOptions,
     frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
 ) -> Result<Vec<u8>, String> {
+    write_grouped_scene_glb_with_tangents(nodes, unit, opts, frames, true)
+}
+
+pub(crate) fn write_grouped_scene_glb_with_tangents(
+    nodes: &[crate::instancing::SceneExportNode<'_>],
+    unit: Unit,
+    opts: crate::instancing::GlbSceneOptions,
+    frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
+    auto_tangents: bool,
+) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
         ClusterPackFeatures, DedupInstance, ScenePackStrategy,
@@ -1636,7 +1647,7 @@ pub(crate) fn write_grouped_scene_glb(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner);
+        let packed = pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner, auto_tangents);
         if packed.is_empty() {
             continue;
         }

@@ -2692,7 +2692,7 @@ where
     vector_product(difference(c, a), difference(d, b))
 }
 
-fn difference<T: Copy + std::ops::Sub<Output = T>>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+fn difference<T: Copy + std::ops::Sub<Output = T>, const N:usize>(a: [T; N], b: [T; N]) -> [T; N] {
     std::array::from_fn(|i| a[i] - b[i])
 }
 
@@ -4782,4 +4782,354 @@ pub fn verify_exposure(
         }
     }
     Ok(())
+}
+
+/// Polygon rows in the input ring's address space and the chart that generated them.
+pub struct SparseCells {
+    pub chart: RingProjection,
+    pub rows: Vec<Vec<usize>>,
+}
+
+impl SparseCells {
+    /// Resolve a candidate in centered coordinates without welding close stations.
+    /// Input polygons stay intact. The fan below only measures interior overlap.
+    pub fn from_candidate(
+        ring: &[[f32; 3]],
+        limits: &SparseLimits,
+        candidate: impl FnOnce(&RingProjection) -> Result<Vec<Vec<[f32; 2]>>, String>,
+    ) -> Result<Self, String> {
+        let chart = RingProjection::sparse(ring, limits)?;
+        let polygons = candidate(&chart)?;
+        if Some(polygons.len()) != panel_tile_count(ring.len())
+            || (ring.len() == 4 && polygons[0] != chart.local)
+        {
+            return Err("unsupported sparse cell layout".into());
+        }
+        let mut rows = Vec::with_capacity(polygons.len());
+        let mut occupied = Vec::new();
+        let tolerance = chart.area.sqrt() * 1e-5;
+        let mut area = 0.;
+        for polygon in polygons {
+            match (ring.len(), polygon.len()) {
+                (_, 4) | (5 | 10, 3) => {}
+                _ => return Err("unexpected sparse cell arity".into()),
+            }
+            let corners = polygon
+                .iter()
+                .map(|p| {
+                    chart
+                        .local
+                        .iter()
+                        .position(|v| p == v)
+                        .ok_or("cell adds a new station")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let points = corners.iter().map(|&id| ring[id]).collect::<Vec<_>>();
+            area += chart.tile_area(&points, limits)?;
+            let previous = occupied.len();
+            for pair in corners[1..].windows(2) {
+                let tri = [corners[0], pair[0], pair[1]].map(|i| chart.world[i]);
+                if occupied[..previous]
+                    .iter()
+                    .any(|other| !apart_on_chart(tri, *other, tolerance))
+                {
+                    return Err("projected cell interiors intersect".into());
+                }
+                occupied.push(tri);
+            }
+            rows.push(corners);
+        }
+        if !area.is_finite() || (area - chart.area).abs() > limits.area_tolerance * chart.area {
+            return Err("projected area mismatch".into());
+        }
+        Ok(Self { chart, rows })
+    }
+}
+
+// Use the normal of each candidate edge. The overlap allowance is a
+// distance in projected units, independent of edge length.
+fn apart_on_chart(a: [[f32; 2]; 3], b: [[f32; 2]; 3], allowance: f32) -> bool {
+    [a, b].into_iter().any(|vertices| {
+        (0..3).any(|i| {
+            let [x, y] = vertices[i];
+            let [u, v] = vertices[(i + 1) % 3];
+            let dx = y - v;
+            let dy = u - x;
+            let norm = dx.hypot(dy);
+            if norm < 1e-12 {
+                return false;
+            }
+            let project = |[s, t]: [f32; 2]| s * (dx / norm) + t * (dy / norm);
+            let separated = |left: [[f32; 2]; 3], right: [[f32; 2]; 3]| {
+                left.into_iter()
+                    .map(project)
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    <= right.into_iter().map(project).fold(f32::INFINITY, f32::min) + allowance
+            };
+            separated(a, b) || separated(b, a)
+        })
+    })
+}
+
+/// Choose a polygon tiling with a caller-provided distortion measure.
+/// The first objective is the number of triangular cells, across the entire
+/// polygon. Cells are emitted from the closing edge in boundary order.
+/// The caller enforces convexity and visibility. A None score forbids a cell. Costs must be nonnegative and finite.
+pub fn minimum_triangle_layout(
+    count: usize,
+    usable: impl Fn(usize, usize) -> bool,
+    score: impl Fn(&[usize]) -> Option<f32>,
+    tie: f32,
+) -> Result<Vec<Vec<usize>>, String> {
+    if !(3..=64).contains(&count) || !tie.is_finite() || tie < 0. {
+        return Err("invalid tiling domain".into());
+    }
+    #[derive(Copy, Clone)]
+    struct Choice {
+        count: u8,
+        penalty: f32,
+        /// Interior stations of the cell incident on the closing chord.
+        /// Equal indices indicate a triangle.
+        stations: [usize; 2],
+    }
+    let mut plans = vec![None; count * count];
+    let slot = |i: usize, j: usize| i * count + j;
+    for hi in 1..count {
+        plans[slot(hi - 1, hi)] = Some(Choice {
+            count: 0,
+            penalty: 0.,
+            stations: [hi, hi],
+        });
+        for lo in (0..hi - 1).rev() {
+            if !usable(lo, hi) {
+                continue;
+            }
+            let mut selected: Option<Choice> = None;
+            let mut offer = |cell: &[usize], children: &[Choice]| {
+                let triangles =
+                    u8::from(cell.len() == 3) + children.iter().map(|p| p.count).sum::<u8>();
+                if selected.is_some_and(|s| triangles > s.count) {
+                    return;
+                }
+                let Some(local) = score(cell) else { return };
+                if !local.is_finite() || local < 0. {
+                    return;
+                }
+                let penalty = children.iter().fold(local, |sum, q| sum + q.penalty);
+                if penalty.is_finite()
+                    && selected.is_none_or(|s| triangles < s.count || penalty < s.penalty - tie)
+                {
+                    selected = Some(Choice {
+                        count: triangles,
+                        penalty,
+                        stations: [cell[1], cell[cell.len() - 2]],
+                    });
+                }
+            };
+            for a in lo + 1..hi {
+                if let (Some(left), Some(right)) = (plans[slot(lo, a)], plans[slot(a, hi)]) {
+                    offer(&[lo, a, hi], &[left, right]);
+                }
+            }
+            for a in lo + 1..hi {
+                let Some(left) = plans[slot(lo, a)] else {
+                    continue;
+                };
+                for b in a + 1..hi {
+                    if let (Some(mid), Some(right)) = (plans[slot(a, b)], plans[slot(b, hi)]) {
+                        offer(&[lo, a, b, hi], &[left, mid, right]);
+                    }
+                }
+            }
+            plans[slot(lo, hi)] = selected;
+        }
+    }
+    let mut rows = Vec::new();
+    let mut todo = vec![(0, count - 1)];
+    while let Some((lo, hi)) = todo.pop() {
+        let [a, b] = plans[slot(lo, hi)].ok_or("no admissible tiling")?.stations;
+        let row = if a == b {
+            vec![lo, a, hi]
+        } else {
+            vec![lo, a, b, hi]
+        };
+        todo.extend(
+            row.windows(2)
+                .rev()
+                .filter(|w| w[1] - w[0] > 1)
+                .map(|w| (w[0], w[1])),
+        );
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Require every directed use of an edge on a protected outline to be
+/// clear. Flags belong to the outgoing edge of each polygon corner.
+/// An empty row denotes a polygon with no edge channel.
+pub fn unmarked_perimeters<'a>(
+    mesh: &crate::mesh::PolyMesh,
+    outlines: impl IntoIterator<Item = &'a [usize]>,
+    flags: &[&[u8]],
+) -> Result<(), String> {
+    use crate::mesh::edge_key;
+    if flags.len() != mesh.faces.len() {
+        return Err("missing polygon mark rows".into());
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for row in outlines {
+        if row.len() < 3 || row.iter().any(|&v| v >= mesh.verts.len()) {
+            return Err("invalid panel outline".into());
+        }
+        keys.extend(sides(row).map(|(u, v)| edge_key(u, v)));
+    }
+    for (f, &mask) in mesh.faces.iter().zip(flags) {
+        if mask.is_empty() {
+            continue;
+        }
+        if mask.len() != f.verts.len() {
+            return Err("incomplete directed marks".into());
+        }
+        if sides(&f.verts)
+            .zip(mask)
+            .any(|((u, v), &bits)| bits != 0 && keys.contains(&edge_key(u, v)))
+        {
+            return Err("marked panel boundary".into());
+        }
+    }
+    Ok(())
+}
+
+/// Diagnostics for pairing opposite boundary chains on a rectilinear profile.
+/// The values describe candidate strips. They do not prove simplicity or
+/// authorize a new edge by themselves.
+pub struct StripCompetition {
+    pub reflexes: Vec<usize>,
+    pub least_folds: usize,
+    pub shared_levels: bool,
+    pub paired_advances: bool,
+}
+impl StripCompetition {
+    pub fn measure(
+        points: &[[f32; 2]],
+        min_step: f32,
+        chord_tolerance: f32,
+        advance_tolerance: f32,
+        fraction: f32,
+    ) -> Result<Self, String> {
+        let n = points.len();
+        if !(4..=64).contains(&n)
+            || n % 2 != 0
+            || points.iter().flatten().any(|u| !u.is_finite())
+            || [min_step, chord_tolerance, advance_tolerance, fraction]
+                .iter()
+                .any(|t| !t.is_finite() || *t < 0.)
+        {
+            return Err("invalid dimensions for opposite chains".into());
+        }
+        let vertex = |i: usize| points[i % n];
+        let bend = |i: usize, j: usize, k: usize| {
+            let [u, v] = difference(vertex(j), vertex(i));
+            let [s, t] = difference(vertex(k), vertex(i));
+            u * t - v * s
+        };
+        let mut reflexes = Vec::new();
+        for i in 0..n {
+            let [x, y] = difference(vertex(i + 1), vertex(i));
+            let determinant = bend(i, i + 1, i + 2);
+            if (x == 0.) == (y == 0.) || determinant == 0. || !determinant.is_finite() {
+                return Err("expected alternating axial sides".into());
+            }
+            if determinant < 0. {
+                reflexes.push((i + 1) % n)
+            }
+        }
+        reflexes.sort_unstable();
+        let mut shared_levels = false;
+        for axis in 0..2 {
+            let mut levels: Vec<_> = points.iter().map(|p| p[axis]).collect();
+            levels.sort_by(f32::total_cmp);
+            if levels.chunks_exact(2).any(|p| p[0] != p[1])
+                || (2..n)
+                    .step_by(2)
+                    .any(|j| levels[j] - levels[j - 1] < min_step)
+            {
+                return Err("ambiguous steps".into());
+            }
+            shared_levels |= reflexes.iter().enumerate().any(|(i, &a)| {
+                reflexes[..i]
+                    .iter()
+                    .any(|&b| points[b][axis] == points[a][axis])
+            });
+        }
+        let least_folds = (0..n / 2)
+            .map(|origin| {
+                (0..n / 2 - 1)
+                    .filter(|&j| {
+                        let a = origin + j;
+                        let b = origin + n - 1 - j;
+                        let quad = [a, a + 1, b - 1, b];
+                        (0..4).any(|k| {
+                            bend(quad[k], quad[(k + 1) % 4], quad[(k + 2) % 4]) < -chord_tolerance
+                        })
+                    })
+                    .count()
+            })
+            .min()
+            .ok_or("no strips")?;
+        let [cx, cy] = [0, 1].map(|i| points.iter().map(|p| p[i]).sum::<f32>() / (n as f32));
+        let mut moment = [0.; 3];
+        for &p in points {
+            let [u, v] = difference(p, [cx, cy]).map(f64::from);
+            for (m, t) in moment.iter_mut().zip([u * u, u * v, v * v]) {
+                *m += t;
+            }
+        }
+        let heading = (2. * moment[1]).atan2(moment[0] - moment[2]) * 0.5;
+        let mut cuts: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(i, &[x, y])| (x * heading.cos() as f32 + y * heading.sin() as f32, i))
+            .collect();
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !cuts.iter().all(|q| q.0.is_finite())
+            || cuts[1].0 - cuts[0].0 < advance_tolerance
+            || cuts[n - 1].0 - cuts[n - 2].0 < advance_tolerance
+        {
+            return Err("ambiguous strip ends".into());
+        }
+        let arc = |stride: usize| {
+            let mut marks = vec![0.];
+            let mut length = 0.;
+            let mut prev = cuts[0].1;
+            for k in 1..n {
+                let next = (cuts[0].1 + k * stride) % n;
+                let [x, y] = difference(points[next], points[prev]);
+                length += (x * x + y * y).sqrt();
+                marks.push(length);
+                if next == cuts[n - 1].1 {
+                    break;
+                }
+                prev = next;
+            }
+            for m in &mut marks {
+                *m /= length
+            }
+            marks
+        };
+        let right = arc(n - 1);
+        let paired_advances = arc(1).windows(2).any(|a| {
+            right.windows(2).any(|b| {
+                (a[1] != 1. || b[1] != 1.)
+                    && (a[1] - b[1]).abs()
+                        <= advance_tolerance + fraction * (a[1] - a[0]).min(b[1] - b[0])
+            })
+        });
+        Ok(Self {
+            reflexes,
+            least_folds,
+            shared_levels,
+            paired_advances,
+        })
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::export::{
     export_mesh_bytes_with_unit, export_mesh_with_unit, write_named_glb_bytes,
-    write_scene_glb_bytes_with_options,
+    write_grouped_scene_glb_with_tangents,
 };
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::math::Vec3;
@@ -196,20 +196,30 @@ pub fn add_glb_provenance_with_decals(
 /// (see [`ExportSettings`]) and the node is translated to `pivot + translation`, so world placement
 /// is unchanged. Every node keeps its own mesh.
 pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
-    write_glb_nodes_with_mode(nodes, opts, false)
+    write_glb_nodes_with_mode(nodes, opts, false, true)
 }
 
 /// Like [`write_glb_nodes`], but keeps separate polygon corners when packing primitives so
 /// distinct faces never share vertex indices even when positions, normals, UVs, and quantized
 /// colors coincide. Triangles from the same polygon still reuse corners.
 pub fn write_glb_nodes_by_corner(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
-    write_glb_nodes_with_mode(nodes, opts, true)
+    write_glb_nodes_with_mode(nodes, opts, true, true)
+}
+
+/// Keep polygon corners separate and emit tangents only when explicitly requested.
+/// Useful when the caller will supply split normals after packing the mesh.
+pub fn write_glb_nodes_by_corner_explicit_tangents(
+    nodes: &[GlbNode],
+    opts: &GlbOptions,
+) -> Result<Vec<u8>, String> {
+    write_glb_nodes_with_mode(nodes, opts, true, false)
 }
 
 fn write_glb_nodes_with_mode(
     nodes: &[GlbNode],
     opts: &GlbOptions,
     by_corner: bool,
+    auto_tangents: bool,
 ) -> Result<Vec<u8>, String> {
     let prepared: Vec<(Arc<PolyMesh>, Vec3)> = nodes
         .iter()
@@ -239,7 +249,9 @@ fn write_glb_nodes_with_mode(
         by_corner,
         ..Default::default()
     };
-    let glb = write_scene_glb_bytes_with_options(&wrapped, opts.unit, scene_opts)?;
+    let glb = write_grouped_scene_glb_with_tangents(
+        &wrapped, opts.unit, scene_opts, &Default::default(), auto_tangents,
+    )?;
     let extras: Vec<(&str, serde_json::Value)> = nodes
         .iter()
         .filter_map(|n| n.extras.clone().map(|e| (n.name, e)))

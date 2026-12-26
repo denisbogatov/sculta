@@ -522,7 +522,15 @@ fn require_ancestry(old: &Transfer, current: &[Face]) -> Result<(), String> {
                 seams.push(f.flags.get(i).is_some_and(|mask| mask & 2 != 0));
             }
         }
-        crate::uv::layout::cut_signature(&uv, &seams, &ids, &rings)
+        let effective = crate::uv::layout::cut_signature(&uv, &seams, &ids, &rings)?;
+        // A stored seam can hide a new physical split or weld under the same mark.
+        let physical = if seams.contains(&true) {
+            seams.fill(false);
+            Some(crate::uv::layout::cut_signature(&uv, &seams, &ids, &rings)?)
+        } else {
+            None
+        };
+        Ok::<_, String>((effective, physical))
     };
     if signature(&old.faces)? != signature(current)? {
         return Err("UV cuts changed. Repair the mark explicitly".into());
@@ -1038,6 +1046,10 @@ fn read_texel(
     color: &str,
     coverage: Option<&str>,
 ) -> Result<[u8; 4], String> {
+    let byte = |image: &str, at: usize| {
+        let pair = image.get(at..at + 2).ok_or("Malformed pixel buffer")?;
+        u8::from_str_radix(pair, 16).map_err(|_| "Invalid pixel byte")
+    };
     let read = |image: &str| -> Result<[u8; 4], String> {
         if image.len() != size * size * 8 {
             return Err("Unexpected atlas readback size".into());
@@ -1045,19 +1057,22 @@ fn read_texel(
         let offset = index * 8;
         let mut rgba = [0; 4];
         for (i, c) in rgba.iter_mut().enumerate() {
-            let at = offset + i * 2;
-            let pair = image.get(at..at + 2).ok_or("Malformed pixel buffer")?;
-            *c = u8::from_str_radix(pair, 16).map_err(|_| "Invalid pixel byte")?;
+            *c = byte(image, offset + i * 2)?;
         }
         Ok(rgba)
     };
     let mut rgba8 = read(color)?;
     if let Some(alpha) = coverage {
-        let [r, g, b, _] = read(alpha)?;
-        if r != g || g != b {
-            return Err("Expected grayscale coverage".into());
-        }
-        rgba8[3] = r;
+        // A scalar coverage readback may arrive packed as R8 instead of RGBA8.
+        rgba8[3] = if alpha.len() == size * size * 2 {
+            byte(alpha, index * 2)?
+        } else {
+            let [r, g, b, _] = read(alpha)?;
+            if r != g || g != b {
+                return Err("Expected grayscale coverage".into());
+            }
+            r
+        };
     }
     Ok(rgba8)
 }
@@ -1095,4 +1110,79 @@ pub fn tip_alpha8(size: usize, image: &str) -> Result<Vec<u8>, String> {
         return Err("Brush tip has no coverage".into());
     }
     Ok(mask)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recolor {
+    pub role: String,
+    pub slot: u32,
+    pub pigment: String,
+    pub rgb: [f64; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaletteEdit {
+    pub binding: String,
+    pub expected: String,
+    pub faces: Vec<Face>,
+    pub regions: Vec<(String, u32)>,
+    pub palette: HashMap<String, [f64; 3]>,
+    pub marks: Vec<LayerEntry>,
+    pub recolor: Recolor,
+}
+
+/// Permit a palette change only when every use stays inside the named region.
+/// Even hidden references must remain protected when later unmuted.
+pub fn recolor(input: PaletteEdit) -> Result<HashMap<String, [f64; 3]>, String> {
+    if input.binding.is_empty() || input.binding != input.expected {
+        return Err("Stale paint binding".into());
+    }
+    let edit = input.recolor;
+    if edit.role.is_empty()
+        || edit.pigment.is_empty()
+        || !edit.rgb.into_iter().all(unit)
+        || !(1..=65536).contains(&input.faces.len())
+        || input.faces.len() != input.regions.len()
+    {
+        return Err("Select a material region and valid replacement color".into());
+    }
+    let old = input
+        .palette
+        .get(&edit.pigment)
+        .ok_or("Unknown paint pigment")?;
+    if *old == edit.rgb {
+        return Err("Choose a different pigment color".into());
+    }
+    index_faces(&input.faces)?;
+    let allowed: HashSet<_> = input
+        .faces
+        .iter()
+        .zip(&input.regions)
+        .filter(|(face, (role, slot))| face.writable && *role == edit.role && *slot == edit.slot)
+        .map(|(face, _)| &face.id)
+        .collect();
+    let mut used = false;
+    for layer in ordered_layers(input.marks)? {
+        let endpoint = matches!(&layer.fill,Some(Fill::AtlasRamp{to,..}) if *to==edit.pigment);
+        if layer.pigment != edit.pigment && !endpoint {
+            continue;
+        }
+        let original = layer.mirror.as_ref().is_none_or(|m| m.linked);
+        if original && layer.spans.iter().any(|span| !allowed.contains(&span.face))
+            || layer
+                .mirror
+                .as_ref()
+                .is_some_and(|m| m.targets.iter().any(|id| !allowed.contains(id)))
+        {
+            return Err(format!("Layer {} uses this pigment outside the selected role and slot. Assign it a separate pigment first",layer.id));
+        }
+        used |=
+            !layer.hidden && !layer.brush.as_ref().is_some_and(|b| b.erase) && layer.opacity > 0.;
+    }
+    if !used {
+        return Err("Choose a pigment used by a visible paint layer".into());
+    }
+    Ok(HashMap::from([(edit.pigment, edit.rgb)]))
 }

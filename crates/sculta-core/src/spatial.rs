@@ -2089,6 +2089,25 @@ impl SurfaceOrder {
     }
 }
 
+/// Rank candidate boxes by a lower bound, retaining source order on ties.
+/// The radius is linear and inclusive. A candidate still requires a surface query.
+pub fn rank_box_gaps(
+    source: Aabb,
+    candidates: impl IntoIterator<Item = Aabb>,
+    radius: f64,
+) -> Result<Vec<(usize, f64, bool)>, String> {
+    if !radius.is_finite() || radius < 0. {
+        return Err("invalid search radius".into());
+    }
+    let mut ranked = Vec::new();
+    for (index, other) in candidates.into_iter().enumerate() {
+        let [squared, distance] = box_gap(source, other)?;
+        ranked.push((index, squared, distance <= radius));
+    }
+    ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Ok(ranked)
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -5709,6 +5728,40 @@ pub struct FacePatch {
     pub ids: Vec<usize>,
     pub vertices: Vec<usize>,
     pub faces: Vec<Vec<usize>>,
+}
+
+/// Resolve a complete point selection to one polygon and return its
+/// corner addresses in selection order, independent of the starting edge.
+pub fn selected_polygon(
+    faces: &[Vec<usize>],
+    selection: &[usize],
+) -> Result<(usize, Vec<usize>), String> {
+    let slots: std::collections::HashMap<_, _> = selection
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, v)| (v, i))
+        .collect();
+    if selection.len() < 3 || selection.len() != slots.len() {
+        return Err("expected distinct polygon points".into());
+    }
+    let mut matched = None;
+    for (face, row) in faces.iter().enumerate() {
+        if row.len() != selection.len() || !row.iter().all(|v| slots.contains_key(v)) {
+            continue;
+        }
+        let mut corners = vec![usize::MAX; row.len()];
+        for (corner, v) in row.iter().enumerate() {
+            corners[slots[v]] = corner;
+        }
+        if corners.contains(&usize::MAX) {
+            continue;
+        }
+        if matched.replace((face, corners)).is_some() {
+            return Err("ambiguous polygon selection".into());
+        }
+    }
+    matched.ok_or_else(|| "missing selected polygon".into())
 }
 
 /// A regular closed loop and the four off-loop neighbors of its first
