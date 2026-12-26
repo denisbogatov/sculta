@@ -4603,7 +4603,7 @@ pub fn verify_patch_chart(
 /// m.verts.extend(base);
 /// m.verts.extend(base.map(|p|p-Vec3::Z*0.02));
 /// for q in [[0,1,4,3],[1,2,5,4],[2,0,3,5]]{m.add_face(q,0,None);}
-/// m.add_face([3,4,5],0,None);
+/// m.add_face(vec![3,4,5],0,None);
 /// assert!(observed_depth(&base,&m,0,-0.02,1e-6));
 /// assert!(!observed_depth(&base,&m,0,0.02,1e-6));
 /// m.verts[5].z=0.;
@@ -4676,6 +4676,150 @@ pub fn observed_depth(
         }
     }
     true
+}
+
+/// Oriented area contributions from a single precision index buffer.
+/// Reverse the winding for display after evaluating the input differences.
+/// Keeps the original arithmetic origin for thin, oblique triangles.
+pub fn indexed_directions(
+    points: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    reverse: bool,
+) -> Result<Vec<[f32; 3]>, String> {
+    let mut result = vec![[0f32; 3]; points.len()];
+    let mut contributions = Vec::with_capacity(triangles.len());
+    for &[a, b, c] in triangles {
+        let point = |i: u32| {
+            points
+                .get(i as usize)
+                .copied()
+                .ok_or("missing indexed point")
+        };
+        let p = point(a)?;
+        let q = point(b)?;
+        let r = point(c)?;
+        let mut area = [0f32; 3];
+        for (i, t) in area.iter_mut().enumerate() {
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            let v = (q[j] - p[j]) * (r[k] - p[k]) - (q[k] - p[k]) * (r[j] - p[j]);
+            if !v.is_finite() {
+                return Err("nonfinite triangle".into());
+            }
+            *t = if reverse { v } else { -v };
+        }
+        contributions.push(area);
+    }
+    for i in 0..3 {
+        for (tri, row) in triangles.iter().zip(&contributions) {
+            let id = tri[if reverse { 2 - i } else { i }] as usize;
+            for (dst, &v) in result[id].iter_mut().zip(row) {
+                *dst += v;
+            }
+        }
+    }
+    for row in &mut result {
+        let d = row.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-10);
+        if !d.is_finite() {
+            return Err("nonfinite indexed normal".into());
+        }
+        for v in row {
+            *v /= d;
+        }
+    }
+    Ok(result)
+}
+
+/// Resolve a geometric wall direction only when the entire drawn quad
+/// reproduces its normals from the saved triangles. The winding must point
+/// out of the verified plane on both sides of the diagonal.
+pub fn wall_witness(
+    ring: &[[f32; 3]; 4],
+    order: &[u32],
+    display: &[[f32; 3]],
+    axis: [f64; 3],
+) -> bool {
+    if order.len() != 6 || display.len() != 4 {
+        return false;
+    }
+    let direction = Vec3::from_array(axis);
+    let Ok(normal) = ring_unit(&ring.map(|p| p.map(f64::from))) else {
+        return false;
+    };
+    if !direction.is_finite() || (normal - direction).len() > 1e-6 {
+        return false;
+    }
+    let mut triangles = vec![
+        [order[0], order[1], order[2]],
+        [order[3], order[4], order[5]],
+    ];
+    let ids = [0, 1, 2, 3];
+    if crate::boundary::draw_corner_order(ring, &[4], &ids, ring, &triangles).is_err() {
+        return false;
+    }
+    for &[a, b, c] in &triangles {
+        let at = |i: u32| Vec3::from_array(ring[i as usize].map(f64::from));
+        if (at(c) - at(a)).cross(at(b) - at(a)).dot(direction) <= 0. {
+            return false;
+        }
+    }
+    if indexed_directions(ring, &triangles, false).is_ok_and(|v| v == display) {
+        return true;
+    }
+    for t in &mut triangles {
+        t.reverse();
+    }
+    indexed_directions(ring, &triangles, true).is_ok_and(|v| v == display)
+}
+
+/// Canonicalize only proved geometric display samples on new side faces.
+/// Preserve arbitrary authored directions elsewhere for subsequent checks.
+///
+/// ```
+/// use sculta_core::spatial::wall_witness;
+/// let ring=[[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]];
+/// let mut samples=[[0.,0.,1.];4];
+/// let indices=[2,1,0,3,2,0];
+/// assert!(wall_witness(&ring,&indices,&samples,[0.,0.,1.]));
+/// samples[1]=[0.,1.,0.];
+/// assert!(!wall_witness(&ring,&indices,&samples,[0.,0.,1.]));
+/// ```
+pub fn canonical_sides(
+    offsets: &[usize],
+    walls: &[usize],
+    axes: &[[f64; 3]],
+    vertices: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    normals: &mut [[f32; 3]],
+) -> Result<(), String> {
+    if offsets.first() != Some(&0)
+        || offsets.last() != Some(&vertices.len())
+        || vertices.len() != normals.len()
+        || axes.len() != walls.len()
+    {
+        return Err("invalid side layout".into());
+    }
+    let sizes = offsets
+        .windows(2)
+        .map(|p| {
+            p[1].checked_sub(p[0])
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("invalid face sizes")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = (0..vertices.len()).map(|i| i as u32).collect::<Vec<_>>();
+    let rows = crate::boundary::draw_corner_order(vertices, &sizes, &ids, vertices, indices)?;
+    for (&id, &axis) in walls.iter().zip(axes) {
+        let order = rows.get(id).ok_or("missing side")?;
+        let span = offsets[id]..offsets[id + 1];
+        let ring = vertices[span.clone()]
+            .try_into()
+            .map_err(|_| "expected four side corners")?;
+        if wall_witness(ring, order, &normals[span.clone()], axis) {
+            normals[span].fill(axis.map(|v| v as f32));
+        }
+    }
+    Ok(())
 }
 
 #[inline]
