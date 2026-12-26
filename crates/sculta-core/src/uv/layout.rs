@@ -46,6 +46,23 @@ pub struct Fit {
     pub normalized_density: f64,
 }
 
+/// Recover a physical density after a common-scale placement. Outline and
+/// panel charts need the caller's mesh validity checks in both coordinate sets.
+#[derive(Clone, Copy)]
+pub enum Restoration {
+    SeparateQuads(f64),
+    Outlines(f64),
+    Panels(f64),
+}
+
+pub struct ChartPacking<'a> {
+    pub faces: &'a [usize],
+    pub relative: bool,
+    pub quarter_turns: bool,
+    pub margin: f64,
+    pub restore: Option<Restoration>,
+}
+
 /// A point footprint can occur in a palette atlas, including off-tile.
 /// A line has distinct coordinates even though it also has zero area.
 pub enum SampleAddress {
@@ -301,6 +318,18 @@ impl Atlas {
         pixels: u32,
         goal: DensityGoal<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        let output = Self::scaled_coordinates(mesh, data, seams, pixels, goal)?;
+        verify_indexed_borders(mesh, data, &output.0)?;
+        Ok(output)
+    }
+
+    fn scaled_coordinates(
+        mesh: &PolyMesh,
+        data: &[[f32; 2]],
+        seams: &[bool],
+        pixels: u32,
+        goal: DensityGoal<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use DensityGoal::*;
         let input = Self::analyze(mesh, data, seams, pixels)?;
         let enabled = match goal {
@@ -467,6 +496,87 @@ impl Atlas {
         Ok(())
     }
 
+    /// Validate the requested subset and the proof required for its chart shape.
+    pub fn pack_selection(
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        request: ChartPacking<'_>,
+        validate: impl Fn(CapGeometry) -> Result<(), String>,
+    ) -> Result<Fit, String> {
+        use Restoration::*;
+        let ChartPacking {
+            faces,
+            relative,
+            quarter_turns,
+            margin,
+            restore,
+        } = request;
+        if faces.is_empty() || !(0.0..=0.1).contains(&margin) {
+            return Err("select whole islands with a margin between 0 and 0.1".into());
+        }
+        let input = Self::analyze(mesh, uv, seams, 1)?;
+        let selected = input.selected_charts(faces)?;
+        let separate = matches!(restore, Some(SeparateQuads(_)));
+        let budget = if separate { 256 } else { 128 };
+        if selected.len() > budget || selected.iter().any(|&i| input.area[i] <= 0.) {
+            return Err(format!("expected at most {budget} nonempty charts"));
+        }
+        let density = match restore {
+            None => None,
+            Some(SeparateQuads(rate) | Outlines(rate) | Panels(rate)) => {
+                if quarter_turns
+                    || !relative
+                    || faces.len() != mesh.faces.len()
+                    || !(1e-6..=100.).contains(&rate)
+                {
+                    return Err("density recovery requires a complete fixed relative packing and a valid target".into());
+                }
+                let min = if matches!(restore, Some(Panels(_))) {
+                    3
+                } else {
+                    4
+                };
+                if faces.len() > budget
+                    || mesh
+                        .faces
+                        .iter()
+                        .any(|f| !(min..=4).contains(&f.verts.len()))
+                {
+                    return Err(format!(
+                        "expected up to {budget} polygons with {min} to 4 sides"
+                    ));
+                }
+                if separate && (selected.len() != faces.len() || seams.contains(&false)) {
+                    return Err("each quad must be an individually marked island".into());
+                }
+                Some(rate)
+            }
+        };
+        let check = |atlas: &Self, data: &[[f32; 2]]| -> Result<(), String> {
+            if let Some(Outlines(_) | Panels(_)) = restore {
+                let panels = matches!(restore, Some(Panels(_)));
+                for &id in &selected {
+                    validate(atlas.cap_geometry(mesh, data, seams, id, panels)?)?;
+                }
+            }
+            Ok(())
+        };
+        check(&input, uv)?;
+        let padding = if relative {
+            Padding::Relative {
+                fraction: margin,
+                rectangular: restore.is_none(),
+            }
+        } else {
+            Padding::Tile(margin)
+        };
+        let result = input.fit(mesh, uv, seams, &selected, padding, quarter_turns, density)?;
+        check(&result.measurement, &result.coordinates)?;
+        verify_indexed_borders(mesh, uv, &result.coordinates)?;
+        Ok(result)
+    }
+
     /// Find a common scale for complete islands, optionally allowing quarter turns.
     pub fn fit(
         &self,
@@ -618,6 +728,21 @@ impl Atlas {
     /// Repack complete charts at the requested square resolution. Discontinuities
     /// must survive conversion to f32, even when the gutter is zero.
     pub fn pack_pixels(
+        &self,
+        mesh: &PolyMesh,
+        coordinates: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        corners: &[Vec<u64>],
+        pixels: u32,
+        placement: PixelPlacement<'_>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        let packed = self.place_pixels(mesh, coordinates, seams, keys, corners, pixels, placement)?;
+        verify_physical_change(coordinates, &packed.0, keys, corners, None)?;
+        Ok(packed)
+    }
+
+    fn place_pixels(
         &self,
         mesh: &PolyMesh,
         coordinates: &[[f32; 2]],
@@ -1070,7 +1195,9 @@ impl Atlas {
                 .then(|| super::chart_uv_distortion(mesh, ring, &tris, &coords).0);
             let signed_area = polygon_measure(&uv[self.rings[i].clone()], &mut polygon);
             let local_texels_per_unit = mean_stretch
-                .map(|_| (signed_area.abs() / mesh.face_area(i)).sqrt() * f64::from(self.resolution))
+                .map(|_| {
+                    (signed_area.abs() / mesh.face_area(i)).sqrt() * f64::from(self.resolution)
+                })
                 .filter(|rate| rate.is_finite() && *rate > 0.);
             result.push(Facet {
                 polygon: polygons[i],
@@ -1796,6 +1923,21 @@ impl Side {
     }
 }
 
+/// Indexed operands use ordered mesh indices as the local address space.
+fn verify_indexed_borders(
+    mesh: &PolyMesh,
+    before: &[[f32; 2]],
+    after: &[[f32; 2]],
+) -> Result<(), String> {
+    let keys: Vec<_> = (0..mesh.faces.len() as u64).collect();
+    let rings: Vec<Vec<_>> = mesh
+        .faces
+        .iter()
+        .map(|face| face.verts.iter().map(|&v| v as u64).collect())
+        .collect();
+    verify_physical_change(before, after, &keys, &rings, None)
+}
+
 /// A marked but coincident border is already a chart boundary. Only an
 /// explicit border operation may change its physical continuity.
 fn verify_physical_change(
@@ -2134,7 +2276,8 @@ pub struct Unfold<'a> {
 
 struct PinSelection {
     indices: Vec<usize>,
-    original: HashMap<usize, [f32; 2]>,
+    domain: PolyMesh,
+    original: Vec<[f32; 2]>,
     slots: [usize; 2],
 }
 
@@ -2158,34 +2301,44 @@ impl Atlas {
         if indices.is_empty() || indices.len() != targets.len() || target.len() != indices.len() {
             return Err("select distinct polygons of one UV island".into());
         }
-        let facets = self.inspect(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
+        self.inspect(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
         let chart = self.labels[indices[0]];
         if indices.len() != self.groups[chart].len()
             || indices.iter().any(|&i| self.labels[i] != chart)
         {
             return Err("select exactly one complete UV island".into());
         }
-        // The public chart solver identifies its vertices by mesh indices.
-        // A slit within one component needs a cut mesh before it can be solved.
-        for f in &facets {
-            if f.cuts
-                .iter()
-                .zip(&f.neighbors)
-                .any(|(&cut, neighbor)| cut && neighbor.is_some_and(|id| target.contains(&id)))
-            {
-                return Err(format!("internal cut at polygon {}", f.polygon));
+        // A chart can loop back to the same mesh point across a slit.
+        // Join only corners linked by an uncut fan, never by position.
+        use crate::invariants::{dsu_find, dsu_union};
+        let count = u32::try_from(uv.len()).map_err(|_| "too many solve corners")?;
+        let mut parent: Vec<_> = (0..count).collect();
+        let sides = directed_sides(keys, ids, uv.len())?;
+        for (&(a, b), side) in &sides {
+            let Some(mate) = sides.get(&(b, a)) else {
+                continue;
+            };
+            if a < b && target.contains(&side.owner) && !side.cut(Some(mate), uv, seams) {
+                dsu_union(&mut parent, side.from as u32, mate.to as u32);
+                dsu_union(&mut parent, side.to as u32, mate.from as u32);
             }
         }
-        let mut original = HashMap::new();
+        let mut domain = PolyMesh::new();
+        let mut original = Vec::new();
+        let mut vertices = HashMap::new();
         let mut addresses = HashMap::new();
         for &i in &indices {
+            let mut ring = Vec::new();
             for (j, &v) in mesh.faces[i].verts.iter().enumerate() {
                 let k = self.rings[i].start + j;
-                if original.insert(v, uv[k]).is_some_and(|p| p != uv[k]) {
-                    return Err(format!("split point inside polygon {}", keys[i]));
-                }
+                let root = dsu_find(&mut parent, k as u32);
+                ring.push(*vertices.entry(root).or_insert_with(|| {
+                    original.push(uv[k]);
+                    domain.add_vert(mesh.verts[v])
+                }));
                 addresses.insert([keys[i], ids[i][j]], k);
             }
+            domain.add_face(ring, 0, None);
         }
         let [Some(&a), Some(&b)] = anchors.map(|key| addresses.get(&key)) else {
             return Err("anchor is not a selected polygon corner".into());
@@ -2195,12 +2348,13 @@ impl Atlas {
         }
         Ok(PinSelection {
             indices,
+            domain,
             original,
             slots: [a, b],
         })
     }
 
-    /// Resolve directed addresses against one complete uncut solve domain.
+    /// Resolve directed addresses against one complete island.
     pub fn pin_positions(
         &self,
         mesh: &PolyMesh,
@@ -2228,45 +2382,39 @@ impl Atlas {
         use crate::math::Vec3;
         let PinSelection {
             indices,
+            domain,
             original,
             slots: [a, b],
         } = self.pin_selection(mesh, uv, seams, keys, ids, edit.targets, edit.anchors)?;
         let mut solved = vec![[0.; 2]; uv.len()];
         if edit.relax {
-            let mut verts = Vec::new();
-            let mut map = HashMap::new();
+            let verts: Vec<_> = (0..domain.verts.len()).collect();
             let mut tris = Vec::new();
             let mut surface = 0.;
-            for &i in &indices {
-                let ring = &mesh.faces[i].verts;
-                for &v in ring {
-                    map.entry(v).or_insert_with(|| {
-                        verts.push(v);
-                        verts.len() - 1
-                    });
-                }
-                surface += mesh.face_area(i);
-                for tri in mesh.triangulate_face_corners(i) {
-                    tris.push(tri.map(|j| map[&ring[j]]));
+            for (i, face) in domain.faces.iter().enumerate() {
+                surface += domain.face_area(i);
+                for tri in domain.triangulate_face_corners(i) {
+                    tris.push(tri.map(|j| face.verts[j]));
                 }
             }
-            let mut values: Vec<_> = verts.iter().map(|v| original[v].map(f64::from)).collect();
-            if !super::relax_chart_arap(mesh, &verts, &tris, &mut values, surface, 5) {
+            let mut values: Vec<_> = original.iter().map(|uv| uv.map(f64::from)).collect();
+            if !super::relax_chart_arap(&domain, &verts, &tris, &mut values, surface, 5) {
                 return Err("no fold-safe relaxation step".into());
             }
-            for &i in &indices {
-                for (j, &v) in mesh.faces[i].verts.iter().enumerate() {
-                    solved[self.rings[i].start + j] = values[map[&v]];
+            for (&i, face) in indices.iter().zip(&domain.faces) {
+                for (j, &v) in face.verts.iter().enumerate() {
+                    solved[self.rings[i].start + j] = values[v];
                 }
             }
         } else {
-            let result = super::solve_chart_lscm(mesh, &indices);
+            let faces: Vec<_> = (0..indices.len()).collect();
+            let result = super::solve_chart_lscm(&domain, &faces);
             if result.bad_tris != 0 {
                 return Err("unfold produced inverted or collapsed triangles".into());
             }
             for (&i, local) in result.faces.iter().zip(&result.face_local_verts) {
                 for (j, &v) in local.iter().enumerate() {
-                    solved[self.rings[i].start + j] = result.uvs[v];
+                    solved[self.rings[indices[i]].start + j] = result.uvs[v];
                 }
             }
         }
@@ -2499,6 +2647,98 @@ pub fn project_seams(
     Ok((coords, result))
 }
 
+/// Independent planar charts for a complete generated quad mesh.
+pub enum QuadProjection {
+    Rectangular,
+    Faceted,
+    Split,
+}
+
+impl QuadProjection {
+    /// Explicit cuts are needed before validating coincident points on
+    /// independent sheets. Other projections derive cuts from the mesh.
+    pub fn initial_seams(&self, corners: usize) -> Option<Vec<bool>> {
+        matches!(self, Self::Split).then(|| vec![true; corners])
+    }
+}
+
+pub struct QuadLayout {
+    pub packed: Fit,
+    pub seams: Vec<bool>,
+    pub threshold: Option<f64>,
+}
+
+pub fn layout_quads(
+    mesh: &PolyMesh,
+    selection: &[usize],
+    sizes: &[(usize, usize)],
+    mode: QuadProjection,
+    margin: f64,
+) -> Result<QuadLayout, String> {
+    let count = mesh.faces.len();
+    if !sizes.contains(&(count, mesh.verts.len()))
+        || !(1..=128).contains(&count)
+        || mesh.faces.iter().any(|face| face.verts.len() != 4)
+        || selection.iter().copied().ne(0..count)
+        || !(margin > 0. && margin <= 0.1)
+    {
+        return Err("select a complete quad shell with positive margin up to 0.1".into());
+    }
+    let threshold = match mode {
+        QuadProjection::Rectangular => Some(1.),
+        QuadProjection::Faceted => Some(0.),
+        QuadProjection::Split => None,
+    };
+    let seams = match threshold {
+        Some(angle) => mark_dihedral(mesh, &vec![false; count * 4], angle)?,
+        None => mode
+            .initial_seams(count * 4)
+            .ok_or("missing initial cuts")?,
+    };
+    if let Some(side) = seams.iter().position(|&cut| !cut) {
+        return Err(format!(
+            "expected a separate chart at polygon {}, side {}",
+            side / 4,
+            side % 4
+        ));
+    }
+    let (mut uv, flat) = project_seams(mesh, &seams, false)?;
+    if matches!(mode, QuadProjection::Rectangular) {
+        uv = flat.straighten(mesh, &uv, &seams, 1, selection)?.0;
+    }
+    // Independent projections may temporarily coincide before placement.
+    // Physical separation is verified on the first stored layout below.
+    let (even, atlas) = Atlas::scaled_coordinates(mesh, &uv, &seams, 1, DensityGoal::ConserveArea)?;
+    let charts = atlas.selected_charts(selection)?;
+    let packed = atlas.fit(
+        mesh,
+        &even,
+        &seams,
+        &charts,
+        Padding::Tile(margin),
+        true,
+        None,
+    )?;
+    let stored = &packed.measurement;
+    // A marked edge alone is not proof of a physical discontinuity.
+    let physical = super::indexed_islands(mesh, &packed.coordinates, &vec![false; seams.len()])?;
+    if stored.groups.len() != count
+        || physical.len() != count
+        || !stored.in_unit_square()
+        || stored
+            .texels_per_unit
+            .iter()
+            .any(|&v| !v.is_finite() || v <= 0.)
+    {
+        return Err("expected separate nondegenerate charts inside the atlas".into());
+    }
+    Ok(QuadLayout {
+        packed,
+        seams,
+        threshold,
+    })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Projection {
@@ -2691,7 +2931,9 @@ pub fn project(
         }
         _ => project_seams(mesh, seams, matches!(method, Projection::Strip))?,
     };
-    let (stored, packed) = initial.pack_pixels(
+    // Projected planes can coincide before their first placement. Compare
+    // the requested cuts against the physical border of the stored result.
+    let (stored, packed) = initial.place_pixels(
         mesh,
         &coords,
         &cuts,
@@ -2709,7 +2951,7 @@ pub fn project(
     )?;
     let result = Atlas::analyze(mesh, &stored, seams, pixels)?;
     if result.labels != packed.labels
-        || cut_signature(&stored, seams, keys, corners)?
+        || cut_signature(&stored, &vec![false; stored.len()], keys, corners)?
             != cut_signature(&stored, &cuts, keys, corners)?
     {
         return Err("projected chart boundaries did not survive storage".into());

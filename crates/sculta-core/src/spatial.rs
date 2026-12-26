@@ -2562,6 +2562,10 @@ pub struct WitnessSampling {
 }
 
 impl WitnessSampling {
+    fn overview_scale(size: f64, span: f64) -> f64 {
+        0.92 * size / span
+    }
+
     pub fn unproject(&self, samples: &[[f64; 3]], out: &mut [[f64; 5]]) -> Result<(), String> {
         if samples.len() != out.len() || !self.center.is_finite()
             || self.axes.iter().flatten().chain(&self.crop).any(|x| !x.is_finite())
@@ -2573,7 +2577,7 @@ impl WitnessSampling {
         }
         let [right, up, forward] = self.axes.map(Vec3::from_array);
         let n = 2. * self.size;
-        let scale = 0.92 * self.size / self.span;
+        let scale = Self::overview_scale(self.size, self.span);
         for (&[x, y, depth], result) in samples.iter().zip(out) {
             if x < 0. || x >= n || y < 0. || y >= n || x.fract() != 0. || y.fract() != 0.
                 || !depth.is_finite()
@@ -2602,6 +2606,55 @@ impl WitnessSampling {
                        (x / 2.).floor() - self.crop[0], (y / 2.).floor() - self.crop[1]];
         }
         Ok(())
+    }
+}
+
+impl WitnessMap {
+    /// Display crop of a two-times supersampled view, including the existing
+    /// four-percent margin. Bounds are raster edges, not sample centres.
+    pub fn overview_crop(
+        low: [f64; 2],
+        high: [f64; 2],
+        size: u32,
+    ) -> Result<[u32; 4], String> {
+        if size == 0 || low.iter().chain(&high).any(|x| !x.is_finite())
+            || low[0] > high[0] || low[1] > high[1]
+        {
+            return Err("invalid overview bounds".into());
+        }
+        let pad = (size as f64 * 0.04).ceil();
+        let [left, top] = low.map(|x| ((x / 2.).floor() - pad).max(0.) as u32);
+        let [right, bottom] = high.map(|x| ((x / 2.).ceil() + pad).min(size as f64) as u32);
+        if left >= right || top >= bottom {
+            return Err("empty overview crop".into());
+        }
+        Ok([left, top, right, bottom])
+    }
+
+    pub fn overview(
+        axes: [[f64; 3]; 3],
+        center: [f64; 3],
+        span: f64,
+        size: u32,
+        crop: [u32; 4],
+    ) -> Result<(Self, f64), String> {
+        let side = size as f64;
+        let scale = WitnessSampling::overview_scale(side, span);
+        let lens = [0., scale, side / 2., side / 2.];
+        let offset = [crop[0] as f64, crop[1] as f64];
+        let map = Self::from_view(axes, center, lens, side, offset, None)?;
+        Ok((map, 1000. / scale))
+    }
+}
+
+impl CircularWitness {
+    /// Width of the inspection section around an already measured opening.
+    pub fn section_span_mm(&self) -> Result<f64, String> {
+        let span = self.diameter * 1.7;
+        if !span.is_finite() {
+            return Err("invalid section span".into());
+        }
+        Ok(span)
     }
 }
 

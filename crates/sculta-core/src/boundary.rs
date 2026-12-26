@@ -6050,3 +6050,158 @@ impl ChartLayout {
         self.windows(points, step, guides)
     }
 }
+
+/// Source of perimeters for in-place retessellation or closure.
+/// Both variants use original, zero-based indices.
+pub enum PatchSource<'a> {
+    Regions(&'a [usize]),
+    Borders(&'a [[usize; 2]]),
+}
+/// A disjoint replacement with an explicit data donor.
+pub struct PatchRun {
+    pub perimeter: Vec<usize>,
+    pub donor: usize,
+    pub output: std::ops::Range<usize>,
+}
+/// Maximum output size and separation work, checked before tessellation.
+pub struct PatchCapacity {
+    pub polygons: usize,
+    pub corners: usize,
+    pub comparisons: usize,
+    pub payload_bytes: usize,
+}
+/// Ordered source spans for surviving faces, followed by new polygon runs.
+/// New faces have a polygon donor but no inherited corner samples.
+pub struct PatchPlan {
+    pub kept: Vec<(usize, std::ops::Range<usize>)>,
+    pub runs: Vec<PatchRun>,
+    pub generated: std::ops::Range<usize>,
+}
+impl PatchPlan {
+    /// Build against a validated mesh. The label function returns an equality
+    /// key and the number of bytes replicated per output polygon.
+    pub fn build<K: Eq>(
+        mesh: &crate::mesh::PolyMesh,
+        source: PatchSource<'_>,
+        marks: &[&[u8]],
+        label: impl Fn(usize) -> (K, usize),
+        limit: PatchCapacity,
+    ) -> Result<Self, String> {
+        if marks.len() != mesh.faces.len() {
+            return Err("missing polygon mark rows".into());
+        }
+        let mut replaced = vec![false; mesh.faces.len()];
+        let mut runs = Vec::new();
+        match source {
+            PatchSource::Borders(edges) => {
+                for path in selected_openings(&mesh.build_adjacency(), edges)? {
+                    let size = path.tile_count()?;
+                    let donor = *path.walls.first().ok_or("missing adjacent face")?;
+                    runs.push(PatchRun {
+                        perimeter: path.vertices,
+                        donor,
+                        output: 0..size,
+                    });
+                }
+            }
+            PatchSource::Regions(ids) => {
+                for patch in panel_regions(mesh, ids)? {
+                    let donor = patch.faces[0];
+                    let key = label(donor).0;
+                    for face in patch.faces {
+                        if label(face).0 != key
+                            || (patch.perimeter.len() != 5 && marks[face].iter().any(|&x| x != 0))
+                        {
+                            return Err("incompatible region labels or marks".into());
+                        }
+                        replaced[face] = true;
+                    }
+                    runs.push(PatchRun {
+                        perimeter: patch.perimeter,
+                        donor,
+                        output: 0..patch.tiles,
+                    });
+                }
+            }
+        }
+        if runs.is_empty() {
+            return Err("empty patch request".into());
+        }
+        unmarked_perimeters(mesh, runs.iter().map(|r| r.perimeter.as_slice()), marks)?;
+        let mut kept = Vec::new();
+        let mut cursor = 0;
+        let mut corners = 0usize;
+        let err = "replacement exceeds capacity";
+        for (id, face) in mesh.faces.iter().enumerate() {
+            let start = cursor;
+            cursor += face.verts.len();
+            if !replaced[id] {
+                kept.push((id, start..cursor));
+                corners += cursor - start;
+            }
+        }
+        let mut end = kept.len();
+        let mut bytes = limit.payload_bytes;
+        for r in &mut runs {
+            let count = r.output.len();
+            let start = end;
+            end = end.checked_add(count).ok_or(err)?;
+            r.output = start..end;
+            bytes = bytes
+                .checked_sub(count.checked_mul(label(r.donor).1).ok_or(err)?)
+                .ok_or(err)?;
+            corners = corners
+                .checked_add(count.checked_mul(4).ok_or(err)?)
+                .ok_or(err)?;
+        }
+        if end > limit.polygons
+            || corners > limit.corners
+            || corners > limit.comparisons / runs.len()
+        {
+            return Err(err.into());
+        }
+        Ok(Self {
+            generated: kept.len()..end,
+            kept,
+            runs,
+        })
+    }
+    /// Verify ranges and each oriented cap against the final assembled mesh.
+    pub fn check(&self, mesh: &crate::mesh::PolyMesh, epsilon: f64) -> Result<(), String> {
+        if mesh.faces.len() != self.generated.end {
+            return Err("unexpected patch count".into());
+        }
+        for run in &self.runs {
+            let space = if run.perimeter.len() == 5 {
+                PanelSpace::SheetXY
+            } else {
+                PanelSpace::Exterior
+            };
+            verify_exposure(mesh, &run.perimeter, run.output.start, space, epsilon)?;
+        }
+        Ok(())
+    }
+}
+impl PatchRun {
+    /// Map local chart rows back to point labels and projected coordinates.
+    pub fn materialize(&self, cells: &SparseCells) -> Result<Vec<Vec<(usize, [f32; 2])>>, String> {
+        if cells.rows.len() != self.output.len() || cells.chart.local.len() != self.perimeter.len()
+        {
+            return Err("chart does not fit replacement".into());
+        }
+        cells
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&i| {
+                        self.perimeter
+                            .get(i)
+                            .map(|&id| (id, cells.chart.local[i]))
+                            .ok_or_else(|| "unknown chart station".into())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}

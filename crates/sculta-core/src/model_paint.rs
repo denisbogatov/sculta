@@ -368,11 +368,34 @@ pub struct Mirror {
     pub linked: bool,
 }
 
+fn clip_projection(
+    faces: &Atlas<'_>,
+    spans: &mut [Projection],
+    clip: &[Vec<f64>],
+) -> Result<(), String> {
+    if spans.len() != 1 || !(3..=64).contains(&clip.len()) {
+        return Err("Clip one source face with 3..64 convex corners".into());
+    }
+    // Project only after the face and its directed corners passed ownership checks.
+    let face = faces[&spans[0].face].0;
+    let ring = clip
+        .iter()
+        .map(|weights| {
+            let [u, y] = knot(face, weights)?;
+            Ok::<_, String>([u, 1. - y])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    spans[0].edges =
+        convex_outline(&ring).map_err(|_| "Use a strictly convex local mask in perimeter order")?;
+    Ok(())
+}
+
 fn reflected_spans(
     mirror: &Mirror,
     points: &[[f64; 3]],
     faces: &Atlas<'_>,
     spans: &[Span],
+    mut clip: Option<&mut [Vec<f64>]>,
 ) -> Result<Vec<Span>, String> {
     if mirror.targets.len() != spans.len() {
         return Err("Supply one reflected face per span".into());
@@ -410,11 +433,15 @@ fn reflected_spans(
         if offsets.next().is_some() {
             return Err("Ambiguous reflected corners".into());
         }
-        let weights = span
-            .weights
-            .iter()
-            .map(|w| (0..n).map(|i| w[(k + n - i) % n]).collect())
-            .collect();
+        let reflect = |w: &Vec<f64>| (0..n).map(|i| w[(k + n - i) % n]).collect();
+        let weights = span.weights.iter().map(reflect).collect();
+        // The source clip has already passed knot validation. Its perimeter
+        // follows the same reversed corner correspondence as the brush path.
+        if let Some(ring) = clip.as_deref_mut() {
+            for w in ring {
+                *w = reflect(w);
+            }
+        }
         result.push(Span {
             face: id.clone(),
             vertices: target.vertices.clone(),
@@ -724,6 +751,10 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             project_spans(&faces, spans, layer.width, clearance(finish.resolution)?)
         };
         let mut spans = project(&layer.spans)?;
+        let mut clip = layer.clip;
+        if let Some(ring) = &clip {
+            clip_projection(&faces, &mut spans, ring)?;
+        }
         if let Some(mirror) = &layer.mirror {
             if fill.is_some() {
                 return Err("Select whole faces directly for a fill".into());
@@ -732,8 +763,11 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
                 .points
                 .as_deref()
                 .ok_or("Supply model points for reflection")?;
-            let copy = reflected_spans(mirror, points, &faces, &layer.spans)?;
-            let other = project(&copy)?;
+            let copy = reflected_spans(mirror, points, &faces, &layer.spans, clip.as_deref_mut())?;
+            let mut other = project(&copy)?;
+            if let Some(ring) = &clip {
+                clip_projection(&faces, &mut other, ring)?;
+            }
             if mirror.linked {
                 if spans
                     .iter()
@@ -746,23 +780,6 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
             } else {
                 spans = other;
             }
-        }
-        if let Some(clip) = &layer.clip {
-            if layer.mirror.is_some() || spans.len() != 1 || !(3..=64).contains(&clip.len()) {
-                return Err("Clip one unmirrored face with 3..64 convex corners".into());
-            }
-            // Ownership, corner order and convexity of the entire face were checked
-            // above. Convex combinations therefore cannot escape that face.
-            let face = faces[&spans[0].face].0;
-            let ring = clip
-                .iter()
-                .map(|weights| {
-                    let [u, y] = knot(face, weights)?;
-                    Ok::<_, String>([u, 1. - y])
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            spans[0].edges = convex_outline(&ring)
-                .map_err(|_| "Use a strictly convex local mask in perimeter order")?;
         }
         // Visibility must never bypass surface permissions or stale-address checks.
         if layer.hidden {
