@@ -453,6 +453,73 @@ pub enum StripError {
 }
 
 impl Sides<'_> {
+    /// Follow the two ends of a side across regular four-quad fans, or
+    /// along an unbranched boundary. Poles terminate a run. As in opposite,
+    /// the result omits the seed, which still counts towards the budget.
+    pub fn edge_continuation(
+        &self,
+        pairs: &[[u32; 2]],
+        points: usize,
+        seed: u32,
+        budget: usize,
+    ) -> Option<Vec<u32>> {
+        if pairs.len() != self.owners.len() {
+            return None;
+        }
+        let border = self.owners.get(seed as usize)?.len() == 1;
+        let degree = if border { 2 } else { 4 };
+        // One bounded row per vertex. Saturate at a branch instead of
+        // allocating an unbounded list for high-valence vertices.
+        let mut rows = vec![([0u32; 4], 0usize); points];
+        for (i, (&pair, owners)) in pairs.iter().zip(self.owners).enumerate() {
+            for v in pair {
+                let (edges, n) = rows.get_mut(v as usize)?;
+                if !matches!(owners.len(), 1 | 2) || pair[0] == pair[1] {
+                    *n = degree + 1;
+                } else if !border || owners.len() == 1 {
+                    if *n < degree {
+                        edges[*n] = u32::try_from(i).ok()?;
+                    }
+                    *n = (*n + 1).min(degree + 1);
+                }
+            }
+        }
+        expand(pairs.len(), &[seed], budget, |id, push| {
+            for v in pairs[id] {
+                let (edges, n) = &rows[v as usize];
+                if *n != degree {
+                    continue;
+                }
+                if border {
+                    push(if edges[0] == id as u32 {
+                        edges[1]
+                    } else {
+                        edges[0]
+                    })?;
+                    continue;
+                }
+                let faces = |edge: u32| &self.owners[edge as usize];
+                if edges.iter().any(|&edge| {
+                    let row = faces(edge);
+                    row.len() != 2
+                        || row[0] == row[1]
+                        || row
+                            .iter()
+                            .any(|&f| self.spans.get(f).map(Range::len) != Some(4))
+                }) {
+                    continue;
+                }
+                let mut across = edges
+                    .iter()
+                    .filter(|&&edge| faces(edge).iter().all(|f| !self.owners[id].contains(f)));
+                if let (Some(&other), None) = (across.next(), across.next()) {
+                    push(other)?;
+                }
+            }
+            Some(())
+        })
+    }
+
     fn row(&self, face: u32) -> &[usize] {
         &self.indices[self.spans[face as usize].clone()]
     }

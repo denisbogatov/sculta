@@ -1601,25 +1601,68 @@ pub fn recolor(input: PaletteEdit) -> Result<HashMap<String, [f64; 3]>, String> 
         .map(|(face, _)| &face.id)
         .collect();
     let mut used = false;
+    let mut inactive = None;
     for layer in ordered_layers(input.marks)? {
-        let endpoint = matches!(&layer.fill,Some(Fill::AtlasRamp{to,..} | Fill::FaceRamp{to,..}) if *to==edit.pigment);
+        let endpoint = matches!(
+            &layer.fill,
+            Some(Fill::AtlasRamp { to, .. } | Fill::FaceRamp { to, .. }) if *to == edit.pigment
+        );
         if layer.pigment != edit.pigment && !endpoint {
             continue;
         }
         let original = layer.mirror.as_ref().is_none_or(|m| m.linked);
-        if original && layer.spans.iter().any(|span| !allowed.contains(&span.face))
-            || layer
-                .mirror
-                .as_ref()
-                .is_some_and(|m| m.targets.iter().any(|id| !allowed.contains(id)))
+        let location = if original && layer.spans.iter().any(|span| !allowed.contains(&span.face)) {
+            Some("source face")
+        } else if layer
+            .mirror
+            .as_ref()
+            .is_some_and(|m| m.targets.iter().any(|id| !allowed.contains(id)))
         {
-            return Err(format!("Layer {} uses this pigment outside the selected role and slot. Assign it a separate pigment first",layer.id));
+            Some("mirror target")
+        } else {
+            None
+        };
+        if let Some(location) = location {
+            let kind = if layer.hidden {
+                "Hidden layer"
+            } else {
+                "Layer"
+            };
+            return Err(format!(
+                "{kind} {} uses this pigment on a {location} outside the writable role and slot. \
+                 Choose a pigment used only within the selection",
+                layer.id
+            ));
         }
-        used |=
-            !layer.hidden && !layer.brush.as_ref().is_some_and(|b| b.erase) && layer.opacity > 0.;
+        // Keep checking every reference, even after finding an active RGB use.
+        let erase = layer.brush.as_ref().is_some_and(|b| b.erase);
+        if !layer.hidden && !erase && layer.opacity > 0. {
+            used = true;
+        } else if !used && inactive.is_none() {
+            let targets = match layer.mirror {
+                Some(m) if m.linked => "source and mirror",
+                Some(_) => "mirror only",
+                None => "source only",
+            };
+            inactive = Some((layer.id, targets, layer.hidden, erase, layer.alpha));
+        }
     }
     if !used {
-        return Err("Choose a pigment used by a visible paint layer".into());
+        let Some((id, targets, hidden, erase, alpha)) = inactive else {
+            return Err("Choose a pigment used by a paint layer".into());
+        };
+        let reason = if hidden {
+            "is hidden".to_owned()
+        } else if erase {
+            "is an eraser".to_owned()
+        } else if let Some(alpha) = alpha {
+            format!("has zero RGB opacity and separate coverage {alpha}")
+        } else {
+            "has zero effective RGB opacity".to_owned()
+        };
+        return Err(format!(
+            "No active RGB use of this pigment. Layer {id} ({targets}) {reason}"
+        ));
     }
     Ok(HashMap::from([(edit.pigment, edit.rgb)]))
 }

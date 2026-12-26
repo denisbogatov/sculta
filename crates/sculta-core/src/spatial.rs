@@ -6309,6 +6309,33 @@ pub fn flow_sections(
     Ok((span, true, Some((n, pitch))))
 }
 
+/// Reduce consecutive directed length blocks without changing the order
+/// used to rank equal or nearly equal paths in the study report.
+pub fn edge_totals(sizes: &[u32], lengths: &[f64], totals: &mut [f64]) -> Result<(), String> {
+    if sizes.is_empty() || sizes.len() != totals.len() || lengths.len() > 4_000_000
+        || lengths.iter().any(|&v| !v.is_finite() || v < 0.)
+    {
+        return Err("Invalid edge lengths".into());
+    }
+    let mut rest = lengths;
+    for (&size, total) in sizes.iter().zip(totals) {
+        let n = size as usize;
+        if n == 0 || n > rest.len() {
+            return Err("Incomplete edge block".into());
+        }
+        let (values, tail) = rest.split_at(n);
+        *total = edge_mass(values);
+        if !total.is_finite() {
+            return Err("Unrepresentable edge total".into());
+        }
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err("Unassigned edge lengths".into());
+    }
+    Ok(())
+}
+
 /// Ordered path measurements. Directed-edge lengths include the closing
 /// segment of each ring. Its zero chord is not an oriented ring normal.
 pub fn flow_measures(
@@ -6778,6 +6805,74 @@ pub fn feature_section(
 }
 
 /// Edge lengths in input order and linearly interpolated component percentiles.
+/// Index one component in ascending source point order. Edges remain in
+/// discovery order and each local degree counts distinct edges, not uses.
+pub fn feature_incidence(
+    vertices: usize, selected: usize, sizes: &[u32], edges: &[[u32; 4]], uses: &[[u32; 2]],
+    local: &mut [[u32; 2]], points: &mut [[u32; 2]], neighbors: &mut [[u32; 2]],
+    incident: &mut [u32],
+) -> Result<[u32; 4], String> {
+    let ne = edges.len();
+    let nc = uses.len();
+    if !(1..=4_000_000).contains(&nc) || ne == 0 || ne > nc || local.len() != ne
+        || selected > vertices || sizes.is_empty() || sizes.len() > nc / 3
+        || points.len() != vertices.min(nc) || neighbors.len() != if selected == vertices { 0 } else { ne } || incident.len() != sizes.len()
+    {
+        return Err("Invalid component incidence tables".into());
+    }
+    let mut at = 0;
+    let mut nf = 0;
+    local.fill([0; 2]);
+    for &size in sizes {
+        if size < 3 || size as usize > nc - at {
+            return Err("Incomplete component polygon".into());
+        }
+        let end = at + size as usize;
+        let mut hit = false;
+        for &[id, forward] in &uses[at..end] {
+            if id as usize >= ne || forward > 1 {
+                return Err("Invalid component edge use".into());
+            }
+            local[id as usize][0] += 1;
+            hit |= edges[id as usize][1 - forward as usize] as usize == selected;
+        }
+        if hit {
+            incident[nf] = size;
+            nf += 1;
+        }
+        at = end;
+    }
+    if at != nc || local.iter().any(|row| row[0] == 0) {
+        return Err("Incomplete component edge uses".into());
+    }
+    let opened = local.iter().filter(|row| row[0] == 1).count();
+    let mut endpoints = Vec::with_capacity(2 * ne);
+    let mut nn = 0;
+    for (i, &[a, b, _, _]) in edges.iter().enumerate() {
+        if a >= b || b as usize >= vertices {
+            return Err("Invalid component edge endpoints".into());
+        }
+        endpoints.push([a, (2 * i) as u32]);
+        endpoints.push([b, (2 * i + 1) as u32]);
+        if a as usize == selected || b as usize == selected {
+            neighbors[nn] = [if a as usize == selected { b } else { a }, i as u32];
+            nn += 1;
+        }
+    }
+    neighbors[..nn].sort_unstable();
+    endpoints.sort_unstable_by_key(|row| row[0]);
+    let mut np = 0usize;
+    for [id, slot] in endpoints {
+        if np == 0 || points[np - 1][0] != id {
+            *points.get_mut(np).ok_or("Excess component endpoints")? = [id, 0];
+            np += 1;
+        }
+        points[np - 1][1] += 1;
+        local[slot as usize / 2][slot as usize % 2] = (np - 1) as u32;
+    }
+    Ok([np as u32, opened as u32, nn as u32, nf as u32])
+}
+
 /// Report the center, full extents and three lengths in model units.
 pub fn feature_lengths(
     points: &[[f64; 3]], edges: &[[u32; 2]], lengths: &mut [f64],
@@ -7114,6 +7209,73 @@ pub fn feature_region_areas(
         areas[b as usize].total_cmp(&areas[a as usize]).then(a.cmp(&b))
     });
     Ok(total)
+}
+
+/// Directed edge IDs follow first encounter. Keep each incident region once
+/// on an open or branched edge, and omit only paired internal incidences.
+pub fn feature_borders(
+    sizes: &[u32], regions: &[u32], uses: &[[u32; 2]], edges: usize,
+    triangles: &mut [u32], rows: &mut [[u32; 3]],
+) -> Result<usize, String> {
+    let nc = uses.len();
+    if !(1..=4_000_000).contains(&nc) || rows.len() != nc || sizes.len() != regions.len()
+        || sizes.len() > nc / 3 || !(1..=sizes.len()).contains(&triangles.len())
+        || !(1..=nc).contains(&edges)
+    {
+        return Err("Invalid panel incidence tables".into());
+    }
+    triangles.fill(0);
+    let mut start = 0;
+    for (&size, &region) in sizes.iter().zip(regions) {
+        if size < 3 || size as usize > nc - start {
+            return Err("Incomplete panel face".into());
+        }
+        let end = start + size as usize;
+        *triangles.get_mut(region as usize).ok_or("Unknown panel")? += size - 2;
+        for (row, &[edge, sign]) in rows[start..end].iter_mut().zip(&uses[start..end]) {
+            if edge as usize >= edges || sign > 1 {
+                return Err("Invalid panel edge".into());
+            }
+            *row = [edge, region, 0];
+        }
+        start = end;
+    }
+    if start != nc || triangles.contains(&0) {
+        return Err("Incomplete panel assignment".into());
+    }
+    rows.sort_unstable();
+    let mut count = 0;
+    let mut start = 0;
+    for edge in 0..edges as u32 {
+        let mut end = start;
+        while end < nc && rows[end][0] == edge {
+            end += 1;
+        }
+        if end == start {
+            return Err("Missing panel edge".into());
+        }
+        if end - start == 2 {
+            let a = rows[start][1];
+            let b = rows[start + 1][1];
+            if a != b {
+                rows[count] = [edge, a, b + 1];
+                rows[count + 1] = [edge, b, a + 1];
+                count += 2;
+            }
+        } else {
+            let mut last = None;
+            for i in start..end {
+                let region = rows[i][1];
+                if last != Some(region) {
+                    rows[count] = [edge, region, 0];
+                    count += 1;
+                    last = Some(region);
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(count)
 }
 
 /// Traverse soft neighbors breadth-first against each seed's original normal.
