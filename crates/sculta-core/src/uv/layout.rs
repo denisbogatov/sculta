@@ -264,6 +264,12 @@ pub struct Atlas {
 }
 
 impl Atlas {
+    /// Partition an unparameterized mesh using only marked edges. Coincident
+    /// endpoints are temporary and do not assign UVs to the mesh.
+    pub fn from_seams(mesh: &PolyMesh, seams: &[bool]) -> Result<Self, String> {
+        Self::analyze(mesh, &vec![[0.; 2]; seams.len()], seams, 1)
+    }
+
     pub fn analyze(
         mesh: &PolyMesh,
         data: &[[f32; 2]],
@@ -3191,7 +3197,7 @@ pub fn project_seams(
     if seams.len() > 8192 {
         return Err("too many directed corners".into());
     }
-    let topology = Atlas::analyze(mesh, &vec![[0.; 2]; seams.len()], seams, 1)?;
+    let topology = Atlas::from_seams(mesh, seams)?;
     if topology.groups.len() > 128 {
         return Err("too many seam regions".into());
     }

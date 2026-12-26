@@ -6813,16 +6813,126 @@ pub fn feature_lengths(
     Ok(())
 }
 
-/// Collect soft-edge components in seed order. Member order records the
-/// first discovery of each face, before the next LIFO expansion.
-pub fn feature_patches(
-    edges: &[[u32; 4]], classes: &[u8], seeds: &[[u32; 2]],
-    members: &mut [u32], ends: &mut [u32],
-) -> Result<usize, String> {
-    let nf = members.len();
-    if edges.len() != classes.len() || edges.len() > 4_000_000 || nf > 4_000_000
-        || seeds.len() > nf || ends.len() < seeds.len()
+/// Regular coaxial rings in station and radius order. Pairs of rings retain
+/// the first occurrence of their connecting edge in the supplied edge table.
+pub struct FeatureRings {
+    pub axis: usize,
+    pub center: [f64; 2],
+    pub stations: Vec<[f64; 3]>,
+    pub bands: Vec<[u32; 2]>,
+}
+
+pub fn feature_rings(
+    points: &[[f64; 3]], edges: &[[u32; 2]],
+) -> Result<Option<FeatureRings>, String> {
+    use std::collections::{HashMap, HashSet};
+    use std::f64::consts::TAU;
+
+    let n = points.len();
+    if n > 4_000_000 || edges.len() > 4_000_000
+        || edges.iter().flatten().any(|&i| i as usize >= n)
     {
+        return Err("Invalid ring indices".into());
+    }
+    let bb = point_bounds(points.iter().copied().map(Vec3::from_array))?;
+    if n < 12 {
+        return Ok(None);
+    }
+    let span = bb.size().to_array().into_iter().fold(0., f64::max);
+    let eps = (span * 1e-4).max(1e-7);
+    let mid = bb.center().to_array();
+    let pair = |i: u32, j: u32| [i.min(j), i.max(j)];
+    for (axis, [u, v]) in [[1, 2], [0, 2], [0, 1]].into_iter().enumerate() {
+        let axial = |i: u32| points[i as usize][axis];
+        let flat: HashSet<_> = edges.iter().filter_map(|&[a, b]| {
+            ((axial(a) - axial(b)).abs() <= eps).then_some(pair(a, b))
+        }).collect();
+        if flat.len() < 12 {
+            continue;
+        }
+        let center = [mid[u], mid[v]];
+        let mut polar = Vec::with_capacity(n);
+        for p in points {
+            let (x, y) = (p[u] - center[0], p[v] - center[1]);
+            let r = (x * x + y * y).sqrt();
+            if !r.is_finite() {
+                return Err("Invalid ring radius".into());
+            }
+            polar.push((r, y.atan2(x)));
+        }
+        let radius = |i: u32| polar[i as usize].0;
+        let angle = |i: u32| polar[i as usize].1;
+        let mut order: Vec<_> = (0..n as u32).collect();
+        order.sort_unstable_by(|&a, &b| axial(a).total_cmp(&axial(b)));
+        let mut stations = Vec::new();
+        let mut membership = vec![u32::MAX; n];
+        let mut covered = 0;
+        for plane in order.chunk_by_mut(|&a, &b| axial(b) - axial(a) <= eps) {
+            if plane.len() < 6 {
+                continue;
+            }
+            plane.sort_unstable_by(|&a, &b| radius(a).total_cmp(&radius(b)));
+            let gap = radius(plane[plane.len() - 1]) * 0.04;
+            for ring in plane.chunk_by_mut(|&a, &b| radius(b) - radius(a) <= gap) {
+                let count = ring.len();
+                if count < 6 {
+                    continue;
+                }
+                let mean = ring.iter().map(|&i| radius(i)).sum::<f64>() / count as f64;
+                if radius(ring[count - 1]) - radius(ring[0]) > mean * 0.09 {
+                    continue;
+                }
+                let station = ring.iter().map(|&i| axial(i)).sum::<f64>() / count as f64;
+                ring.sort_unstable_by(|&a, &b| angle(a).total_cmp(&angle(b)));
+                let step = TAU / count as f64;
+                if (0..count).any(|k| {
+                    let (a, b) = (ring[k], ring[(k + 1) % count]);
+                    let next = if k + 1 == count { angle(b) + TAU } else { angle(b) };
+                    (next - angle(a) - step).abs() > step * 0.25 || !flat.contains(&pair(a, b))
+                }) {
+                    continue;
+                }
+                for &i in ring.iter() {
+                    membership[i as usize] = stations.len() as u32;
+                }
+                covered += count;
+                stations.push([station, mean, count as f64]);
+            }
+        }
+        if stations.len() < 2 || covered * 5 < n * 4 {
+            continue;
+        }
+        let mut counts = HashMap::new();
+        let mut bands = Vec::new();
+        for &[a, b] in edges {
+            let key = pair(membership[a as usize], membership[b as usize]);
+            if key[0] == key[1] || key[1] == u32::MAX {
+                continue;
+            }
+            let count = counts.entry(key).or_insert(0_u32);
+            if *count == 0 {
+                bands.push(key);
+            }
+            *count += 1;
+        }
+        bands.retain(|&[a, b]| {
+            let required = stations[a as usize][2].min(stations[b as usize][2]);
+            f64::from(counts[&[a, b]]) >= required
+        });
+        if !bands.is_empty() {
+            return Ok(Some(FeatureRings { axis, center, stations, bands }));
+        }
+    }
+    Ok(None)
+}
+
+struct SoftLinks {
+    head: Vec<u32>,
+    rows: Vec<(u32, u32)>,
+}
+
+fn soft_links(nf: usize, edges: &[[u32; 4]], classes: &[u8]) -> Result<SoftLinks, String> {
+    if edges.len() != classes.len() || edges.len() > 4_000_000 || nf > 4_000_000 {
         return Err("Invalid patch tables".into());
     }
     let mut head = vec![u32::MAX; nf];
@@ -6843,6 +6953,77 @@ pub fn feature_patches(
             *first = (links.len() - 1) as u32;
         }
     }
+    Ok(SoftLinks { head, rows: links })
+}
+
+/// Traverse soft neighbors breadth-first against each seed's original normal.
+pub fn feature_regions(
+    edges: &[[u32; 4]], classes: &[u8], parts: &[u32], frames: &[[f64; 4]],
+    members: &mut [u32], ends: &mut [u32],
+) -> Result<usize, String> {
+    let nf = parts.len();
+    if !(1..=4_000_000).contains(&nf) || frames.len() != nf || members.len() != nf
+        || ends.len() != nf || parts.iter().any(|&p| p == 0 || p as usize > nf)
+        || frames.iter().any(|f| f[3] < 0. || !f.iter().all(|v| v.is_finite()))
+    {
+        return Err("Invalid surface region tables".into());
+    }
+    let links = soft_links(nf, edges, classes)?;
+    let mut seeds: Vec<_> = (0..nf).collect();
+    seeds.sort_unstable_by(|&a, &b| {
+        parts[a].cmp(&parts[b])
+            .then_with(|| frames[b][3].partial_cmp(&frames[a][3]).unwrap())
+            .then(a.cmp(&b))
+    });
+    let normal = |i: usize| {
+        let [x, y, z, _] = frames[i];
+        Vec3::from_array([x, y, z])
+    };
+    let mut seen = vec![false; nf];
+    let (mut count, mut end) = (0, 0);
+    for seed in seeds {
+        if seen[seed] {
+            continue;
+        }
+        let reference = normal(seed);
+        let mut cursor = end;
+        members[end] = seed as u32;
+        end += 1;
+        seen[seed] = true;
+        while cursor < end {
+            let mut link = links.head[members[cursor] as usize];
+            cursor += 1;
+            while link != u32::MAX {
+                let (other, next) = links.rows[link as usize];
+                let j = other as usize;
+                if parts[j] != parts[seed] {
+                    return Err("Soft adjacency crosses surface parts".into());
+                }
+                if !seen[j] && reference.dot(normal(j)) >= 0.97 {
+                    seen[j] = true;
+                    members[end] = other;
+                    end += 1;
+                }
+                link = next;
+            }
+        }
+        ends[count] = end as u32;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Collect soft-edge components in seed order. Member order records the
+/// first discovery of each face, before the next LIFO expansion.
+pub fn feature_patches(
+    edges: &[[u32; 4]], classes: &[u8], seeds: &[[u32; 2]],
+    members: &mut [u32], ends: &mut [u32],
+) -> Result<usize, String> {
+    let nf = members.len();
+    if seeds.len() > nf || ends.len() < seeds.len() {
+        return Err("Invalid patch tables".into());
+    }
+    let SoftLinks { head, rows: links } = soft_links(nf, edges, classes)?;
     let mut visited = vec![false; nf];
     let mut stack = Vec::new();
     let (mut count, mut end) = (0, 0);
@@ -14485,6 +14666,65 @@ pub struct ComparisonGrid {
 }
 
 impl ComparisonGrid {
+    /// Fit a comparison lattice to two packed mesh envelopes. The reference
+    /// span controls both the cell count and the edge matching tolerance.
+    pub fn from_packed_bounds(
+        reference: [[f32; 3]; 2],
+        candidate: [[f32; 3]; 2],
+    ) -> Result<(Self, [f32; 3], f64), String> {
+        for bounds in [reference, candidate] {
+            if bounds.iter().flatten().any(|v| !v.is_finite())
+                || (0..3).any(|i| bounds[0][i] > bounds[1][i])
+            {
+                return Err("Invalid mesh bounds".into());
+            }
+        }
+        let span = (0..3)
+            .map(|i| reference[1][i] - reference[0][i])
+            .fold(0.0_f32, f32::max);
+        if !span.is_finite() || f64::from(span) < 1e-8 {
+            return Err("No reference extent".into());
+        }
+        let low: [f32; 3] = std::array::from_fn(|i| reference[0][i].min(candidate[0][i]));
+        let high: [f32; 3] = std::array::from_fn(|i| reference[1][i].max(candidate[1][i]));
+        let extent: [f32; 3] = std::array::from_fn(|i| high[i] - low[i]);
+        if extent.iter().any(|v| !v.is_finite()) {
+            return Err("Unrepresentable comparison bounds".into());
+        }
+        let scale = f64::from(span);
+        let shape = extent.map(|v| (v / span * 7.0).ceil().clamp(1.0, 7.0) as usize);
+        let step = std::array::from_fn(|i| {
+            (f64::from(extent[i]) / shape[i] as f64).max(scale * 0.0001)
+        });
+        let grid = Self {
+            origin: low.map(f64::from),
+            step,
+            shape,
+            tolerance: scale * 0.003,
+        };
+        Ok((grid, high, scale))
+    }
+
+    /// Assign each polygon once. Keep packed precision through subtraction
+    /// of the origin, then divide by the double-precision step.
+    pub fn packed_face_cells(
+        &self,
+        corners: &[[f32; 3]],
+        width: usize,
+    ) -> Result<Vec<i64>, String> {
+        if width < 3 || corners.is_empty() || corners.len() % width != 0 {
+            return Err("Invalid polygon group".into());
+        }
+        let offsets: Vec<_> = corners.chunks_exact(width).map(|face| {
+            std::array::from_fn(|i| {
+                let mean = face.iter().map(|p| p[i]).sum::<f32>() / width as f32;
+                f64::from(mean - self.origin[i] as f32)
+            })
+        }).collect();
+        let relative = Self { origin: [0.0; 3], ..*self };
+        relative.classify(&offsets, &[], 0)?.ok_or_else(|| "Invalid face bins".into())
+    }
+
     /// Return row-major cell indices, or None when the directed candidate
     /// count in the expanded cells exceeds the supplied pair budget.
     pub fn classify(
