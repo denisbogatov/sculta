@@ -4111,3 +4111,44 @@ pub fn back_loops(
     mesh.compact_unused_verts();
     Ok(mesh)
 }
+
+/// Keep the first child at the selected face and append its sibling.
+/// The given triples are directed local corner indices of a quad. All
+/// corners of unaffected polygons keep their original provenance.
+pub struct QuadChildren {
+    pub polygons: Vec<Vec<usize>>,
+    pub faces: Vec<usize>,
+    pub corners: Vec<usize>,
+}
+
+pub fn split_panel(
+    count: usize,
+    before: &[Vec<usize>],
+    face: usize,
+    pair: [[usize; 3]; 2],
+) -> Result<QuadChildren, String> {
+    let row = before.get(face).ok_or("missing panel")?;
+    if row.len() != 4 || pair.iter().flatten().any(|&i| i >= 4) {
+        return Err("invalid panel corners".into());
+    }
+    let [first, second] = pair.map(|ids| ids.map(|i| row[i]).to_vec());
+    let mut polygons = before.to_vec();
+    polygons[face] = first;
+    polygons.push(second);
+    let faces: Vec<_> = (0..before.len()).chain([face]).collect();
+    let regions: Vec<_> = faces.iter().map(|&i| vec![i]).collect();
+    let proof = PanelLineage::trace(count, before, &polygons, &regions)?;
+    let corners = proof
+        .corners()
+        .iter()
+        .map(|group| match group.as_slice() {
+            [id] => Ok(*id),
+            _ => Err("ambiguous split corner"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(QuadChildren {
+        polygons,
+        faces,
+        corners,
+    })
+}

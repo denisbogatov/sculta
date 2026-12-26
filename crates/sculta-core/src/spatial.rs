@@ -1568,6 +1568,100 @@ impl Envelope {
     }
 }
 
+/// Side-elevation landmarks at both ends of each extreme Y band.
+pub struct Elevation {
+    pub tips: [[f64; 2]; 4],
+    pub anchors: [[f64; 3]; 4],
+    pub slope: [f64; 2],
+    pub height: f64,
+}
+
+pub struct ElevationOffset {
+    pub tip: usize,
+    pub difference: [f64; 2],
+    pub delta: [f64; 3],
+    pub radius: f64,
+    pub span: f64,
+    pub pin: f64,
+}
+
+impl Elevation {
+    pub fn measure(points: &[Vec3]) -> Result<Option<Self>, String> {
+        if points.is_empty() { return Ok(None); }
+        let mm: Vec<_> = points.iter().map(|&p| p * 1000.).collect();
+        let bounds = point_bounds(mm.iter().copied())?;
+        let height = bounds.size().y;
+        if height < 0.01 || bounds.size().z < 0.01 { return Ok(None); }
+        let mut tips = [[0.; 2]; 4];
+        for (i, y) in [bounds.max.y, bounds.min.y].into_iter().enumerate() {
+            let mut band = mm.iter().filter(|p| (p.y - y).abs() <= 0.04 * height);
+            let mut first = band.next().ok_or("missing elevation band")?;
+            let mut last = first;
+            for p in band {
+                if p.z < first.z { first = p; }
+                if p.z > last.z { last = p; }
+            }
+            tips[2*i] = [first.y, first.z];
+            tips[2*i+1] = [last.y, last.z];
+        }
+        let anchors = tips.map(|[y, z]| {
+            let distance = |p: &Vec3| (p.y - y).hypot(p.z - z);
+            let nearest = mm.iter().map(distance).fold(f64::INFINITY, f64::min);
+            let mut sum = Vec3::ZERO;
+            let mut count = 0;
+            for p in &mm {
+                if distance(p) <= nearest + 0.5 {
+                    sum += *p;
+                    count += 1;
+                }
+            }
+            (sum / count as f64).to_array()
+        });
+        let center = mm.iter().fold(Vec3::ZERO, |s, &p| s + p) / mm.len() as f64;
+        let mut yz: Vec<_> = mm.iter().map(|p| [p.y - center.y, p.z - center.z, 0.]).collect();
+        let x: Vec<_> = mm.iter().map(|p| [p.x - center.x, 0., 0.]).collect();
+        let (axes, lengths) = orthogonal_columns(&mut yz)?;
+        let cutoff = lengths.into_iter().fold(0., f64::max) * mm.len().max(2) as f64 * f64::EPSILON;
+        let fit = column_fit(axes, lengths, cutoff, &yz, &x);
+        Ok(Some(Self { tips, anchors, slope: [fit[0][0], fit[1][0]], height }))
+    }
+
+    /// Compare facing panels corner for corner, or the two ends of a seam.
+    /// The proposed move stays in the receiving panel's fitted plane.
+    pub fn difference(&self, first: [[f64; 2]; 4], seam: bool) -> Result<Option<ElevationOffset>, String> {
+        if first.iter().chain(&self.tips).flatten().chain(&self.slope).any(|x| !x.is_finite())
+            || !self.height.is_finite() || self.height < 0.01
+        {
+            return Err("invalid elevation comparison".into());
+        }
+        let (tip, difference, shift) = if seam {
+            let gap = [self.tips[0][0] - first[1][0], self.tips[2][0] - first[3][0]];
+            let i = usize::from(gap[1].abs() > gap[0].abs());
+            if gap[i].abs() <= 0.5 { return Ok(None); }
+            (2 * i, gap, [-gap[i], 0.])
+        } else {
+            let mut peak = 0.5;
+            let mut best = None;
+            for (i, (a, b)) in first.iter().zip(&self.tips).enumerate() {
+                let [y, z] = [b[0] - a[0], b[1] - a[1]];
+                let d = y.hypot(z);
+                if d > peak {
+                    peak = d;
+                    best = Some((i, [y, z], [-y, -z]));
+                }
+            }
+            let Some(found) = best else { return Ok(None); };
+            found
+        };
+        let dx = self.slope[0] * shift[0] + self.slope[1] * shift[1];
+        let delta = Vec3::new(dx, shift[0], shift[1]);
+        let radius = (self.height * 0.3).max(delta.len() * 4.).max(0.5);
+        Ok(Some(ElevationOffset {
+            tip, difference, delta: delta.to_array(), radius, span: radius * 4.5, pin: radius * 0.2,
+        }))
+    }
+}
+
 /// Compare approximate bounds supplied as centres and full extents.
 /// Rounding uncertainty applies to the gap only, not the centre plane.
 pub struct BoxAlignment {
@@ -6794,6 +6888,48 @@ impl QuadSupport {
     }
 }
 
+/// Rank unselected boxes by their best connection to a selected box.
+/// Direct links take precedence over spatial proximity. Equal surface gaps
+/// use doubled centre separation, then the original input order.
+pub fn box_neighbors(
+    boxes: &[Aabb],
+    parents: &[Option<usize>],
+    selected: &[usize],
+    limit: usize,
+) -> Result<Vec<usize>, String> {
+    let n = boxes.len();
+    if selected.is_empty()
+        || parents.len() != n
+        || selected.iter().chain(parents.iter().flatten()).any(|&i| i >= n)
+        || boxes.iter().any(|b| !b.is_valid() || !b.min.is_finite() || !b.max.is_finite())
+    {
+        return Err("Invalid boxes or references".into());
+    }
+    let mut ranked = Vec::new();
+    for (i, b) in boxes.iter().enumerate() {
+        if selected.contains(&i) {
+            continue;
+        }
+        let mut best = (true, f64::INFINITY, f64::INFINITY);
+        for &j in selected {
+            let a = &boxes[j];
+            let indirect = parents[i] != Some(j) && parents[j] != Some(i);
+            let gap = Vec3::ZERO.max(b.min - a.max).max(a.min - b.max).len();
+            let offset = (b.min + b.max - a.min - a.max).len();
+            if !gap.is_finite() || !offset.is_finite() {
+                return Err("Box distance overflow".into());
+            }
+            let score = (indirect, gap, offset);
+            if score < best {
+                best = score;
+            }
+        }
+        ranked.push((best, i));
+    }
+    ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    Ok(ranked.into_iter().take(limit).map(|(_, i)| i).collect())
+}
+
 /// An unoriented line segment represented by its midpoint and the
 /// supplied direction. Keep the original direction magnitude so rounded
 /// source observations remain on the same side of a strict cutoff.
@@ -6842,6 +6978,79 @@ impl CloudRegion {
         }
         Self::select(points, sizes, axes, diagonal * relative, fraction)
     }
+}
+
+/// Dominant signed direction between two sets of labelled landmarks.
+/// Each landmark contributes its bounding centre once, regardless of
+/// corner duplication or tessellation density. Keep source f32 precision.
+pub fn landmark_axis(
+    points: &[[f32; 3]],
+    corners: &[u32],
+    sizes: &[u32],
+    owners: &[u32],
+    classes: &[u8],
+    axes: [usize; 2],
+    floor: f32,
+) -> Result<Option<(usize, bool)>, String> {
+    if sizes.len() != owners.len()
+        || axes[0] == axes[1]
+        || axes.iter().any(|&a| a > 2)
+        || !floor.is_finite()
+        || floor < 0.
+        || classes.iter().any(|&c| c > 2)
+    {
+        return Err("invalid axis labels".into());
+    }
+    let mut limits = vec![([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]); classes.len()];
+    let mut rest = corners;
+    for (&size, &owner) in sizes.iter().zip(owners) {
+        let Some((face, tail)) = rest.split_at_checked(size as usize) else {
+            return Err("missing landmark ring".into());
+        };
+        rest = tail;
+        let (low, high) = limits
+            .get_mut(owner as usize)
+            .ok_or("missing landmark owner")?;
+        if classes[owner as usize] == 0 {
+            continue;
+        }
+        for &id in face {
+            let point = points.get(id as usize).ok_or("missing landmark point")?;
+            for k in 0..2 {
+                let value = point[axes[k]];
+                if !value.is_finite() {
+                    return Err("invalid landmark coordinate".into());
+                }
+                low[k] = low[k].min(value);
+                high[k] = high[k].max(value);
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Err("unused landmark corners".into());
+    }
+    let mut totals = [[0f32; 2]; 2];
+    let mut counts = [0usize; 2];
+    for (&class, (low, high)) in classes.iter().zip(limits) {
+        if class == 0 {
+            continue;
+        }
+        let group = class as usize - 1;
+        counts[group] += 1;
+        for k in 0..2 {
+            totals[group][k] += (low[k] + high[k]) * 0.5;
+        }
+    }
+    if counts.contains(&0) {
+        return Ok(None);
+    }
+    let separation = |k: usize| totals[0][k] / counts[0] as f32 - totals[1][k] / counts[1] as f32;
+    let delta = [separation(0), separation(1)];
+    if delta.iter().any(|v| !v.is_finite()) {
+        return Err("invalid landmark separation".into());
+    }
+    let k = usize::from(delta[1].abs() >= delta[0].abs());
+    Ok((delta[k].abs() > floor).then_some((axes[k], delta[k] > 0.)))
 }
 
 /// Traverse one oriented polygon patch from its lowest boundary label.
@@ -7884,6 +8093,89 @@ impl FaceView {
             isolate,
         })
     }
+}
+
+/// Retain ordered samples outside earlier open exclusion balls in the same
+/// group. Only retained rows reserve their key. Distances use input units.
+pub fn spaced_samples(
+    samples: &[([f64; 3], f64, usize, usize)],
+    fraction: f64,
+    limit: usize,
+) -> Result<Vec<usize>, String> {
+    if !fraction.is_finite() || fraction < 0. {
+        return Err("Invalid spacing fraction".into());
+    }
+    let mut keys = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    let mut regions = Vec::new();
+    'candidate: for (id, &(xyz, span, group, key)) in samples.iter().enumerate() {
+        if kept.len() == limit {
+            break;
+        }
+        let point = Vec3::from_array(xyz);
+        let radius = fraction * span;
+        if !point.is_finite() || !radius.is_finite() || span < 0. {
+            return Err("Invalid sample region".into());
+        }
+        if keys.contains(&key) {
+            continue;
+        }
+        for &(owner, center, r) in &regions {
+            if group == owner && WitnessGap::measure(center, point, r)?.distance < r {
+                continue 'candidate;
+            }
+        }
+        keys.insert(key);
+        regions.push((group, point, radius));
+        kept.push(id);
+    }
+    Ok(kept)
+}
+
+/// Count coordinate matches without welding coincident source vertices.
+/// A single matching index is returned only for an unambiguous hit.
+pub fn locate_sample(
+    points: &[[f64; 3]],
+    scale: f64,
+    target: [f64; 3],
+    tolerance: f64,
+) -> Result<(usize, Option<usize>), String> {
+    if !scale.is_finite() || scale <= 0. || !tolerance.is_finite() || tolerance < 0.
+        || !target.iter().all(|v| v.is_finite())
+    {
+        return Err("Invalid coordinate search".into());
+    }
+    let mut count = 0;
+    let mut index = None;
+    for (i, p) in points.iter().enumerate() {
+        let q = p.map(|x| x * scale);
+        if !q.iter().all(|v| v.is_finite()) {
+            return Err("Invalid source coordinate".into());
+        }
+        if (0..3).all(|k| (q[k] - target[k]).abs() <= tolerance) {
+            count += 1;
+            index = Some(i);
+        }
+    }
+    Ok((count, index.filter(|_| count == 1)))
+}
+
+/// Check that a short series of distinct landmarks spans at least two
+/// independent directions. Measure rank on consecutive displacements.
+pub fn spans_directions(points: &[[f64; 3]]) -> Result<bool, String> {
+    if points.len() < 3 || !points.iter().flatten().all(|v| v.is_finite()) {
+        return Ok(false);
+    }
+    let mut seen = std::collections::HashSet::new();
+    if points.iter().any(|p| !seen.insert(p.map(|x| if x == 0. { 0 } else { x.to_bits() }))) {
+        return Ok(false);
+    }
+    let mut steps: Vec<[f64; 3]> = points.windows(2)
+        .map(|pair| std::array::from_fn(|k| pair[1][k] - pair[0][k]))
+        .collect();
+    let (_, values) = orthogonal_columns(&mut steps)?;
+    let limit = values.into_iter().fold(0., f64::max) * steps.len().max(3) as f64 * f64::EPSILON;
+    Ok(values.into_iter().filter(|&v| v > limit).count() >= 2)
 }
 
 /// Centroid of an ordered set of landmark samples, in input units.
