@@ -2863,13 +2863,6 @@ impl Atlas {
         let k = side(&ids[mi], b, a)?;
         let fixed = self.labels[fi];
         let moving = self.labels[mi];
-        if fixed == moving {
-            return Err(format!(
-                "fixed edge {:?} and moving edge {:?} belong to the same UV island",
-                join.fixed,
-                [other, b, a]
-            ));
-        }
         let allowed: HashSet<_> = join.moving.iter().copied().collect();
         if allowed.len() != join.moving.len()
             || allowed.len() != self.groups[moving].len()
@@ -2877,7 +2870,14 @@ impl Atlas {
                 .iter()
                 .any(|&i| !allowed.contains(&keys[i]))
         {
-            return Err(format!("select only the complete chart of polygon {other}"));
+            return Err("select only the complete moving UV island".into());
+        }
+        if fixed == moving {
+            return Err(format!(
+                "fixed edge {:?} and moving edge {:?} belong to the same UV island",
+                join.fixed,
+                [other, b, a]
+            ));
         }
         let edge = |i: usize, v: usize| {
             let r = &self.rings[i];
