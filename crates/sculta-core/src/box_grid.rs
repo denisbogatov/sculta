@@ -686,6 +686,28 @@ fn slid_split_edge(
 /// moved.verts[8].y += 0.001;
 /// assert!(shifted_panel_or_edge(&m, &moved, &packed).is_none());
 /// ```
+///
+/// A quarter turn moves a whole cuboid between perpendicular planes.
+/// A reflected or distorted set of corners cannot use that correspondence.
+///
+/// ```
+/// use sculta_core::{box_grid::shifted_panel_or_edge, primitives::make_box};
+/// let b = make_box(2., 3., 1., 0);
+/// let packed: Vec<_> = b.verts.iter().map(|p| p.to_f32_array()).collect();
+/// let mut target = b.clone();
+/// for v in &mut target.verts { (v.x, v.y) = (-v.y, v.x); }
+/// let turned = shifted_panel_or_edge(&b, &target, &packed).unwrap();
+/// assert_eq!(turned.verts, target.verts);
+/// for f in &turned.faces {
+///     let plane = &turned.surfaces[f.surface.unwrap().id as usize];
+///     assert!(f.verts.iter().all(|&i| plane.signed_distance(turned.verts[i]) == 0.));
+/// }
+/// target.verts[0].x += 0.001;
+/// assert!(shifted_panel_or_edge(&b, &target, &packed).is_none());
+/// for (p, q) in target.verts.iter_mut().zip(&b.verts) { *p = -*q; }
+/// assert!(shifted_panel_or_edge(&b, &target, &packed).is_none());
+/// ```
+///
 pub fn shifted_panel_or_edge(
     source: &PolyMesh,
     target: &PolyMesh,
@@ -716,6 +738,7 @@ fn shifted_feature(
     let mut result = source.clone();
     let mut changed = [false; 8];
     let mut displacement = None;
+    let mut uniform = true;
     for (&id, &p) in ids.iter().zip(&target.verts) {
         let q = Vec3::from_array(packed[id].map(f64::from));
         if !q.is_finite() || !p.is_finite()
@@ -731,9 +754,7 @@ fn shifted_feature(
             }
             let delta = p - q;
             let (first, error) = *displacement.get_or_insert((delta, PackingError::between(p, q)));
-            if !error.union(PackingError::between(p, q)).contains(delta - first) {
-                return None;
-            }
+            uniform &= error.union(PackingError::between(p, q)).contains(delta - first);
             changed[id] = true;
         }
         result.verts[id] = p;
@@ -746,7 +767,9 @@ fn shifted_feature(
         }),
         _ => false,
     };
-    if !feature {
+    let turned = allow_edge && changed.iter().filter(|&&v| v).count() >= 6
+        && congruent_cuboid(source, &result.verts);
+    if !turned && !(uniform && feature) {
         return None;
     }
     let mut used = [false; 6];
@@ -769,7 +792,7 @@ fn shifted_feature(
             return None;
         }
         let normal = result.face_normal(i);
-        if normal.dot(old_normal) <= 0. {
+        if !turned && normal.dot(old_normal) <= 0. {
             return None;
         }
         let origin = result.verts[reference];
@@ -934,6 +957,41 @@ pub fn laplacian_box_transform(input: &PolyMesh, strength: f64) -> Result<(Vec3,
         return Err("box smoothing: non-finite translation".into());
     }
     Ok((Vec3::from_array(scale), translation))
+}
+
+/// An unchanged directed cuboid can rotate through a right angle without
+/// reversing a panel. Prove the whole shape, including handedness, before
+/// comparing corresponding normals in different frames.
+pub(crate) fn congruent_cuboid(source: &PolyMesh, points: &[Vec3]) -> bool {
+    if source.verts.len() != 8 || points.len() != 8 || source.faces.len() != 6 {
+        return false;
+    }
+    let mut sample = source.clone();
+    let mut error = 0.0;
+    for vertices in [source.verts.as_slice(), points] {
+        let mut peak = 0f32;
+        for (out, &p) in sample.verts.iter_mut().zip(vertices) {
+            let xyz = p.to_f32_array();
+            *out = Vec3::from_array(xyz.map(f64::from));
+            for x in xyz {
+                peak = peak.max(x.abs());
+            }
+        }
+        if check_packed_cuboid(&sample).is_err() {
+            return false;
+        }
+        error += 2. * f64::from(peak.next_up() - peak);
+    }
+    for i in 0..8 {
+        for j in 0..i {
+            let before = (source.verts[i] - source.verts[j]).len();
+            let after = (points[i] - points[j]).len();
+            if (before - after).abs() > error.min(before * 1e-5) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Check an outward cuboid after a rigid transform and f32 storage.

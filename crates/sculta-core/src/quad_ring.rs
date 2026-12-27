@@ -1488,6 +1488,8 @@ pub fn landmark_strip(
         return Err("nonfinite strip position".into());
     }
     let mut faces = Vec::new();
+    let turned = split.is_empty() && seen.len() == 8
+        && crate::box_grid::congruent_cuboid(input, &points);
     for face in &input.faces {
         let mut q = face.verts.to_vec();
         if q.iter().any(|i| seen.contains(i)) {
@@ -1495,7 +1497,7 @@ pub fn landmark_strip(
                 Vec3::from_array(polygon_vector(q.iter().map(|&i| verts[i].to_array()), true))
             };
             let dot = normal(&input.verts).dot(normal(&points));
-            if !dot.is_finite() || dot <= 0. {
+            if !dot.is_finite() || (!turned && dot <= 0.) {
                 return Err("strip flipped or collapsed a face".into());
             }
         }
