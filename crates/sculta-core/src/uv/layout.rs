@@ -2443,7 +2443,7 @@ impl Atlas {
         clearance: f64,
         mirrors: &[[u64; 2]],
         domains: Option<&[(String, u32)]>,
-    ) -> Result<(), String> {
+    ) -> Result<Coverage, String> {
         let check = self.domain_coverage(mesh, uv, keys, mirrors, domains, pixels, clearance)?;
         if let Some(pair) = check.first_conflict {
             return Err(format!("UV overlap at polygons {pair:?}"));
@@ -2468,7 +2468,7 @@ impl Atlas {
         if check.occupied.is_none() {
             return Err("invalid transformed footprint".into());
         }
-        Ok(())
+        Ok(check)
     }
 }
 
@@ -3728,6 +3728,20 @@ pub fn auto_layout(
     angle: f64,
     gap: f64,
 ) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    let (uv, atlas, _) = auto_layout_with_coverage(mesh, seams, keys, pixels, angle, gap)?;
+    Ok((uv, atlas))
+}
+
+/// Return the same first atlas as [`auto_layout`] and the measurements used
+/// to validate its stored coordinates at the requested texture resolution.
+pub fn auto_layout_with_coverage(
+    mesh: &PolyMesh,
+    seams: &[bool],
+    keys: &[u64],
+    pixels: u32,
+    angle: f64,
+    gap: f64,
+) -> Result<(Vec<[f32; 2]>, Atlas, Coverage), String> {
     if seams.iter().any(|&s| s) {
         return Err("automatic segmentation would override marked seams".into());
     }
@@ -3767,6 +3781,6 @@ pub fn auto_layout(
         return Err("automatic charts split after storage".into());
     }
     verify_projection(&atlas, mesh, &out, seams, keys, &indexed_rings(mesh))?;
-    atlas.validate_edit(mesh, &out, keys, pixels, gap, &[], None)?;
-    Ok((out, atlas))
+    let coverage = atlas.validate_edit(mesh, &out, keys, pixels, gap, &[], None)?;
+    Ok((out, atlas, coverage))
 }
