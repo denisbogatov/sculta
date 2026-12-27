@@ -2874,6 +2874,57 @@ pub fn triangle_owners(
     Ok(result)
 }
 
+/// Validate a replacement corner index stream without changing the polygon mesh.
+/// A different diagonal is allowed only on a planar, strictly convex quad.
+pub fn verify_draw_replacement(
+    mesh: &crate::mesh::PolyMesh,
+    before: &[[u32; 3]],
+    after: &[[u32; 3]],
+) -> Result<(), String> {
+    let points: Vec<_> = mesh.verts.iter().map(|p| p.to_f32_array()).collect();
+    let mut sizes = Vec::with_capacity(mesh.faces.len());
+    let mut labels = Vec::new();
+    let mut positions = Vec::new();
+    for face in &mesh.faces {
+        sizes.push(face.verts.len() as u32);
+        for &v in &face.verts {
+            let p = points.get(v).ok_or("Unknown polygon vertex")?;
+            labels.push(v as u32);
+            positions.push(*p);
+        }
+    }
+    let read = |indices| draw_corner_order(&points, &sizes, &labels, &positions, indices);
+    let initial = read(before)?;
+    let saved = read(after)?;
+    let directed = |row: &[u32]| {
+        let mut order: Vec<_> = row
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]];
+                [a, b, c].min([b, c, a]).min([c, a, b])
+            })
+            .collect();
+        order.sort_unstable();
+        order
+    };
+    for (i, (a, b)) in initial.iter().zip(&saved).enumerate() {
+        if directed(a) == directed(b) {
+            continue;
+        }
+        let forward = |row: &[u32]| {
+            row.chunks_exact(3)
+                .any(|t| (0..3).any(|j| t[j] == 0 && t[(j + 1) % 3] == 1))
+        };
+        if sizes[i] != 4
+            || forward(a) != forward(b)
+            || !crate::quad_ring::planar_convex_quad(mesh, i)
+        {
+            return Err("Incompatible triangle winding or diagonal".into());
+        }
+    }
+    Ok(())
+}
+
 /// Bind interleaved draw triangles to the original polygon corners.
 /// Return local indices per face in draw order without retriangulating.
 /// The input uses one position per corner, in polygon order.
