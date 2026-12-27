@@ -785,11 +785,27 @@ fn shifted_feature(
         let reference = face.verts[0];
         let old_normal = source.face_normal(i);
         let expected = AnalyticSurface::plane(source.verts[reference], old_normal);
-        if !original.is_valid()
-            || !original.same_oriented_plane(key.same_sense, &expected, true, 0.)
+        if !original.is_valid() {
+            return None;
+        }
+        if !original.same_oriented_plane(key.same_sense, &expected, true, 0.)
             || face.verts.iter().any(|&v| original.signed_distance(source.verts[v]) != 0.)
         {
-            return None;
+            // A previous resize can keep the analytic plane in doubles but
+            // store its vertices as f32. Only a proven whole turn may use
+            // this witness. Require the exact signed axis and coordinate
+            // after packing, without a distance tolerance.
+            let AnalyticSurface::Plane { origin, normal, .. } = original else {
+                return None;
+            };
+            let outward = if key.same_sense { normal } else { -normal };
+            if !turned || outward != old_normal || face.verts.iter().any(|&v| {
+                let p = source.verts[v];
+                p != Vec3::from_array(p.to_f32_array().map(f64::from))
+                    || (origin.dot(outward) as f32) != (p.dot(outward) as f32)
+            }) {
+                return None;
+            }
         }
         let normal = result.face_normal(i);
         if !turned && normal.dot(old_normal) <= 0. {
