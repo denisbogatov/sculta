@@ -260,8 +260,21 @@ pub fn shifted_recess(
 /// Carry the two sides of a diagonally split box panel through a fold.
 /// Only the common diagonal may move. Its two triangles inherit separate
 /// plane supports. No existing surface or directed corner is rewritten.
-pub fn shifted_diagonal(source: &PolyMesh, target: &PolyMesh, packed: &[[f32; 3]]) -> Option<PolyMesh> {
-    use crate::{boolean, invariants::MeshInvariants, AnalyticSurface};
+pub fn shifted_diagonal(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+) -> Option<PolyMesh> {
+    diagonal_from_panel(source, target, packed, true)
+}
+
+fn diagonal_from_panel(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+    can_resume: bool,
+) -> Option<PolyMesh> {
+    use crate::{AnalyticSurface, boolean, invariants::MeshInvariants};
 
     if source.verts.len() != 12
         || packed.len() != 12
@@ -291,6 +304,79 @@ pub fn shifted_diagonal(source: &PolyMesh, target: &PolyMesh, packed: &[[f32; 3]
         }
     }
     let [a, b]: [usize; 2] = moved.try_into().ok()?;
+
+    // A prior fold has two dedicated supports. Recover its flat donor only
+    // when replay of the original fold proves the entire support table.
+    if can_resume {
+        let mut triangles = source
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.verts.len() == 3);
+        let (i, left) = triangles.next()?;
+        let (j, right) = triangles.next()?;
+        let mut key = left.surface?;
+        let other = right.surface?;
+        if key.id != other.id {
+            let n = source.surfaces.len().checked_sub(2)?;
+            if triangles.next().is_some()
+                || key.same_sense != other.same_sense
+                || key.id as usize != n
+                || other.id as usize != n + 1
+                || ![left, right]
+                    .iter()
+                    .all(|f| f.verts.contains(&a) && f.verts.contains(&b))
+            {
+                return None;
+            }
+            let remaining =
+                |f: &crate::mesh::Face| f.verts.iter().copied().find(|&v| v != a && v != b);
+            let c = source.verts[remaining(left)?].to_array();
+            let d = source.verts[remaining(right)?].to_array();
+            let mut fixed = (0..3).filter(|&k| c[k] == d[k]);
+            let axis = fixed.next()?;
+            if fixed.next().is_some()
+                || source.verts[a].to_array()[axis] != source.verts[b].to_array()[axis]
+            {
+                return None;
+            }
+            let mut flat = source.clone();
+            flat.surfaces.truncate(n);
+            for v in [a, b] {
+                let mut p = source.verts[v].to_array();
+                p[axis] = c[axis];
+                flat.verts[v] = Vec3::from_array(p);
+            }
+            let normal = flat.face_normal(i);
+            let panel = AnalyticSurface::plane(flat.verts[a], normal);
+            let mut donors = flat.surfaces.iter().enumerate().filter(|(_, s)| {
+                s.is_valid() && s.same_oriented_plane(key.same_sense, &panel, true, 1e-6)
+            });
+            key.id = donors.next()?.0 as u32;
+            if donors.next().is_some() {
+                return None;
+            }
+            flat.faces[i].surface = Some(key);
+            flat.faces[j].surface = Some(key);
+            let input: Vec<_> = flat
+                .verts
+                .iter()
+                .map(|&p| crate::quad_ring::obj_position(p).map(|x| x as f32))
+                .collect();
+            let mut witness = source.clone();
+            for (p, q) in witness.verts.iter_mut().zip(packed) {
+                *p = Vec3::from_array(q.map(f64::from));
+            }
+            for v in [a, b] {
+                witness.verts[v] = source.verts[v];
+            }
+            let prior = diagonal_from_panel(&flat, &witness, &input, false)?;
+            if prior.surfaces != source.surfaces || prior.verts != source.verts {
+                return None;
+            }
+            return diagonal_from_panel(&flat, target, &input, false);
+        }
+    }
 
     // Reconstruct the donor rectangle from the two opposite traversals.
     let mut halves = [None; 2];
