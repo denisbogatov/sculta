@@ -685,6 +685,34 @@ impl Atlas {
         rotate: bool,
         restore: Option<f64>,
     ) -> Result<Fit, String> {
+        self.fit_by_face(
+            mesh,
+            coordinates,
+            seams,
+            charts,
+            padding,
+            rotate,
+            restore,
+            None,
+        )
+    }
+
+    fn fit_by_face(
+        &self,
+        mesh: &PolyMesh,
+        coordinates: &[[f32; 2]],
+        seams: &[bool],
+        charts: &[usize],
+        padding: Padding,
+        rotate: bool,
+        restore: Option<f64>,
+        keys: Option<&[u64]>,
+    ) -> Result<Fit, String> {
+        // A projected patch can renumber charts. Identify a member in the source mesh.
+        let chart = |c: usize| match self.groups[c].first().and_then(|&face| keys?.get(face)) {
+            Some(id) => format!("chart containing polygon {id}"),
+            None => format!("chart {c}"),
+        };
         let mut slots = vec![None; self.groups.len()];
         let mut dimensions = Vec::with_capacity(charts.len());
         let mut largest = 0_f64;
@@ -692,8 +720,13 @@ impl Atlas {
             return Err("select charts, or the full atlas for density restoration".into());
         }
         for &c in charts {
-            if c >= slots.len() || slots[c].replace((0., 0., false)).is_some() || self.area[c] <= 0.
-            {
+            if c >= slots.len() || slots[c].replace((0., 0., false)).is_some() {
+                return Err(format!("invalid chart {c} in packing selection"));
+            }
+            if self.area[c] <= 0. {
+                if keys.is_some() {
+                    return Err(format!("{} has no UV area", chart(c)));
+                }
                 return Err(format!("invalid chart {c} in packing selection"));
             }
             let (lo, hi) = self.boxes[c];
@@ -796,11 +829,11 @@ impl Atlas {
             if (0..2).any(|axis| {
                 lo[axis] < origin[axis] + inset || hi[axis] > origin[axis] + size - inset
             }) {
-                return Err(format!("chart {c} exceeds its packing region"));
+                return Err(format!("{} exceeds its packing region", chart(c)));
             }
             let goal = self.area[c] * scale * scale;
             if (measurement.area[c] - goal).abs() > goal * 1e-5 {
-                return Err(format!("chart {c} lost area during packing"));
+                return Err(format!("{} lost area during packing", chart(c)));
             }
         }
         let normalized_density = measurement.average;
@@ -942,7 +975,7 @@ impl Atlas {
         if side == 0 || side > pixels || x > pixels - side || y > pixels - side {
             return Err("packing region outside the texture".into());
         }
-        let result = self.fit(
+        let result = self.fit_by_face(
             mesh,
             coordinates,
             seams,
@@ -954,6 +987,7 @@ impl Atlas {
             },
             rotate,
             None,
+            Some(keys),
         )?;
         let mut stored = result.coordinates;
         for (src, dst, offset) in copies {

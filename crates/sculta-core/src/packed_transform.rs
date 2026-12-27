@@ -406,6 +406,65 @@ pub fn weighted_sample(values: [f64; 3], weights: [f64; 3]) -> Option<f64> {
     sample.is_finite().then_some(sample)
 }
 
+/// A hit in submission order. Weights can be passed directly to `weighted_sample`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedHit {
+    pub triangle: usize,
+    pub weights: [f64; 3],
+    pub depth: f64,
+}
+
+/// Pick a continuous screen point from projected (x, y, depth) triples.
+/// Homogeneous w is 1 + slope * depth. A zero slope gives parallel projection.
+/// `accept` clips by depth and w. The strict depth bound keeps the first hit
+/// across equal-depth triangles, including when a stream is split into batches.
+pub fn nearest_projected(
+    triangles: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    point: [f64; 2],
+    slope: f64,
+    min_double_area: f64,
+    mut upper_depth: f64,
+    accept: impl Fn(f64, f64) -> bool,
+) -> Option<ProjectedHit> {
+    if !min_double_area.is_finite() || min_double_area < 0.0 || upper_depth.is_nan() {
+        return None;
+    }
+    let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+    let mut hit = None;
+    for (triangle, vertices) in triangles.into_iter().enumerate() {
+        let [a, b, c] = vertices;
+        let edge = |x, y| [x - a[0], y - a[1]];
+        let ab = edge(b[0], b[1]);
+        let ac = edge(c[0], c[1]);
+        let area = cross(ab, ac);
+        if area == 0.0 || area.abs() < min_double_area {
+            continue;
+        }
+        let ap = edge(point[0], point[1]);
+        let u = cross(ap, ac) / area;
+        let v = cross(ab, ap) / area;
+        if !(u >= 0.0 && v >= 0.0 && u + v <= 1.0) {
+            continue;
+        }
+        let depths = vertices.map(|p| p[2]);
+        let affine = [1.0 - u - v, u, v];
+        let weights = from_fn(|i| affine[i] / (1.0 + slope * depths[i]));
+        let Some(depth) = weighted_sample(depths, weights) else {
+            continue;
+        };
+        let w = 1.0 + slope * depth;
+        if depth < upper_depth && w.is_finite() && accept(depth, w) {
+            upper_depth = depth;
+            hit = Some(ProjectedHit {
+                triangle,
+                weights,
+                depth,
+            });
+        }
+    }
+    hit
+}
+
 pub fn triangle_sample(nodes: Basis, raw: Triple) -> Option<Triple> {
     let total = raw[0] + raw[1] + raw[2];
     if !total.is_finite() || total == 0. {
