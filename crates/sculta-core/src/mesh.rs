@@ -2785,6 +2785,31 @@ impl PolyMesh {
         Ok(crate::edge_split::Division { mesh: out, corners })
     }
 
+    /// Classify an existing edge on distinct polygon loops before a short-edge
+    /// dissolve. The first index is the two-face endpoint, the second is kept.
+    /// This is only an incidence filter, not proof of a safe contraction.
+    pub(crate) fn short_edge_endpoints(
+        &self,
+        [a, b]: [usize; 2],
+    ) -> Result<([usize; 2], bool), String> {
+        let n = self.verts.len();
+        if a >= n || b >= n {
+            return Err("dissolve: invalid vertex index".into());
+        }
+        let mut uses = vec![0usize; n];
+        for face in &self.faces {
+            for &v in &face.verts {
+                *uses.get_mut(v).ok_or("dissolve: invalid vertex index")? += 1;
+            }
+        }
+        let (mid, near) = match (uses[a] == 2, uses[b] == 2) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return Err("dissolve: expected one two-face endpoint".into()),
+        };
+        Ok(([mid, near], uses.contains(&0)))
+    }
+
     /// Dissolve a short edge on a closed solid if one endpoint lies strictly
     /// inside a straight span shared by two polygons. Keep the opposite endpoint,
     /// face order, lineage and surviving corner data. Returns the new mesh and
@@ -2824,19 +2849,9 @@ impl PolyMesh {
         {
             return Err("dissolve: invalid mesh, edge or distance".into());
         }
-        let mut uses = vec![0usize; n];
-        for face in &self.faces {
-            for &v in &face.verts {
-                *uses.get_mut(v).ok_or("dissolve: invalid vertex index")? += 1;
-            }
-        }
-        let (mid, near) = match (uses[a] == 2, uses[b] == 2) {
-            (true, false) => (a, b),
-            (false, true) => (b, a),
-            _ => return Err("dissolve: expected one two-face endpoint".into()),
-        };
+        let ([mid, near], has_loose) = self.short_edge_endpoints(edge)?;
         let before = crate::MeshInvariants::compute(self);
-        if uses.contains(&0) || !before.is_valid_solid() || before.degenerate_faces != 0 {
+        if has_loose || !before.is_valid_solid() || before.degenerate_faces != 0 {
             return Err("dissolve: expected a closed solid without loose vertices".into());
         }
         let mut out = self.clone();
