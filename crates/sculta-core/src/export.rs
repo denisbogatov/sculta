@@ -1765,7 +1765,10 @@ pub(crate) fn write_grouped_scene_glb_with_tangents(
             if has_mats {
                 let mat = &mesh.materials[p.gid];
                 let mut obj = build_gltf_material(mat, &mut used_extensions);
-                if vcolor_blend && obj.get("alphaMode").is_none() {
+                // Exact interchange must retain even the last f32 step below one.
+                // Keep the display material's near-opaque threshold for other callers.
+                let base_blend = float_colors && mat.color[3] < 1.;
+                if (base_blend || vcolor_blend) && obj.get("alphaMode").is_none() {
                     obj["alphaMode"] = serde_json::json!("BLEND");
                 }
                 textures.attach(&mut obj, mat, !p.uvs.is_empty());
