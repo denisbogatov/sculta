@@ -1238,12 +1238,13 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         }
         let (_, bary) =
             closest_barycentric_on_tri(hit.point, &tri).ok_or("Unstable surface pick")?;
-        let mut weights = vec![0.; input.faces[polygon].vertices.len()];
+        let face = &input.faces[polygon];
+        let mut weights = vec![0.; face.vertices.len()];
         for (c, w) in indices.into_iter().zip(bary) {
             weights[c] = w;
         }
+        let native = knot(face, &weights)?;
         if let Some(ids) = ray.expected_triangle {
-            let face = &input.faces[polygon];
             let mut draw_corners = [0; 3];
             for (corner, id) in draw_corners.iter_mut().zip(ids) {
                 *corner = face
@@ -1272,7 +1273,6 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             for (corner, w) in draw_corners.into_iter().zip(displayed) {
                 draw[corner] = w;
             }
-            let native = knot(face, &weights)?;
             let visible = knot(face, &draw)?;
             if native
                 .into_iter()
@@ -1353,6 +1353,8 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             {
                 return Err("Keep both panels in view at the seam or add closer samples".into());
             }
+            knot(&input.faces[picks[i - 1].polygon], &edge.exit)?;
+            knot(&input.faces[pick.polygon], &edge.entry)?;
             current.weights.push(edge.exit);
             let mut next = start(pick);
             next.weights.push(edge.entry);
