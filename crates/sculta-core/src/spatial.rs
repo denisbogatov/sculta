@@ -5990,6 +5990,39 @@ impl FaceSamples<'_> {
     }
 }
 
+/// Mark occupied survey pixels touching an empty axial neighbor. Both axes
+/// wrap at the frame boundary. Internal changes of face or owner are ignored.
+pub fn occupied_rim(
+    width: usize,
+    height: usize,
+    occupied: &[u8],
+    out: &mut [u8],
+) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width.checked_mul(height) != Some(occupied.len())
+        || out.len() != occupied.len()
+        || occupied.iter().any(|&v| v > 1)
+    {
+        return Err("Invalid survey occupancy grid".into());
+    }
+    let row = |y: usize| &occupied[y * width..(y + 1) * width];
+    for (y, result) in out.chunks_exact_mut(width).enumerate() {
+        let above = row(if y == 0 { height - 1 } else { y - 1 });
+        let here = row(y);
+        let below = row(if y + 1 == height { 0 } else { y + 1 });
+        for (x, pixel) in result.iter_mut().enumerate() {
+            let left = if x == 0 { width - 1 } else { x - 1 };
+            let right = if x + 1 == width { 0 } else { x + 1 };
+            *pixel = u8::from(
+                here[x] != 0
+                    && (above[x] == 0 || below[x] == 0 || here[left] == 0 || here[right] == 0),
+            );
+        }
+    }
+    Ok(())
+}
+
 impl FaceSamples<'_> {
     /// Compare each sample to its upper and left neighbors. Wire marks only
     /// the later endpoint. Contours mark both and prioritize part boundaries.
