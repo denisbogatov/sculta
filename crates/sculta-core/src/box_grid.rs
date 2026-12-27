@@ -152,7 +152,8 @@ pub fn box_panels(input: &PolyMesh) -> Result<Vec<(usize, usize)>, String> {
 }
 
 /// Preserve the support plane of a rectangular recess when its entire
-/// inner quad moves along the normal. All four walls must retain their
+/// inner quad moves normally or its uniform border changes width at
+/// fixed depth. All four walls must retain their
 /// directed edges and the inner quad must stay strictly inside the box.
 pub fn shifted_recess(
     source: &PolyMesh,
@@ -227,7 +228,7 @@ pub fn shifted_recess(
         return None;
     }
     let mut result = source.clone();
-    let mut depth = None;
+    let mut axial = None;
     for (&id, &p) in ids.iter().zip(&target.verts) {
         let old = packed[id];
         let new = p.to_f32_array();
@@ -237,8 +238,9 @@ pub fn shifted_recess(
             return None;
         }
         if face.verts.contains(&id) {
-            if new[axis] == old[axis] || (0..3).any(|k| k != axis && new[k] != old[k])
-                || *depth.get_or_insert(new[axis]) != new[axis]
+            let moved = new[axis] != old[axis];
+            if *axial.get_or_insert(moved) != moved
+                || (0..3).filter(|&k| k != axis).any(|k| (new[k] != old[k]) == moved)
             {
                 return None;
             }
@@ -249,6 +251,33 @@ pub fn shifted_recess(
     }
     if !aligned(&result) {
         return None;
+    }
+    if !axial? {
+        // At fixed depth the old analytic plane must still contain the cap.
+        // Each directed inner corner must follow both incident offsets.
+        // Intersect the possible border widths at OBJ/f32 precision.
+        let uniform = |mesh: &PolyMesh| {
+            let mut low = 0_f64;
+            let mut high = f64::INFINITY;
+            for (i, &v) in face.verts.iter().enumerate() {
+                let p = mesh.verts[v];
+                if plane.signed_distance(p).abs() > 1e-6 {
+                    return false;
+                }
+                let outer = source.verts[source.faces[first + i].verts[0]].to_array();
+                for (k, value) in p.to_array().into_iter().enumerate() {
+                    if k == axis {
+                        continue;
+                    }
+                    let width = (outer[k] - value).abs();
+                    let error = 0.5e-6 + f64::from(f32::EPSILON) * value.abs();
+                    low = low.max(width - error);
+                    high = high.min(width + error);
+                }
+            }
+            low > 0. && low <= high
+        };
+        return (uniform(source) && uniform(&result)).then_some(result);
     }
     let corners = |mesh: &PolyMesh| face.verts.iter().map(|&i| mesh.verts[i]).collect::<Vec<_>>();
     result.surfaces[key.id as usize] = PackingError::support(

@@ -621,7 +621,7 @@ fn require_ancestry(old: &Transfer, current: &[Face], layers: &[Layer]) -> Resul
         || old.old_regions != old.new_regions
         || old.faces.len() != current.len()
     {
-        return Err("Geometry or region ownership changed. Repair the mark explicitly".into());
+        return Err("Geometry or region ownership changed. Use a layout with the original geometry, roles and slots".into());
     }
     index_faces(&old.faces)?;
     // A cut signature can survive a collapsed source island. Check only
@@ -641,7 +641,7 @@ fn require_ancestry(old: &Transfer, current: &[Face], layers: &[Layer]) -> Resul
             || a.flags != b.flags
             || a.vertices.iter().any(|&v| v as usize >= old.before.len())
         {
-            return Err("Directed corner ancestry changed. Repair the mark explicitly".into());
+            return Err("Directed corner ancestry changed. Use a layout with the original face IDs, ordered vertex IDs, edge flags and writable faces".into());
         }
         if addressed.contains(&a.id) {
             outline(a).map_err(|_| format!("Invalid source UV outline on face {}", a.id))?;
@@ -674,7 +674,7 @@ fn require_ancestry(old: &Transfer, current: &[Face], layers: &[Layer]) -> Resul
         Ok::<_, String>((effective, physical))
     };
     if signature(&old.faces)? != signature(current)? {
-        return Err("UV cuts changed. Repair the mark explicitly".into());
+        return Err("UV cuts changed. Use a layout with the original seams and UV connectivity".into());
     }
     Ok(())
 }
@@ -811,8 +811,13 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
     let mut passes = Vec::new();
     for mut layer in layers {
         if layer.reverse {
-            if layer.fill.is_some() {
-                return Err("Reverse only a brush gesture. Use the angle for a ramp".into());
+            if let Some(fill) = &layer.fill {
+                let hint = match fill {
+                    Fill::FaceRamp { .. } => "Swap the two face ramp anchors instead.",
+                    Fill::AtlasRamp { .. } => "Change the atlas ramp angle instead.",
+                    Fill::Solid => "A solid fill has no direction.",
+                };
+                return Err(format!("Remove reverse from layer {}. {hint}", layer.id));
             }
             layer.spans.reverse();
             for span in &mut layer.spans {
@@ -1231,17 +1236,24 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         {
             return Err("Nearest surface differs from the selected face. Pick again".into());
         }
+        let (_, bary) =
+            closest_barycentric_on_tri(hit.point, &tri).ok_or("Unstable surface pick")?;
+        let mut weights = vec![0.; input.faces[polygon].vertices.len()];
+        for (c, w) in indices.into_iter().zip(bary) {
+            weights[c] = w;
+        }
         if let Some(ids) = ray.expected_triangle {
-            // The renderer may split a quad along the other diagonal. Check the
-            // hit in its triangle, but retain the native directed paint weights.
-            if !ids
-                .iter()
-                .all(|id| input.faces[polygon].vertices.contains(id))
-            {
-                return Err("Display triangle does not belong to the selected face".into());
+            let face = &input.faces[polygon];
+            let mut draw_corners = [0; 3];
+            for (corner, id) in draw_corners.iter_mut().zip(ids) {
+                *corner = face
+                    .vertices
+                    .iter()
+                    .position(|&v| v == id)
+                    .ok_or("Display triangle does not belong to the selected face")?;
             }
             let display = ids.map(|id| mesh.verts[id as usize]);
-            let (gap_sq, weights) = closest_barycentric_on_tri(hit.point, &display)
+            let (gap_sq, displayed) = closest_barycentric_on_tri(hit.point, &display)
                 .ok_or("Degenerate display triangle")?;
             let scale = hit
                 .distance
@@ -1250,16 +1262,27 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             let tolerance = 64. * f64::EPSILON * scale;
             if !gap_sq.is_finite()
                 || gap_sq > tolerance * tolerance
-                || !weights.iter().all(|&w| w > 1e-10)
+                || !displayed.iter().all(|&w| w > 1e-10)
             {
                 return Err("Pick strictly inside the visible display triangle".into());
             }
-        }
-        let (_, bary) =
-            closest_barycentric_on_tri(hit.point, &tri).ok_or("Unstable surface pick")?;
-        let mut weights = vec![0.; input.faces[polygon].vertices.len()];
-        for (c, w) in indices.into_iter().zip(bary) {
-            weights[c] = w;
+            // Opposite diagonals can agree in 3D but disagree in UV. Keep
+            // the paint weights only when both address the same atlas point.
+            let mut draw = vec![0.; face.vertices.len()];
+            for (corner, w) in draw_corners.into_iter().zip(displayed) {
+                draw[corner] = w;
+            }
+            let native = knot(face, &weights)?;
+            let visible = knot(face, &draw)?;
+            if native
+                .into_iter()
+                .zip(visible)
+                .any(|(a, b)| (a - b).abs() > 1e-10)
+            {
+                return Err(
+                    "Display and paint UVs differ. Match the triangulation before picking".into(),
+                );
+            }
         }
         // An internal triangulation diagonal still has one polygon owner.
         // On a shared polygon edge, require a face-qualified atlas pick or

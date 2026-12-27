@@ -4881,6 +4881,29 @@ pub struct PhotoWindow {
 impl PhotoWindow {
     pub const CLOSE: &'static str = "Geometry too close to the camera";
 
+    /// Map projected screen pixels to a supersampled crop without shifting depth.
+    pub fn draw_crop(
+        points: &[[f64; 3]],
+        origin: [f64; 2],
+        side: f64,
+        resolution: f64,
+        output: &mut [[f64; 3]],
+    ) -> Result<(), String> {
+        let scale = resolution / side;
+        if points.len() != output.len() || origin.iter().any(|v| !v.is_finite())
+            || side <= 0. || !scale.is_finite() || scale <= 0.
+        {
+            return Err("Invalid projected crop".into());
+        }
+        for (&[x, y, z], row) in points.iter().zip(output) {
+            *row = [(x - origin[0]) * scale, (y - origin[1]) * scale, z * scale];
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err("Invalid projected crop row".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Signed camera coordinates before perspective, near clipping or pixel scaling.
     pub fn camera_local(&self, point: [f64; 3]) -> [f64; 3] {
         let q = Vec3::from_array(point) - self.center;
@@ -5930,6 +5953,47 @@ pub struct ClippedDraw {
 }
 
 impl ClippedDraw {
+    /// Keep expanded draw order. Bounds use pixel half-open intervals and inclusive 16px tiles.
+    pub fn tile_rows(
+        triangles: &[[[f64; 3]; 3]],
+        side: u32,
+        sign: i32,
+        edges: &mut [[f64; 7]],
+        tiles: &mut [[i32; 4]],
+    ) -> Result<(), String> {
+        if side == 0 || !matches!(sign, -1 | 1)
+            || edges.len() != triangles.len() || tiles.len() != triangles.len()
+        {
+            return Err("Invalid projected triangle buffers".into());
+        }
+        for (&[p, q, r], (edge, tile)) in triangles.iter().zip(edges.iter_mut().zip(tiles)) {
+            let a = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            let b = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+            let det = a[0] * b[1] - b[0] * a[1];
+            *edge = [a[0], a[1], a[2], b[0], b[1], b[2], det];
+            if edge.iter().any(|v| !v.is_finite()) {
+                return Err("Invalid projected triangle".into());
+            }
+            *tile = [-1; 4];
+            if f64::from(sign) * det < 1e-6 {
+                continue;
+            }
+            let mut bounds = [0; 4];
+            for i in 0..2 {
+                let lo = p[i].min(q[i]).min(r[i]).floor().clamp(0., f64::from(side)) as u32;
+                let hi = p[i].max(q[i]).max(r[i]).ceil().clamp(0., f64::from(side)) as u32;
+                if hi <= lo {
+                    bounds = [-1; 4];
+                    break;
+                }
+                bounds[i] = (lo / 16) as i32;
+                bounds[i + 2] = ((hi - 1) / 16) as i32;
+            }
+            *tile = bounds;
+        }
+        Ok(())
+    }
+
     /// Projected boundary lengths in supersampled pixels, in 02, 01, 12 order.
     /// Clipped fans carry their own boundary bits, including the empty mask.
     pub fn wire_lengths(
