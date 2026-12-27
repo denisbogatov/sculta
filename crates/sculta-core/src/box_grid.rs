@@ -592,13 +592,108 @@ pub fn shifted_panel(
     shifted_feature(source, target, packed, false)
 }
 
+// The two panels meeting at an inserted vertex may themselves be split.
+// Prove a slide on their common edge without discarding either support.
+fn slid_split_edge(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+) -> Option<PolyMesh> {
+    if source.surfaces.len() != 6 || packed.len() != 9 || source.placement_count != 1
+        || source.render_meta.is_some() || !matches!(source.faces.len(), 7 | 8)
+    {
+        return None;
+    }
+    let ids = crate::spatial::ordered_sources(source, target)?;
+    let mut moved = None;
+    for (&id, &p) in ids.iter().zip(&target.verts) {
+        if !p.is_finite() || crate::quad_ring::obj_position(source.verts[id]).map(|x| x as f32) != packed[id]
+            || packed.iter().filter(|&&v| v == packed[id]).count() != 1
+        {
+            return None;
+        }
+        if p.to_f32_array() != packed[id] && moved.replace((id, p)).is_some() {
+            return None;
+        }
+    }
+    let (id, point) = moved?;
+    let old = packed[id];
+    let new = point.to_f32_array();
+    let axis = (0..3).find(|&j| old[j] != new[j])?;
+    if !new[axis].is_finite() || (0..3).any(|j| j != axis && old[j] != new[j]) {
+        return None;
+    }
+    let mut result = source.clone();
+    result.verts[id] = point;
+    let mut ends = [None; 2];
+    let mut supports = [0; 6];
+    for (i, face) in source.faces.iter().enumerate() {
+        let v = &face.verts;
+        let n = v.len();
+        if !(3..=5).contains(&n) {
+            return None;
+        }
+        let Some(k) = v.iter().position(|&a| a == id) else { continue };
+        let index = face.surface?.id as usize;
+        let plane = source.surfaces.get(index)?;
+        let pair = |j: usize| [source.verts[v[j]], result.verts[v[j]]];
+        if !crate::boundary::planar_revision(plane, source.face_normal(i), n, pair, None, 1e-6) {
+            return None;
+        }
+        supports[index] += 1;
+        for j in [v[(k + n - 1) % n], v[(k + 1) % n]] {
+            let end = packed[j];
+            if (0..3).any(|d| d != axis && old[d] != end[d]) {
+                continue;
+            }
+            let high = old[axis] < end[axis];
+            if new[axis] == end[axis] || (new[axis] < end[axis]) != high {
+                return None;
+            }
+            let other = ends[usize::from(high)].get_or_insert(j);
+            if *other != j {
+                return None;
+            }
+        }
+    }
+    if ends.contains(&None) || supports.iter().filter(|&&n| n != 0).count() != 2
+        || supports.iter().any(|&n| n > 2) || !supports.contains(&2)
+    {
+        return None;
+    }
+    Some(result)
+}
+
 /// Refit a translated panel or a single edge of an analytic box. A shift
 /// along the edge warps both end faces and must not inherit their planes.
+/// A divided edge also permits sliding its inserted vertex between the
+/// original ends after a diagonal cut on one or both incident panels.
+///
+/// ```
+/// use sculta_core::{box_grid::shifted_panel_or_edge, primitives::make_box};
+/// let mut m = make_box(2., 2., 2., 1).bisect_edges(&[[0, 1]]).unwrap();
+/// let i = m.faces.iter().position(|f| f.verts.len() == 5).unwrap();
+/// let mut child = m.faces[i].clone();
+/// let k = child.verts.iter().position(|&v| v == 8).unwrap();
+/// child.verts.rotate_left(k);
+/// m.faces[i].verts = child.verts[..3].to_vec().into();
+/// child.verts.remove(1);
+/// m.faces.push(child);
+/// let packed: Vec<_> = m.verts.iter().map(|p| p.to_f32_array()).collect();
+/// let mut moved = m.clone();
+/// moved.verts[8].x = 0.25;
+/// assert!(shifted_panel_or_edge(&m, &moved, &packed).is_some());
+/// moved.verts[8].y += 0.001;
+/// assert!(shifted_panel_or_edge(&m, &moved, &packed).is_none());
+/// ```
 pub fn shifted_panel_or_edge(
     source: &PolyMesh,
     target: &PolyMesh,
     packed: &[[f32; 3]],
 ) -> Option<PolyMesh> {
+    if source.verts.len() == 9 {
+        return slid_split_edge(source, target, packed);
+    }
     shifted_feature(source, target, packed, true)
 }
 
