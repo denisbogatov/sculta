@@ -2064,17 +2064,16 @@ impl Atlas {
         let mut used = 0;
         let mut bounds = EMPTY;
         for (c, group) in self.groups.iter().enumerate() {
-            let count = group
-                .iter()
-                .filter(|&&f| targets.contains(&keys[f]))
-                .count();
-            if count == 0 {
+            let Some(&inside) = group.iter().find(|&&f| targets.contains(&keys[f])) else {
                 continue;
+            };
+            if let Some(&outside) = group.iter().find(|&&f| !targets.contains(&keys[f])) {
+                return Err(format!(
+                    "partial chart at polygon {}: polygon {} is outside the selection",
+                    keys[inside], keys[outside]
+                ));
             }
-            if count != group.len() {
-                return Err(format!("partial chart at polygon {}", keys[group[0]]));
-            }
-            used += count;
+            used += group.len();
             active.push(c);
             for axis in 0..2 {
                 bounds.0[axis] = bounds.0[axis].min(self.boxes[c].0[axis]);

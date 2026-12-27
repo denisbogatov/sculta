@@ -4476,7 +4476,11 @@ impl WitnessSampling {
             }
             for (row, result) in rows {
                 for (target, &value) in result.iter_mut().zip(row.iter().step_by(stride)) {
-                    *target = value * step;
+                    let scaled = value * step;
+                    if value != f64::INFINITY && !scaled.is_finite() {
+                        return Err("Invalid orthographic depth".into());
+                    }
+                    *target = scaled;
                 }
             }
         }
