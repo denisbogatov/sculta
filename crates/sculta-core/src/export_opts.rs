@@ -196,14 +196,14 @@ pub fn add_glb_provenance_with_decals(
 /// (see [`ExportSettings`]) and the node is translated to `pivot + translation`, so world placement
 /// is unchanged. Every node keeps its own mesh.
 pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
-    write_glb_nodes_with_mode(nodes, opts, false, true)
+    write_glb_nodes_with_mode(nodes, opts, false, true, false)
 }
 
 /// Like [`write_glb_nodes`], but keeps separate polygon corners when packing primitives so
 /// distinct faces never share vertex indices even when positions, normals, UVs, and quantized
 /// colors coincide. Triangles from the same polygon still reuse corners.
 pub fn write_glb_nodes_by_corner(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
-    write_glb_nodes_with_mode(nodes, opts, true, true)
+    write_glb_nodes_with_mode(nodes, opts, true, true, false)
 }
 
 /// Keep polygon corners separate and emit tangents only when explicitly requested.
@@ -212,7 +212,16 @@ pub fn write_glb_nodes_by_corner_explicit_tangents(
     nodes: &[GlbNode],
     opts: &GlbOptions,
 ) -> Result<Vec<u8>, String> {
-    write_glb_nodes_with_mode(nodes, opts, true, false)
+    write_glb_nodes_with_mode(nodes, opts, true, false, false)
+}
+
+/// Keep separate corners and explicit tangents for callers replacing packed
+/// COLOR_0 with the original float samples. Choose blending before quantization.
+pub fn write_glb_nodes_by_corner_float_colors(
+    nodes: &[GlbNode],
+    opts: &GlbOptions,
+) -> Result<Vec<u8>, String> {
+    write_glb_nodes_with_mode(nodes, opts, true, false, true)
 }
 
 fn write_glb_nodes_with_mode(
@@ -220,6 +229,7 @@ fn write_glb_nodes_with_mode(
     opts: &GlbOptions,
     by_corner: bool,
     auto_tangents: bool,
+    float_colors: bool,
 ) -> Result<Vec<u8>, String> {
     let prepared: Vec<(Arc<PolyMesh>, Vec3)> = nodes
         .iter()
@@ -250,7 +260,7 @@ fn write_glb_nodes_with_mode(
         ..Default::default()
     };
     let glb = write_grouped_scene_glb_with_tangents(
-        &wrapped, opts.unit, scene_opts, &Default::default(), auto_tangents,
+        &wrapped, opts.unit, scene_opts, &Default::default(), auto_tangents, float_colors,
     )?;
     let extras: Vec<(&str, serde_json::Value)> = nodes
         .iter()

@@ -303,6 +303,7 @@ struct PackedGlbPrim {
     uvs: Vec<[f32; 2]>,
     tangents: Vec<[f32; 4]>,
     colors: Vec<[u16; 4]>,
+    translucent_source: bool,
     indices: Vec<u32>,
     tri_surfaces: Vec<Option<crate::analytic::SurfaceRef>>,
     quad_tri_starts: Vec<u32>,
@@ -779,6 +780,7 @@ fn pack_glb_primitives_with_mode(
         normals: Vec<[f32; 3]>,
         uvs: Vec<[f32; 2]>,
         colors: Vec<[u16; 4]>,
+        translucent_source: bool,
         indices: Vec<u32>,
         tri_surfaces: Vec<Option<crate::analytic::SurfaceRef>>,
         quad_tri_starts: Vec<u32>,
@@ -810,6 +812,7 @@ fn pack_glb_primitives_with_mode(
                 } else {
                     Vec::new()
                 },
+                translucent_source: false,
                 colors: if has_cols {
                     Vec::with_capacity(v_est)
                 } else {
@@ -946,6 +949,9 @@ fn pack_glb_primitives_with_mode(
                     } else {
                         [1.0, 1.0, 1.0, 1.0]
                     };
+                    // A float COLOR_0 replacement can retain alpha that rounds to 65535.
+                    // Record every emitted corner before packing and vertex reuse.
+                    grp.translucent_source |= rgba[3] < 1.;
                     let q = |x: f32| -> u16 { (x.clamp(0.0, 1.0) * 65535.0).round() as u16 };
                     Some([q(rgba[0]), q(rgba[1]), q(rgba[2]), q(rgba[3])])
                 } else {
@@ -1043,6 +1049,7 @@ fn pack_glb_primitives_with_mode(
                 uvs: g.uvs,
                 tangents,
                 colors: g.colors,
+                translucent_source: g.translucent_source,
                 indices: g.indices,
                 tri_surfaces: g.tri_surfaces,
                 quad_tri_starts: g.quad_tri_starts,
@@ -1576,7 +1583,7 @@ pub(crate) fn write_grouped_scene_glb(
     opts: crate::instancing::GlbSceneOptions,
     frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
 ) -> Result<Vec<u8>, String> {
-    write_grouped_scene_glb_with_tangents(nodes, unit, opts, frames, true)
+    write_grouped_scene_glb_with_tangents(nodes, unit, opts, frames, true, false)
 }
 
 pub(crate) fn write_grouped_scene_glb_with_tangents(
@@ -1585,6 +1592,7 @@ pub(crate) fn write_grouped_scene_glb_with_tangents(
     opts: crate::instancing::GlbSceneOptions,
     frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
     auto_tangents: bool,
+    float_colors: bool,
 ) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
@@ -1749,7 +1757,11 @@ pub(crate) fn write_grouped_scene_glb_with_tangents(
                 "indices": iacc,
                 "mode": 4
             });
-            let vcolor_blend = prim_has_translucent_vcolor(p);
+            let vcolor_blend = if float_colors {
+                p.translucent_source
+            } else {
+                prim_has_translucent_vcolor(p)
+            };
             if has_mats {
                 let mat = &mesh.materials[p.gid];
                 let mut obj = build_gltf_material(mat, &mut used_extensions);
