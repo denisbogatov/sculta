@@ -708,6 +708,28 @@ fn slid_split_edge(
 /// assert!(shifted_panel_or_edge(&b, &target, &packed).is_none());
 /// ```
 ///
+/// Repeating a shear of the same cap retains the box's directed supports.
+/// A single corner moving an extra float step breaks that rectangle.
+///
+/// ```
+/// use sculta_core::{box_grid::shifted_panel_or_edge, primitives::make_box, quad_ring::obj_position};
+/// let mut m = make_box(0.4, 0.2, 0.3, 1);
+/// for mm in [13.062861, 2.5] {
+///     let packed: Vec<_> = m.verts.iter().map(|&p| obj_position(p).map(|x| x as f32)).collect();
+///     let mut next = m.clone();
+///     for v in &mut next.verts {
+///         *v = sculta_core::math::Vec3::from_array(v.to_f32_array().map(f64::from));
+///         if v.y > 0. { v.x = ((v.x + mm * 0.001) as f32) as f64; }
+///     }
+///     if mm == 2.5 {
+///         let mut bent = next.clone();
+///         bent.verts[6].x = f32::from_bits((bent.verts[6].x as f32).to_bits() + 1) as f64;
+///         assert!(shifted_panel_or_edge(&m, &bent, &packed).is_none());
+///     }
+///     m = shifted_panel_or_edge(&m, &next, &packed).unwrap();
+///     assert_eq!(m.verts, next.verts);
+/// }
+/// ```
 pub fn shifted_panel_or_edge(
     source: &PolyMesh,
     target: &PolyMesh,
@@ -717,6 +739,63 @@ pub fn shifted_panel_or_edge(
         return slid_split_edge(source, target, packed);
     }
     shifted_feature(source, target, packed, true)
+}
+
+/// Prove a previous cap translation without treating a general hexahedron as a box.
+/// Restore each moved corner's two tangential coordinates from its opposite
+/// neighbour, then verify the original six directed loops on that straight box.
+fn repeated_cap(source: &PolyMesh, result: &PolyMesh, changed: &[bool; 8]) -> Option<()> {
+    use crate::boundary::PackingError;
+
+    let moving = source.faces.iter().find(|f| f.verts.iter().all(|&v| changed[v]))?;
+    let fixed = source.faces.iter().find(|f| f.verts.iter().all(|&v| !changed[v]))?;
+    let a = source.verts[moving.verts[0]].to_array();
+    let b = source.verts[fixed.verts[0]].to_array();
+    let axis = (0..3).find(|&k| a[k] != b[k] && source.verts.iter().enumerate().all(|(i, v)| {
+        v.to_array()[k] == if changed[i] { a[k] } else { b[k] }
+    }))?;
+    let mut straight = source.clone();
+    let mut translation = None;
+    for (i, &p) in source.verts.iter().enumerate() {
+        let q = result.verts[i];
+        if !changed[i] {
+            if p != q {
+                return None;
+            }
+            continue;
+        }
+        let opposite = source.faces.iter().find_map(|f| {
+            let j = f.verts.iter().position(|&v| v == i)?;
+            let v = f.verts[(j + 1) % 4];
+            (!changed[v]).then_some(v)
+        })?;
+        let mut base = source.verts[opposite].to_array();
+        base[axis] = a[axis];
+        let corner = Vec3::from_array(base);
+        straight.verts[i] = corner;
+        let delta = p - corner;
+        let error = PackingError::between(p, corner);
+        let (first, bound) = *translation.get_or_insert((delta, error));
+        if !bound.union(error).contains(delta - first) {
+            return None;
+        }
+    }
+    box_panels(&straight).ok()?;
+    // A single displaced corner may still fall inside a packing bound.
+    // Both rectangles must preserve exactly the same directed coordinate runs.
+    for &i in &moving.verts {
+        for &j in &moving.verts {
+            for axis in 0..3 {
+                let order = |mesh: &PolyMesh| {
+                    mesh.verts[i].to_array()[axis].partial_cmp(&mesh.verts[j].to_array()[axis])
+                };
+                if order(source) != order(&straight) || order(result) != order(&straight) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 fn shifted_feature(
@@ -733,7 +812,12 @@ fn shifted_feature(
     {
         return None;
     }
-    box_panels(source).ok()?;
+    let repeated = box_panels(source).is_err();
+    if repeated && (!allow_edge || source.verts.len() != 8 || source.faces.len() != 6
+        || source.faces.iter().any(|f| f.verts.len() != 4))
+    {
+        return None;
+    }
     let ids = crate::spatial::ordered_sources(source, target)?;
     let mut result = source.clone();
     let mut changed = [false; 8];
@@ -767,6 +851,12 @@ fn shifted_feature(
         }),
         _ => false,
     };
+    if repeated {
+        if !uniform || changed.iter().filter(|&&v| v).count() != 4 {
+            return None;
+        }
+        repeated_cap(source, &result, &changed)?;
+    }
     let turned = allow_edge && changed.iter().filter(|&&v| v).count() >= 6
         && congruent_cuboid(source, &result.verts);
     if !turned && !(uniform && feature) {
@@ -788,8 +878,14 @@ fn shifted_feature(
         if !original.is_valid() {
             return None;
         }
-        if !original.same_oriented_plane(key.same_sense, &expected, true, 0.)
-            || face.verts.iter().any(|&v| original.signed_distance(source.verts[v]) != 0.)
+        // An oblique support created by the previous edit can have a nonzero
+        // dot-product residual even when the entire analytic frame is identical.
+        // Require exact reconstruction, including the origin and reference axis.
+        let reproduced = repeated && original == AnalyticSurface::plane(
+            source.verts[reference], if key.same_sense { old_normal } else { -old_normal },
+        );
+        if !reproduced && (!original.same_oriented_plane(key.same_sense, &expected, true, 0.)
+            || face.verts.iter().any(|&v| original.signed_distance(source.verts[v]) != 0.))
         {
             // A previous resize can keep the analytic plane in doubles but
             // store its vertices as f32. Only a proven whole turn may use
