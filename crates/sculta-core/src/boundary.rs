@@ -2960,7 +2960,10 @@ pub fn draw_corner_order(
         offsets.push(count);
         count += n;
     }
-    let mut out = vec![Vec::new(); sizes.len()];
+    let mut out: Vec<Vec<u32>> = sizes
+        .iter()
+        .map(|&n| Vec::with_capacity(3 * (n as usize - 2)))
+        .collect();
     for (tri, i) in triangles.iter().zip(rows) {
         for &v in tri {
             out[i].push(v - offsets[i]);
