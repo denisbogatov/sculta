@@ -177,3 +177,52 @@ pub fn axis_mark(length: f64, fraction: f64, units_per_axis_unit: f64) -> Option
 pub fn scaled_length(length: f64, relative_change: f64, precision: f64) -> Option<f64> {
     drag_channel(0., length * (1. + relative_change), None, false, precision)
 }
+
+/// Convert a screen displacement into motion at the original anchor.
+/// The rows give the screen derivatives and relative homogeneous depth per unit.
+/// Constrain one coordinate, or stay at eye depth for an orthogonal view basis.
+pub fn plane_drag(
+    [px, py]: [f64; 2],
+    dx: [f64; 3],
+    dy: [f64; 3],
+    depth: [f64; 3],
+    normal: Option<usize>,
+) -> Option<[f64; 3]> {
+    let motion = if let Some(axis) = normal {
+        if axis >= 3 {
+            return None;
+        }
+        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+        let u = std::array::from_fn::<_, 3, _>(|i| dx[i] - px * depth[i]);
+        let v = std::array::from_fn::<_, 3, _>(|i| dy[i] - py * depth[i]);
+        let det = u[a] * v[b] - u[b] * v[a];
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let mut out = [0.; 3];
+        out[a] = (px * v[b] - py * u[b]) / det;
+        out[b] = (py * u[a] - px * v[a]) / det;
+        let w = 1. + out[a] * depth[a] + out[b] * depth[b];
+        if !w.is_finite() || w <= 0. {
+            return None;
+        }
+        out
+    } else {
+        let dot = |a: [f64; 3], b: [f64; 3]| a.into_iter().zip(b).fold(0., |s, (x, y)| s + x * y);
+        let dd = dot(depth, depth);
+        let tangent = |row: [f64; 3]| {
+            if dd == 0. {
+                return row;
+            }
+            let along = dot(row, depth);
+            std::array::from_fn(|i| row[i] - depth[i] * along / dd)
+        };
+        let (a, b) = (tangent(dx), tangent(dy));
+        let (aa, bb) = (dot(a, a), dot(b, b));
+        if aa == 0. || bb == 0. {
+            return None;
+        }
+        std::array::from_fn(|i| a[i] * px / aa + b[i] * py / bb)
+    };
+    motion.iter().all(|n| n.is_finite()).then_some(motion)
+}
