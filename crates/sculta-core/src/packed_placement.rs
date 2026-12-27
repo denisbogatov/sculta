@@ -178,6 +178,17 @@ pub fn scaled_length(length: f64, relative_change: f64, precision: f64) -> Optio
     drag_channel(0., length * (1. + relative_change), None, false, precision)
 }
 
+/// Invert projected travel along one axis without crossing the eye plane.
+/// Return unrounded caller units so snapping sees the original displacement.
+pub fn axis_drag(travel: f64, rate: f64, depth: f64) -> Option<f64> {
+    let divisor = rate - travel * depth;
+    if !divisor.is_finite() || divisor <= 0. {
+        return None;
+    }
+    let distance = travel / divisor;
+    distance.is_finite().then_some(distance)
+}
+
 /// Convert a screen displacement into motion at the original anchor.
 /// The rows give the screen derivatives and relative homogeneous depth per unit.
 /// Constrain one coordinate, or stay at eye depth for an orthogonal view basis.

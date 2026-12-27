@@ -3880,13 +3880,38 @@ impl SilhouetteProfile {
 
 impl WitnessMap {
     fn unrolled_axes(yaw: f64, pitch: f64) -> [Vec3; 3] {
-        let (s, d) = yaw.to_radians().sin_cos();
-        let (t, e) = pitch.to_radians().sin_cos();
+        Self::unrolled_radians(yaw.to_radians(), pitch.to_radians())
+    }
+
+    fn unrolled_radians(yaw: f64, pitch: f64) -> [Vec3; 3] {
+        let (s, d) = yaw.sin_cos();
+        let (t, e) = pitch.sin_cos();
         [
             Vec3::new(d, 0., -s),
             Vec3::new(-s * t, e, -d * t),
             Vec3::new(s * e, t, d * e),
         ]
+    }
+
+    /// Named study views use exact radians to keep projection cache keys stable.
+    pub fn study_axes(view: u32) -> Option<[Vec3; 3]> {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let (yaw, pitch) = match view {
+            0 => (0.48, -0.28),
+            1 => (0., 0.),
+            2 => (PI, 0.),
+            3 => (PI + 0.48, -0.28),
+            4 => (PI - 0.48, -0.28),
+            5 => (-0.48, -0.28),
+            6 => (1.08, -0.28),
+            7 => (-1.08, -0.28),
+            8 => (FRAC_PI_2, 0.),
+            9 => (-FRAC_PI_2, 0.),
+            10 => (0., -FRAC_PI_2),
+            11 => (0., FRAC_PI_2),
+            _ => return None,
+        };
+        Some(Self::unrolled_radians(yaw, pitch))
     }
 
     fn surface_axes([yaw, elevation]: [f64; 2]) -> [Vec3; 2] {
