@@ -2146,7 +2146,12 @@ impl Atlas {
 
     /// A complete grid has exactly one counterclockwise face at every cell.
     /// Check the stored corners against a lattice in units of the first quad.
-    fn rectangular_cells(&self, uv: &[[f32; 2]], chart: usize) -> Result<(), String> {
+    fn rectangular_cells(
+        &self,
+        uv: &[[f32; 2]],
+        chart: usize,
+        face_id: &dyn Fn(usize) -> u64,
+    ) -> Result<(), String> {
         let faces = &self.groups[chart];
         let first = &uv[self.rings[faces[0]].clone()];
         let origin = self.boxes[chart].0;
@@ -2159,7 +2164,12 @@ impl Atlas {
         let mut occupied = HashSet::new();
         let mut extent = [0usize; 2];
         for &face in faces {
-            let error = || format!("expected a uniform positive grid at polygon {face}");
+            let error = || {
+                format!(
+                    "expected a uniform positive grid at polygon {}",
+                    face_id(face)
+                )
+            };
             let mut corners = [[0usize; 2]; 4];
             for (p, cell) in uv[self.rings[face].clone()].iter().zip(&mut corners) {
                 for k in 0..2 {
@@ -2186,7 +2196,7 @@ impl Atlas {
         if extent[0].checked_mul(extent[1]) != Some(faces.len()) {
             return Err(format!(
                 "incomplete rectangular grid at polygon {}",
-                faces[0]
+                face_id(faces[0])
             ));
         }
         Ok(())
@@ -2202,6 +2212,18 @@ impl Atlas {
         pixels: u32,
         selection: &[usize],
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        self.straighten_by_face(mesh, uv, seams, pixels, selection, &|i| i as u64)
+    }
+
+    fn straighten_by_face(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        pixels: u32,
+        selection: &[usize],
+        face_id: &dyn Fn(usize) -> u64,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use crate::math::Vec3;
         if selection.is_empty() || self.rings.last().map(|r| r.end) != Some(uv.len()) {
             return Err("select a rectangular UV grid".into());
@@ -2210,13 +2232,16 @@ impl Atlas {
         let mut out = uv.to_vec();
         for (c, group) in self.groups.iter().enumerate().filter(|(i, _)| active[*i]) {
             if let Some(face) = group.iter().find(|&&i| self.rings[i].len() != 4) {
-                return Err(format!("expected a quad at polygon {face}"));
+                return Err(format!("expected a quad at polygon {}", face_id(*face)));
             }
             let point = |p: [f32; 2]| Vec3::new(f64::from(p[0]), f64::from(p[1]), 0.);
             let first = self.rings[group[0]].start;
             let edge = point(uv[first + 1]) - point(uv[first]);
             if (edge.x.abs() - edge.y.abs()).abs() <= 1e-5 * edge.len() {
-                return Err(format!("ambiguous grid direction at polygon {}", group[0]));
+                return Err(format!(
+                    "ambiguous grid direction at polygon {}",
+                    face_id(group[0])
+                ));
             }
             let quarter = std::f64::consts::FRAC_PI_2;
             let angle = edge.y.atan2(edge.x);
@@ -2238,7 +2263,7 @@ impl Atlas {
         }
         for (c, enabled) in active.into_iter().enumerate() {
             if enabled {
-                after.rectangular_cells(&out, c)?;
+                after.rectangular_cells(&out, c, face_id)?;
                 if (self.area[c] - after.area[c]).abs() > self.area[c] * 1e-5 {
                     return Err(format!(
                         "grid area changed at polygon {}",
@@ -2323,7 +2348,8 @@ impl Atlas {
                         .iter()
                         .flat_map(|&c| self.groups[c].iter().copied())
                         .collect();
-                    let (out, after) = self.straighten(mesh, uv, seams, pixels, &faces)?;
+                    let (out, after) =
+                        self.straighten_by_face(mesh, uv, seams, pixels, &faces, &|i| keys[i])?;
                     if cut_signature(uv, seams, keys, edit.point_ids)?
                         != cut_signature(&out, seams, keys, edit.point_ids)?
                     {
@@ -3103,6 +3129,7 @@ fn flatten_ribbon(
     mesh: &mut PolyMesh,
     faces: &[usize],
     adjacency: &crate::mesh::EdgeAdjacency,
+    face_id: &dyn Fn(usize) -> u64,
 ) -> Result<(), String> {
     use crate::{math::Vec3, mesh::edge_key};
     let mut links = HashMap::new();
@@ -3110,7 +3137,7 @@ fn flatten_ribbon(
     for &f in faces {
         let ring = &mesh.faces[f].verts;
         if ring.len() != 4 {
-            return Err(format!("non-quad ribbon polygon {f}"));
+            return Err(format!("non-quad ribbon polygon {}", face_id(f)));
         }
         let mut incident = Vec::new();
         for (k, &a) in ring.iter().enumerate() {
@@ -3123,7 +3150,7 @@ fn flatten_ribbon(
         match incident.as_slice() {
             [side] => ends.push((f, (side + 2) % 4)),
             [left, right] if right - left == 2 => {}
-            _ => return Err(format!("invalid ribbon topology at polygon {f}")),
+            _ => return Err(format!("invalid ribbon topology at polygon {}", face_id(f))),
         }
     }
     ends.sort_unstable();
@@ -3150,14 +3177,17 @@ fn flatten_ribbon(
         let opposite = mesh.verts[far_right] - mesh.verts[far_left];
         let (w, h) = (tangent.len(), opposite.len());
         if w.min(h) <= 0. {
-            return Err(format!("zero width at polygon {current}"));
+            return Err(format!("zero width at polygon {}", face_id(current)));
         }
         let unit = tangent * w.recip();
         let run = mesh.verts[far_left] - mesh.verts[left];
         let along = run.dot(unit);
         let step = (run - unit * along).len();
         if (opposite - unit * h).len() > w.min(h) * 1e-6 || step <= w.max(h) * 1e-10 {
-            return Err(format!("invalid parallel strip at polygon {current}"));
+            return Err(format!(
+                "invalid parallel strip at polygon {}",
+                face_id(current)
+            ));
         }
         if visited.len() == 1 {
             positions.insert(left, Vec3::new(0., w, 0.));
@@ -3167,7 +3197,10 @@ fn flatten_ribbon(
         let level = positions[&left].y - along;
         for (v, y) in [(far_left, level), (far_right, level - h)] {
             if positions.insert(v, Vec3::new(distance, y, 0.)).is_some() {
-                return Err(format!("repeated ribbon vertex {v}"));
+                return Err(format!(
+                    "repeated ribbon vertex at polygon {}",
+                    face_id(current)
+                ));
             }
         }
         entry = edge_key(far_left, far_right);
@@ -3193,6 +3226,15 @@ pub fn project_seams(
     seams: &[bool],
     ribbons: bool,
 ) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    project_seams_by_face(mesh, seams, ribbons, &|i| i as u64)
+}
+
+fn project_seams_by_face(
+    mesh: &PolyMesh,
+    seams: &[bool],
+    ribbons: bool,
+    face_id: &dyn Fn(usize) -> u64,
+) -> Result<(Vec<[f32; 2]>, Atlas), String> {
     use crate::mesh::edge_key;
     if seams.len() > 8192 {
         return Err("too many directed corners".into());
@@ -3214,7 +3256,7 @@ pub fn project_seams(
                     .iter()
                     .any(|&i| i != f && topology.labels[i] == c)
                 {
-                    return Err(format!("internal seam on polygon {f}"));
+                    return Err(format!("internal seam on polygon {}", face_id(f)));
                 }
             }
             let original = *v;
@@ -3238,9 +3280,9 @@ pub fn project_seams(
         });
         if !planar {
             if !ribbons {
-                return Err(format!("non-planar chart at polygon {seed}"));
+                return Err(format!("non-planar chart at polygon {}", face_id(seed)));
             }
-            flatten_ribbon(&mut split, group, &neighbors)?;
+            flatten_ribbon(&mut split, group, &neighbors, face_id)?;
         }
     }
     if ribbons {
@@ -3267,12 +3309,12 @@ pub fn project_seams(
         let values = &split.faces[f].uvs;
         let triangles = mesh.triangulate_face_corners(f);
         if values.len() != poly.verts.len() || triangles.len() + 2 != values.len() {
-            return Err(format!("incomplete projection of polygon {f}"));
+            return Err(format!("incomplete projection of polygon {}", face_id(f)));
         }
         for tri in triangles {
             let [a, b, c] = tri.map(|k| values[k].map(f64::from).into());
             if crate::curves::cross2d(a, b, c) <= 0. {
-                return Err(format!("inverted projection at polygon {f}"));
+                return Err(format!("inverted projection at polygon {}", face_id(f)));
             }
             for (i, j) in tri.into_iter().zip(tri.into_iter().cycle().skip(1)) {
                 let delta = |axis: usize| f64::from(values[i][axis]) - f64::from(values[j][axis]);
@@ -3280,7 +3322,7 @@ pub fn project_seams(
                 let rate = delta(0).hypot(delta(1)) / len;
                 let ratio = *reference[result.labels[f]].get_or_insert(rate);
                 if !rate.is_finite() || (rate - ratio).abs() > 1e-5 * ratio {
-                    return Err(format!("nonuniform projection at polygon {f}"));
+                    return Err(format!("nonuniform projection at polygon {}", face_id(f)));
                 }
             }
         }
@@ -3405,6 +3447,15 @@ pub fn cylinder_band(
     uv: &mut [[f32; 2]],
     mode: BandMapping<'_>,
 ) -> Result<(), String> {
+    cylinder_band_by_face(mesh, uv, mode, &|i| i as u64)
+}
+
+fn cylinder_band_by_face(
+    mesh: &PolyMesh,
+    uv: &mut [[f32; 2]],
+    mode: BandMapping<'_>,
+    face_id: &dyn Fn(usize) -> u64,
+) -> Result<(), String> {
     let count: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
     super::indexed_islands(mesh, uv, &vec![false; count])?;
     let solid = crate::MeshInvariants::compute(mesh);
@@ -3463,7 +3514,12 @@ pub fn cylinder_band(
     };
     let mut used = vec![false; n];
     for (id, start) in band {
-        let error = || format!("expected consecutive regular cylinder stations at polygon {id}");
+        let error = || {
+            format!(
+                "expected consecutive regular cylinder stations at polygon {}",
+                face_id(id)
+            )
+        };
         let face = &mesh.faces[id].verts;
         if face.len() != 4 {
             return Err(error());
@@ -3515,7 +3571,7 @@ pub fn cylinder_band(
 /// Orthographic projection along the dominant normal component. Adjacent
 /// faces projected from different sides must stay separate even if their
 /// projected edge coordinates happen to agree before packing.
-fn box_planes(mesh: &PolyMesh, cuts: &mut [bool]) -> Result<Vec<[f32; 2]>, String> {
+fn box_planes(mesh: &PolyMesh, cuts: &mut [bool], keys: &[u64]) -> Result<Vec<[f32; 2]>, String> {
     use crate::mesh::edge_key;
     let mut owners = HashMap::new();
     let mut result = Vec::with_capacity(cuts.len());
@@ -3529,7 +3585,7 @@ fn box_planes(mesh: &PolyMesh, cuts: &mut [bool]) -> Result<Vec<[f32; 2]>, Strin
             }
         }
         if !normal[axis].is_finite() || normal[axis] == 0. {
-            return Err(format!("invalid box normal at polygon {i}"));
+            return Err(format!("invalid box normal at polygon {}", keys[i]));
         }
         let plane = (axis, normal[axis].is_sign_negative());
         for (k, &v) in face.verts.iter().enumerate() {
@@ -3647,19 +3703,25 @@ fn project_into(
     rotate: bool,
     region: Option<[u32; 3]>,
 ) -> Result<(Vec<[f32; 2]>, Atlas), String> {
+    // A repair compacts the selected polygons. Report the source IDs even
+    // when projection fails before placement can check the final atlas.
+    if keys.len() != mesh.faces.len() {
+        return Err("expected one face ID per projection polygon".into());
+    }
+    let face_id = |i: usize| keys[i];
     let mut cuts = seams.to_vec();
     let (coords, initial) = match method {
         Projection::Box | Projection::Cylinder => {
             super::indexed_islands(mesh, &vec![[0.; 2]; seams.len()], seams)?;
-            let mut data = box_planes(mesh, &mut cuts)?;
+            let mut data = box_planes(mesh, &mut cuts, keys)?;
             if matches!(method, Projection::Cylinder) {
                 cuts.copy_from_slice(seams);
-                cylinder_band(mesh, &mut data, BandMapping::Developed)?;
+                cylinder_band_by_face(mesh, &mut data, BandMapping::Developed, &face_id)?;
             }
             let atlas = Atlas::analyze(mesh, &data, &cuts, pixels)?;
             (data, atlas)
         }
-        _ => project_seams(mesh, seams, matches!(method, Projection::Strip))?,
+        _ => project_seams_by_face(mesh, seams, matches!(method, Projection::Strip), &face_id)?,
     };
     // Projected planes can coincide before their first placement. Compare
     // the requested cuts against the physical border of the stored result.
