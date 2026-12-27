@@ -589,6 +589,25 @@ pub fn shifted_panel(
     target: &PolyMesh,
     packed: &[[f32; 3]],
 ) -> Option<PolyMesh> {
+    shifted_feature(source, target, packed, false)
+}
+
+/// Refit a translated panel or a single edge of an analytic box. A shift
+/// along the edge warps both end faces and must not inherit their planes.
+pub fn shifted_panel_or_edge(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+) -> Option<PolyMesh> {
+    shifted_feature(source, target, packed, true)
+}
+
+fn shifted_feature(
+    source: &PolyMesh,
+    target: &PolyMesh,
+    packed: &[[f32; 3]],
+    allow_edge: bool,
+) -> Option<PolyMesh> {
     use crate::analytic::AnalyticSurface;
     use crate::boundary::PackingError;
 
@@ -624,9 +643,15 @@ pub fn shifted_panel(
         }
         result.verts[id] = p;
     }
-    if changed.iter().filter(|&&v| v).count() != 4
-        || !source.faces.iter().any(|f| f.verts.iter().all(|&id| changed[id]))
-    {
+    let feature = match changed.iter().filter(|&&v| v).count() {
+        4 => source.faces.iter().any(|f| f.verts.iter().all(|&id| changed[id])),
+        2 if allow_edge => source.faces.iter().any(|face| {
+            let v = &face.verts;
+            (0..4).any(|k| changed[v[k]] && changed[v[(k + 1) % 4]])
+        }),
+        _ => false,
+    };
+    if !feature {
         return None;
     }
     let mut used = [false; 6];
