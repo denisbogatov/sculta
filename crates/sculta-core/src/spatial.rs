@@ -2425,6 +2425,86 @@ pub struct OwnerExposure {
     pub blocked: Vec<(usize, f64)>,
 }
 
+/// Camera-space positions in millimetres and directed polygon boundaries.
+pub struct ContrastMesh<'a> {
+    pub points: &'a [[f64; 3]],
+    pub sizes: &'a [u32],
+    pub corners: &'a [u32],
+}
+
+impl ContrastMesh<'_> {
+    fn vertical_limits(&self) -> Result<(f64, f64), String> {
+        if self.sizes.is_empty()
+            || self.sizes.iter().any(|&n| n < 3)
+            || self
+                .sizes
+                .iter()
+                .try_fold(0usize, |k, &n| k.checked_add(n as usize))
+                != Some(self.corners.len())
+        {
+            return Err("invalid contrast polygons".into());
+        }
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &id in self.corners {
+            let p = self
+                .points
+                .get(id as usize)
+                .ok_or("invalid contrast corner")?;
+            if !p.iter().all(|v| v.is_finite()) {
+                return Err("invalid projected point".into());
+            }
+            low = low.min(p[1]);
+            high = high.max(p[1]);
+        }
+        Ok((low, high))
+    }
+
+    fn interval(&self, y: f64) -> Result<Option<(f64, f64)>, String> {
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut rest = self.corners;
+        for &n in self.sizes {
+            let (face, tail) = rest.split_at(n as usize);
+            rest = tail;
+            let mut a = self.points[face[face.len() - 1] as usize];
+            for &id in face {
+                let b = self.points[id as usize];
+                // Include upper endpoints, exclude lower endpoints and horizontal edges.
+                if (a[1] < y) != (b[1] < y) {
+                    let x = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+                    if !x.is_finite() {
+                        return Err("invalid contrast crossing".into());
+                    }
+                    left = left.min(x);
+                    right = right.max(x);
+                }
+                a = b;
+            }
+        }
+        Ok((left <= right).then_some((left, right)))
+    }
+
+    /// Rows from the top of the selected part. Both meshes use the same height.
+    /// A zero first field means no paired crossing, including a gap between components.
+    pub fn sections(&self, part: &Self) -> Result<[[f64; 4]; 3], String> {
+        self.vertical_limits()?;
+        let (low, high) = part.vertical_limits()?;
+        let mut rows = [[0.; 4]; 3];
+        for (row, fraction) in rows.iter_mut().zip([0.15, 0.5, 0.85]) {
+            let y = high - fraction * (high - low);
+            if !y.is_finite() {
+                return Err("invalid contrast height".into());
+            }
+            if let (Some((a, b)), Some((c, d))) = (self.interval(y)?, part.interval(y)?) {
+                *row = [1., d - c, c - a, b - d];
+                if !row.iter().all(|x| x.is_finite()) {
+                    return Err("invalid contrast span".into());
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
 /// Face labels sampled on a regular grid, with negative labels for background.
 pub struct FaceSamples<'a> {
     pub width: usize,
@@ -4957,6 +5037,26 @@ impl PhotoWindow {
         Ok(())
     }
 
+    /// Fit contrast around the supplied world center. Depth does not affect the span.
+    pub fn contrast_span_mm(&self, points: &[[f64; 3]]) -> Result<f64, String> {
+        if points.is_empty() {
+            return Err("missing contrast points".into());
+        }
+        let mut extent = 0.0_f64;
+        for &point in points {
+            let [x, y, z] = self.camera_local(point);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err("invalid contrast coordinates".into());
+            }
+            extent = extent.max(x.abs()).max(y.abs());
+        }
+        let span = extent * 2.5;
+        if !span.is_finite() {
+            return Err("invalid contrast span".into());
+        }
+        Ok(span.max(10.))
+    }
+
     /// Signed camera coordinates before perspective, near clipping or pixel scaling.
     pub fn camera_local(&self, point: [f64; 3]) -> [f64; 3] {
         let q = Vec3::from_array(point) - self.center;
@@ -5000,6 +5100,25 @@ impl PhotoWindow {
             *out = self.screen(point, min_w)?;
         }
         Ok(())
+    }
+
+    /// Reframe the projected assembly without changing perspective or roll.
+    /// The resulting scale and pixel principal point also apply to its parent.
+    pub fn fitted_review(&self, projected: &[[f64; 3]], side: f64) -> Result<[f64; 3], String> {
+        if !side.is_finite() || side <= 0. || !self.scale.is_finite() || self.scale <= 0. {
+            return Err("Invalid review lens".into());
+        }
+        let bounds = Envelope::measure(projected.iter().map(|p| Vec3::new(p[0], p[1], 0.)))?;
+        let factor = 0.87 * side / bounds.size.x.max(bounds.size.y);
+        let lens = [
+            self.scale * factor,
+            side * 0.5 + (self.principal[0] - bounds.center.x) * factor,
+            side * 0.5 + (self.principal[1] - bounds.center.y) * factor,
+        ];
+        if lens[0] <= 0. || lens.iter().any(|v| !v.is_finite()) {
+            return Err("Empty or unrepresentable review projection".into());
+        }
+        Ok(lens)
     }
 
     /// Orthographic raster coordinates, with signed depth in the same units.
@@ -5789,6 +5908,35 @@ impl WitnessMap {
 }
 
 impl FaceSamples<'_> {
+    /// Count and inclusive crop-relative XYXY for each owner. Input labels are
+    /// already sampled at the displayed pixel, with only -1 denoting background.
+    pub fn owner_boxes(&self, rows: &mut [[u32; 5]]) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.samples_per_pixel != 1
+            || self.width.checked_mul(self.height) != Some(self.labels.len())
+            || self.labels.len() > u32::MAX as usize
+        {
+            return Err("invalid owner grid".into());
+        }
+        rows.fill([0; 5]);
+        for (i, &id) in self.labels.iter().enumerate() {
+            if id == -1 {
+                continue;
+            }
+            let row = rows.get_mut(id as usize).ok_or("invalid part owner")?;
+            let x = (i % self.width) as u32;
+            let y = (i / self.width) as u32;
+            if row[0] == 0 {
+                *row = [1, x, y, x, y];
+            } else {
+                row[0] += 1;
+                row[1] = row[1].min(x);
+                row[3] = row[3].max(x);
+                row[4] = y;
+            }
+        }
+        Ok(())
+    }
+
     /// Dense, unreduced face coverage. Keep the total even for a frame with
     /// missing owner labels, but never attribute unknown labels to a face.
     pub fn review_counts(&self, counts: &mut [u32]) -> Result<usize, String> {
