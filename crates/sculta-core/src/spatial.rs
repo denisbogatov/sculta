@@ -6232,6 +6232,48 @@ impl ClippedDraw {
         Ok(())
     }
 
+    /// Screen-space coverage for a contiguous batch of already visible samples.
+    /// Each row stores three source corner IDs, polygon size, clip mask (255
+    /// for ordinary adjacency) and sample count. Keep the CPU arithmetic order.
+    pub fn wire_coverage(
+        rows: &[[usize; 6]],
+        edges: &[[f64; 7]],
+        samples: &[[f64; 2]],
+        output: &mut [f64],
+    ) -> Result<(), String> {
+        if rows.len() != edges.len() || samples.len() != output.len() {
+            return Err("Invalid wire batch".into());
+        }
+        let mut start = 0usize;
+        for (&[i, j, k, size, mask, count], &[ax, ay, az, bx, by, bz, det]) in rows.iter().zip(edges) {
+            if count == 0 || count > samples.len() - start || !det.is_finite() || det.abs() < 1e-6 {
+                return Err("Invalid projected wire row".into());
+            }
+            let mask = u8::try_from(mask).map_err(|_| "Invalid wire mask")?;
+            let lengths = Self::wire_lengths(
+                [i, j, k], size, [ax, ay, az], [bx, by, bz], (mask != 255).then_some(mask),
+            )?;
+            let end = start + count;
+            for (&[u, v], dst) in samples[start..end].iter().zip(&mut output[start..end]) {
+                if !u.is_finite() || !v.is_finite() {
+                    return Err("Invalid wire sample".into());
+                }
+                let mut distance = f64::INFINITY;
+                for (weight, length) in [u, v, 1. - u - v].into_iter().zip(lengths) {
+                    if length > 0. {
+                        distance = distance.min(weight * det.abs() / length);
+                    }
+                }
+                *dst = (1.7 - distance).clamp(0., 1.);
+            }
+            start = end;
+        }
+        if start != samples.len() {
+            return Err("Unassigned wire samples".into());
+        }
+        Ok(())
+    }
+
     /// Projected boundary lengths in supersampled pixels, in 02, 01, 12 order.
     /// Clipped fans carry their own boundary bits, including the empty mask.
     pub fn wire_lengths(
