@@ -32,7 +32,9 @@ pub struct PolygonCut {
     pub path: Vec<usize>,
 }
 
-/// Split strictly convex planar polygons along a simple vertex path.
+/// Split convex planar polygons along a simple vertex path.
+/// A straight boundary vertex is allowed at a diagonal endpoint only.
+/// Both children must be strictly convex.
 /// Each segment must have one unique incident polygon and produce triangles
 /// or quads. Each donor must be visited once, with its vertices anchored
 /// in neighbouring polygons. Loose vertices are rejected. Lengths are in
@@ -48,6 +50,17 @@ pub struct PolygonCut {
 /// assert_eq!(&cut.corners[16..], &[0,1,2,2,3,0,5,6,7,7,4,5]);
 /// assert_eq!(cut.path, [4,7,1]);
 /// assert!(cut_polygon_path(&points, &faces, &[0,3,7], 1e-8, 1e-6).is_err());
+/// // Divide edge 0–2 on both incident faces. Only cutting from the new
+/// // vertex removes the straight angle from both children of the first face.
+/// let mut split = faces.clone();
+/// split[0].insert(1, 8);
+/// split[3].push(8);
+/// let mut p = points.clone();
+/// p.push(Vec3::new(0., 0.5, 0.));
+/// let children = cut_polygon_path(&p, &split, &[8, 3], 1e-8, 1e-6).unwrap();
+/// assert_eq!(&children.corners[21..], &[1, 2, 3, 3, 4, 0, 1]);
+/// assert!(cut_polygon_path(&p, &split, &[0, 3], 1e-8, 1e-6).is_err());
+/// assert!(cut_polygon_path(&p, &split, &[0, 2], 1e-8, 1e-6).is_err());
 /// let paths = sculta_core::mesh::PolygonPaths::new(points, faces, 1e-8, 1e-6).unwrap();
 /// let mixed = paths.cut(&[0,3,7]).unwrap();
 /// assert_eq!(mixed.segments, [0]);
@@ -191,8 +204,13 @@ impl PolygonPaths {
             // Testing every other corner also rejects self-crossing stars.
             for k in 2..m {
                 let side = edge.cross(p[(j + k) % m] - p[j]).dot(normal);
-                if !side.is_finite() || side <= 0. {
-                    return Err("The cap must be strictly convex".into());
+                // A straight run touches two supporting lines. Only accept
+                // consecutive triples whose middle vertex is split by this
+                // diagonal. A longer run or a collinear child still fails.
+                let endpoint = |v| v == 0 || v == mid;
+                let split_turn = k == 2 && endpoint((j + 1) % m) || k == m - 1 && endpoint(j);
+                if !side.is_finite() || side < 0. || (side == 0. && !split_turn) {
+                    return Err("The cut must produce strictly convex children".into());
                 }
             }
         }
