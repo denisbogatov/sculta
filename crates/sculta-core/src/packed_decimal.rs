@@ -24,6 +24,18 @@ pub fn decimal_value(value: f64, places: usize, tie: DecimalTie) -> Option<f64> 
     fixed.parse().ok()
 }
 
+/// Compare the unrounded Studio receipt in mm. This is independent of the
+/// native contact test in metres. Exactly two micrometres is still accepted.
+pub fn mounted_width_matches(measured_mm: f64, requested_mm: f64) -> bool {
+    (measured_mm - requested_mm).abs() <= 0.002
+}
+
+/// Match the fixed two-decimal report, including negative values rounded to
+/// zero. An input of exactly -0 has no sign in the original UI.
+pub fn mounted_hundredths(value: f64) -> Option<f64> {
+    decimal_value(if value == 0. { 0. } else { value }, 2, DecimalTie::Away)
+}
+
 /// Round a continuous construction slider to four significant range digits.
 /// Endpoints retain their exact authored values, including narrow intervals.
 pub fn slider_value(value: f64, min: f64, max: f64) -> Option<f64> {
