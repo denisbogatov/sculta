@@ -6199,12 +6199,33 @@ impl ClippedDraw {
         edges: &mut [[f64; 7]],
         tiles: &mut [[i32; 4]],
     ) -> Result<(), String> {
-        if side == 0 || !matches!(sign, -1 | 1)
-            || edges.len() != triangles.len() || tiles.len() != triangles.len()
+        Self::projected_rows::<true>(triangles, side, sign, edges, tiles)
+    }
+
+    /// One half-open pixel box per fragment, or [-1; 4] when culled.
+    pub fn pixel_rows(
+        triangles: &[[[f64; 3]; 3]],
+        side: u32,
+        sign: i32,
+        edges: &mut [[f64; 7]],
+        boxes: &mut [[i32; 4]],
+    ) -> Result<(), String> {
+        Self::projected_rows::<false>(triangles, side, sign, edges, boxes)
+    }
+
+    fn projected_rows<const TILED: bool>(
+        triangles: &[[[f64; 3]; 3]],
+        side: u32,
+        sign: i32,
+        edges: &mut [[f64; 7]],
+        boxes: &mut [[i32; 4]],
+    ) -> Result<(), String> {
+        if side == 0 || (!TILED && side > i32::MAX as u32) || !matches!(sign, -1 | 1)
+            || edges.len() != triangles.len() || boxes.len() != triangles.len()
         {
             return Err("Invalid projected triangle buffers".into());
         }
-        for (&[p, q, r], (edge, tile)) in triangles.iter().zip(edges.iter_mut().zip(tiles)) {
+        for (&[p, q, r], (edge, row)) in triangles.iter().zip(edges.iter_mut().zip(boxes)) {
             let a = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
             let b = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
             let det = a[0] * b[1] - b[0] * a[1];
@@ -6212,7 +6233,7 @@ impl ClippedDraw {
             if edge.iter().any(|v| !v.is_finite()) {
                 return Err("Invalid projected triangle".into());
             }
-            *tile = [-1; 4];
+            *row = [-1; 4];
             if f64::from(sign) * det < 1e-6 {
                 continue;
             }
@@ -6224,10 +6245,10 @@ impl ClippedDraw {
                     bounds = [-1; 4];
                     break;
                 }
-                bounds[i] = (lo / 16) as i32;
-                bounds[i + 2] = ((hi - 1) / 16) as i32;
+                bounds[i] = if TILED { lo / 16 } else { lo } as i32;
+                bounds[i + 2] = if TILED { (hi - 1) / 16 } else { hi } as i32;
             }
-            *tile = bounds;
+            *row = bounds;
         }
         Ok(())
     }
