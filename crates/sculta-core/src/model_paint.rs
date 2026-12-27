@@ -940,6 +940,11 @@ pub fn compose(finish: Finish) -> Result<Vec<Pass>, String> {
                     .zip(&other)
                     .all(|(a, b)| a.face == b.face && a.path == b.path)
                 {
+                    if clip.is_some() {
+                        return Err("The mirrored path coincides with the source. For the reflected mask only, \
+                            set mirror.linked to false. For both masks, remove mirror from the original \
+                            and set mirror.linked to false on a copy with a new layer ID.".into());
+                    }
                     return Err("A mark on the mirror plane needs only one pass".into());
                 }
                 spans.extend(other);
