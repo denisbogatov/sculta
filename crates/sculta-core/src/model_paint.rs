@@ -972,6 +972,9 @@ pub struct Ray {
     /// Face in the bound operand. Never narrow the visibility query to this face.
     #[serde(default, deserialize_with = "supplied")]
     pub expected_face: Option<String>,
+    /// Ordered operand points of the transient display triangle, never a saved diagonal.
+    #[serde(default, deserialize_with = "supplied")]
+    pub expected_triangle: Option<[u32; 3]>,
     #[serde(default, deserialize_with = "supplied")]
     pub sample: Option<Sample>,
 }
@@ -1073,6 +1076,7 @@ pub fn atlas_picks(input: AtlasTrace) -> Result<Vec<Span>, String> {
             direction: [0., 0., -1.],
             far: 2.,
             expected_face: None,
+            expected_triangle: None,
             sample: None,
         })
         .collect();
@@ -1133,7 +1137,11 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
         ));
     }
     let sampled = input.rays[0].sample.is_some();
+    let displayed = input.rays[0].expected_triangle.is_some();
     for ray in &input.rays {
+        if ray.expected_triangle.is_some() != displayed || displayed && !qualified {
+            return Err("Supply a face and display triangle on every verified view ray".into());
+        }
         if ray.expected_face.is_some() != qualified {
             return Err("Supply the expected face on every ray or omit it on all rays".into());
         }
@@ -1222,6 +1230,30 @@ fn trace_surface(input: Trace, atlas_face: Option<&str>) -> Result<Vec<Span>, St
             .is_some_and(|id| id != &input.faces[polygon].id)
         {
             return Err("Nearest surface differs from the selected face. Pick again".into());
+        }
+        if let Some(ids) = ray.expected_triangle {
+            // The renderer may split a quad along the other diagonal. Check the
+            // hit in its triangle, but retain the native directed paint weights.
+            if !ids
+                .iter()
+                .all(|id| input.faces[polygon].vertices.contains(id))
+            {
+                return Err("Display triangle does not belong to the selected face".into());
+            }
+            let display = ids.map(|id| mesh.verts[id as usize]);
+            let (gap_sq, weights) = closest_barycentric_on_tri(hit.point, &display)
+                .ok_or("Degenerate display triangle")?;
+            let scale = hit
+                .distance
+                .max((display[1] - display[0]).len())
+                .max((display[2] - display[0]).len());
+            let tolerance = 64. * f64::EPSILON * scale;
+            if !gap_sq.is_finite()
+                || gap_sq > tolerance * tolerance
+                || !weights.iter().all(|&w| w > 1e-10)
+            {
+                return Err("Pick strictly inside the visible display triangle".into());
+            }
         }
         let (_, bary) =
             closest_barycentric_on_tri(hit.point, &tri).ok_or("Unstable surface pick")?;

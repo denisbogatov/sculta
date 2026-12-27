@@ -851,6 +851,57 @@ impl Envelope {
             is_point: bounds.min == bounds.max,
         })
     }
+
+    /// Keep whole faces inside the padded anchor bounds, in panel order.
+    /// For an arch, prefer the side above the axle over the floor and wheel well.
+    pub fn nearby_faces(
+        &self,
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+        arch: bool,
+    ) -> Result<Vec<usize>, String> {
+        use crate::boundary::polygon_vector;
+
+        let size = self.size.to_array();
+        let axle = size.iter().position(|&s| s == self.shortest).ok_or("invalid anchor")?;
+        let pad = self.longest * 0.45;
+        let low = self.bounds.min.to_array();
+        let high = self.bounds.max.to_array();
+        let mut selected = Vec::new();
+        for (index, face) in faces.iter().enumerate() {
+            if face.len() < 3 {
+                return Err("incomplete panel polygon".into());
+            }
+            let mut inside = true;
+            let mut sum = Vec3::ZERO;
+            for &id in face {
+                let &p = points.get(id).ok_or("missing panel point")?;
+                if !p.is_finite() {
+                    return Err("nonfinite panel point".into());
+                }
+                let row = p.to_array();
+                inside &= (0..3).all(|i| row[i] >= low[i] - pad && row[i] <= high[i] + pad);
+                sum += p;
+            }
+            if !inside {
+                continue;
+            }
+            if arch {
+                let middle = sum / face.len() as f64;
+                let offset = (middle - self.center).to_array()[axle];
+                if middle.y < self.center.y || offset.abs() > self.longest * 0.3 {
+                    continue;
+                }
+                let ring = face.iter().map(|&id| (points[id] - middle).to_array());
+                let normal = Vec3::from_array(polygon_vector(ring, false));
+                if !normal.is_finite() || normal.to_array()[axle].abs() <= 0.5 * normal.len() {
+                    continue;
+                }
+            }
+            selected.push(index);
+        }
+        Ok(selected)
+    }
 }
 
 /// Distance thresholds used by the contact classifier for an AABB pair.
@@ -4036,6 +4087,15 @@ impl WitnessMap {
         Ok(())
     }
 
+    /// A reflected world-to-camera basis reverses the visible winding.
+    pub fn camera_reversed([x, y, z]: [Vec3; 3]) -> Result<bool, String> {
+        let volume = x.dot(y.cross(z));
+        if !volume.is_finite() || volume == 0. {
+            return Err("Invalid camera basis".into());
+        }
+        Ok(volume < 0.)
+    }
+
     /// World-to-camera rows for yaw, pitch and in-plane roll in degrees.
     /// Positive pitch is negative elevation in the surface view convention.
     pub fn camera_axes([yaw, pitch, roll]: [f64; 3]) -> Result<[Vec3; 3], String> {
@@ -5870,6 +5930,37 @@ pub struct ClippedDraw {
 }
 
 impl ClippedDraw {
+    /// Projected boundary lengths in supersampled pixels, in 02, 01, 12 order.
+    /// Clipped fans carry their own boundary bits, including the empty mask.
+    pub fn wire_lengths(
+        ids: [usize; 3],
+        size: usize,
+        a: [f64; 3],
+        b: [f64; 3],
+        mask: Option<u8>,
+    ) -> Result<[f64; 3], String> {
+        if size < 3 || mask.is_some_and(|bits| bits > 7) {
+            return Err("Invalid panel wire description".into());
+        }
+        let edges = [b, a, [a[0] - b[0], a[1] - b[1], 0.]];
+        let mut lengths = [0.; 3];
+        for (bit, (i, j)) in [(0, 2), (0, 1), (1, 2)].into_iter().enumerate() {
+            let gap = ids[i].abs_diff(ids[j]);
+            if gap == 0 || gap >= size {
+                return Err("Invalid expanded corner range".into());
+            }
+            if mask.map_or(gap == 1 || gap == size - 1, |bits| bits & (1 << bit) != 0) {
+                let [x, y, _] = edges[bit];
+                lengths[bit] = (x * x + y * y).sqrt();
+                if !lengths[bit].is_finite() {
+                    return Err("Invalid projected edge length".into());
+                }
+            }
+        }
+        Ok(lengths)
+    }
+
+
     /// Called only on a mixed triangle. Equality belongs to the visible side.
     pub fn crossing(
         xyz: [[f64; 3]; 3], ids: [usize; 3], size: usize, plane: f64,
@@ -9640,24 +9731,41 @@ impl MirrorWitness {
 /// assert_eq!(b[0].y.to_bits(),0.0_f64.to_bits());
 /// ```
 pub fn signed_axes(points: &[Vec3], axes: [i8; 3]) -> Result<Vec<Vec3>, String> {
+    let map = axis_permutation(axes)?;
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err("invalid axis input".into());
+    }
+    Ok(points.iter().map(|p| Vec3::from_array(map(p.to_array()))).collect())
+}
+
+fn axis_permutation(axes: [i8; 3]) -> Result<impl Fn([f64; 3]) -> [f64; 3], String> {
     let mut ids = axes.map(i8::unsigned_abs);
     ids.sort_unstable();
     if ids != [1, 2, 3] {
         return Err("expected signed permutation of XYZ".into());
     }
-    points
-        .iter()
-        .map(|p| {
-            if !p.is_finite() {
-                return Err("invalid axis input".into());
-            }
-            let source = p.to_array();
-            Ok(Vec3::from_array(axes.map(|axis| {
-                let v = source[usize::from(axis.unsigned_abs()) - 1];
-                if axis < 0 { -v } else { v }
-            })))
+    Ok(move |source: [f64; 3]| {
+        axes.map(|axis| {
+            let v = source[usize::from(axis.unsigned_abs()) - 1];
+            if axis < 0 { -v } else { v }
         })
-        .collect()
+    })
+}
+
+/// Fill an existing buffer after validating every input row.
+pub fn signed_axes_into(
+    points: &[[f64; 3]],
+    axes: [i8; 3],
+    output: &mut [[f64; 3]],
+) -> Result<(), String> {
+    let map = axis_permutation(axes)?;
+    if points.len() != output.len() || points.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("invalid axis input".into());
+    }
+    for (row, &point) in output.iter_mut().zip(points) {
+        *row = map(point);
+    }
+    Ok(())
 }
 
 /// Translate an import seed before the worker welds equal positions.
