@@ -7242,6 +7242,69 @@ pub fn study_probabilities(vectors: &[[f32; 3]], probabilities: &mut [f32]) -> R
     Ok(())
 }
 
+fn surface_p95(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let rank = (sorted.len() - 1) as f64 * 0.95;
+    let lo = sorted[rank.floor() as usize];
+    let hi = sorted[rank.ceil() as usize];
+    let t = rank.fract();
+    if t < 0.5 { lo + (hi - lo) * t } else { hi - (hi - lo) * (1. - t) }
+}
+
+/// Ordered Pipe witnesses in metres. Preserve the lexicographic sample order
+/// and the endpoint-inclusive, floored spacing of the original report.
+pub fn pipe_samples(
+    triangles: &[[[f64; 3]; 3]], target: usize, common: usize, out: &mut [[f64; 3]],
+) -> Result<usize, String> {
+    if !(1..=100_000).contains(&triangles.len()) || !(1..=100_000).contains(&target)
+        || !(1..=9216).contains(&common)
+    {
+        return Err("Invalid Pipe comparison size".into());
+    }
+    let limit = 3072.min(9216 / common).min(4_000_000 / target);
+    let mut points = Vec::with_capacity(triangles.len() * 7);
+    for &[a, b, c] in triangles {
+        points.extend([a, b, c]);
+        points.push(std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.));
+        for (u, v) in [(a, c), (b, a), (c, b)] {
+            points.push(std::array::from_fn(|i| (u[i] + v[i]) * 0.5));
+        }
+    }
+    if points.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("Invalid Pipe comparison coordinates".into());
+    }
+    // Finite coordinates only. Numeric ordering keeps signed zeros equivalent.
+    points.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    points.dedup();
+    let n = limit.min(points.len());
+    if out.len() < n {
+        return Err("Insufficient Pipe sample space".into());
+    }
+    if n == points.len() || n == 1 {
+        out[..n].copy_from_slice(&points[..n]);
+    } else {
+        let step = (points.len() - 1) as f64 / (n - 1) as f64;
+        for (i, dst) in out[..n - 1].iter_mut().enumerate() {
+            *dst = points[(i as f64 * step) as usize];
+        }
+        out[n - 1] = points[points.len() - 1];
+    }
+    Ok(n)
+}
+
+/// Convert both directions to millimetres before the shared percentile.
+pub fn pipe_metrics(distances: &[f64]) -> Result<[f64; 2], String> {
+    if !(2..=6144).contains(&distances.len()) {
+        return Err("Invalid Pipe distance count".into());
+    }
+    let mm: Vec<_> = distances.iter().map(|d| d * 1000.).collect();
+    if mm.iter().any(|d| !d.is_finite() || *d < 0.) {
+        return Err("Invalid Pipe surface distance".into());
+    }
+    Ok([surface_p95(&mm), mm.iter().copied().fold(0., f64::max)])
+}
+
 /// Apply already normalized random weights in picked triangle order.
 pub fn study_samples(
     triangles: &[[[f32; 3]; 3]], indices: &[u32], weights: &[[f64; 3]], out: &mut [[f64; 3]],
@@ -7272,15 +7335,6 @@ pub fn study_landmarks(
     fn span(a: [f32; 3], b: [f32; 3]) -> f32 {
         let [x, y, z] = std::array::from_fn(|i| a[i] - b[i]);
         (x*x + y*y + z*z).sqrt()
-    }
-    fn p95(values: &[f64]) -> f64 {
-        let mut sorted = values.to_vec();
-        sorted.sort_unstable_by(f64::total_cmp);
-        let rank = (sorted.len() - 1) as f64 * 0.95;
-        let lo = sorted[rank.floor() as usize];
-        let hi = sorted[rank.ceil() as usize];
-        let t = rank.fract();
-        if t < 0.5 { lo + (hi - lo) * t } else { hi - (hi - lo) * (1. - t) }
     }
     let n = points.len();
     if n == 0 || n != distances.len() || n != order.len() || samples.is_empty()
@@ -7320,7 +7374,7 @@ pub fn study_landmarks(
     if !mean.is_finite() {
         return Err("Invalid surface mean".into());
     }
-    Ok((count, [p95(distances), mean, p95(samples), samples[worst], worst as f64]))
+    Ok((count, [surface_p95(distances), mean, surface_p95(samples), samples[worst], worst as f64]))
 }
 
 /// SPI1 exchange uses f64 sRGB and linear alpha, while authored corner

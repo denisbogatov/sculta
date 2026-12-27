@@ -2863,9 +2863,15 @@ impl Atlas {
         let k = side(&ids[mi], b, a)?;
         let fixed = self.labels[fi];
         let moving = self.labels[mi];
+        if fixed == moving {
+            return Err(format!(
+                "fixed edge {:?} and moving edge {:?} belong to the same UV island",
+                join.fixed,
+                [other, b, a]
+            ));
+        }
         let allowed: HashSet<_> = join.moving.iter().copied().collect();
-        if fixed == moving
-            || allowed.len() != join.moving.len()
+        if allowed.len() != join.moving.len()
             || allowed.len() != self.groups[moving].len()
             || self.groups[moving]
                 .iter()
@@ -2879,9 +2885,22 @@ impl Atlas {
         };
         let (to_a, to_b) = edge(fi, j);
         let (from_b, from_a) = edge(mi, k);
+        let seam_state = || {
+            let flag = |marked| if marked { "marked" } else { "unmarked" };
+            format!(
+                "fixed {:?} {}, moving {:?} {}",
+                join.fixed,
+                flag(seams[to_a]),
+                [other, b, a],
+                flag(seams[from_b])
+            )
+        };
         if let BorderAction::Separate(translate) = join.action {
-            if !seams[to_a] || !seams[from_b] || uv[to_a] != uv[from_a] || uv[to_b] != uv[from_b] {
-                return Err(format!("expected a marked, coincident boundary {a}/{b}"));
+            if !seams[to_a] || !seams[from_b] {
+                return Err(format!("cut requires both seam marks ({})", seam_state()));
+            }
+            if uv[to_a] != uv[from_a] || uv[to_b] != uv[from_b] {
+                return Err(format!("UVs are already split ({})", seam_state()));
             }
             if join.clearance <= 0. {
                 return Err("separating charts requires positive clearance".into());
@@ -2907,7 +2926,7 @@ impl Atlas {
             return Ok((out, after));
         }
         if seams[to_a] || seams[from_b] {
-            return Err("clear the explicit seam first".into());
+            return Err(format!("clear the explicit seam first ({})", seam_state()));
         }
         let at = |i: usize| Vec3::new(uv[i][0] as f64, uv[i][1] as f64, 0.);
         let src = at(from_b) - at(from_a);

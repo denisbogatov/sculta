@@ -106,6 +106,7 @@ fn connected(a: &Span, b: &Span) -> bool {
         let l = (k + 1) % m;
         b.vertices[l] == a.vertices[i]
             && on_edge(end, i, j)
+            && on_edge(start, k, l)
             && (end[i] - start[l]).abs() < 1e-10
             && (end[j] - start[k]).abs() < 1e-10
     })
@@ -249,7 +250,10 @@ fn project_spans(
             final_sample = values.last().copied();
         }
         if index > 0 && previous_end != first {
-            return Err("Keep brush pressure and flow continuous across the seam".into());
+            return Err(format!(
+                "Keep brush pressure and flow continuous across the seam between spans {index} and {} in traversal order.",
+                index + 1
+            ));
         }
         previous_end = final_sample;
         let edges = outline(face)?;
@@ -311,7 +315,10 @@ fn project_spans(
             return Err("Collapsed paint segment".into());
         }
         if index > 0 && !connected(&spans[index - 1], span) {
-            return Err("Missing matching directed seam crossing".into());
+            return Err(format!(
+                "Spans {index} and {} in traversal order must meet at the same directed seam crossing.",
+                index + 1
+            ));
         }
         // Keep the brush tip taper outside shared edges. Only the matching
         // face mask is composited, so the extension cannot paint another chart.
