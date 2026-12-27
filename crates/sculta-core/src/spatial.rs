@@ -1628,6 +1628,140 @@ pub fn box_gap(a: Aabb, b: Aabb) -> Result<[f64; 2], String> {
     }
 }
 
+/// Ordered part descriptors based on local proportions. Bounds are center XYZ then size XYZ
+/// in one common unit. Metadata holds polygon count and a named-pane flag.
+/// The output is [role, longitudinal direction, lateral direction] per input row.
+pub struct PartRoles;
+
+impl PartRoles {
+    pub fn classify(
+        bounds: &[[f64; 6]],
+        metadata: &[[usize; 2]],
+        out: &mut [[u8; 3]],
+    ) -> Result<(), String> {
+        const PANE: u8 = 0;
+        const BAR: u8 = 1;
+        const PANEL: u8 = 2;
+        const SOLID: u8 = 3;
+        const BODY: u8 = 4;
+        const WHEEL: u8 = 5;
+        const MIRROR: u8 = 6;
+        const WIPER: u8 = 7;
+
+        if bounds.is_empty() || bounds.len() != metadata.len() || bounds.len() != out.len() {
+            return Err("Invalid part descriptor lengths".into());
+        }
+        let mut body = 0;
+        let mut largest = -1.;
+        for (i, row) in bounds.iter().enumerate() {
+            let volume = row[3] * row[4] * row[5];
+            if !volume.is_finite()
+                || row.iter().any(|v| !v.is_finite())
+                || row[3..].iter().any(|&v| v < 0.)
+                || metadata[i][1] > 1
+            {
+                return Err("Invalid part descriptor".into());
+            }
+            // Strict comparison retains the first largest part on ties.
+            if volume > largest {
+                body = i;
+                largest = volume;
+            }
+        }
+        let base = bounds[body];
+        let width = usize::from(base[3] >= base[4]);
+        let length = 1 - width;
+        let (w, l, h) = (base[3 + width], base[3 + length], base[5]);
+        let mut candidates = Vec::new();
+        let mut quadrants = 0u8;
+        let mut fittings = 0;
+        let mut evidence = 0u8;
+        for (i, row) in bounds.iter().enumerate() {
+            let [faces, pane] = metadata[i];
+            if pane == 1 {
+                out[i] = [PANE, 0, 0];
+                continue;
+            }
+            let (dx, dy, dz) = (row[3 + width], row[3 + length], row[5]);
+            let mut size = [dx, dy, dz];
+            size.sort_by(f64::total_cmp);
+            let [s, m, b] = size;
+            let shape = if m < 0.28 * b {
+                BAR
+            } else if s < 0.2 * m {
+                PANEL
+            } else {
+                SOLID
+            };
+            out[i] = [shape, 0, 0];
+            if i == body || w == 0. || l == 0. || h == 0. || l < 1.25 * w {
+                continue;
+            }
+            let side = (row[width] - base[width]) / w;
+            let along = (row[length] - base[length]) / l;
+            let height = (row[2] - base[2]) / h;
+            let lateral = side.abs();
+            let kind = if 0.23 < lateral
+                && lateral < 0.78
+                && height < -0.13
+                && 0.08 * l < dy
+                && dy < 0.38 * l
+                && 0.86 * dy < dz
+                && dz < 1.16 * dy
+                && dx < 0.78 * dy
+                && faces >= 8
+            {
+                let quadrant = 2 * u8::from(side > 0.) + u8::from(along > 0.);
+                quadrants |= 1 << quadrant;
+                WHEEL
+            } else if 0.02 < height && height < 0.41 && along.abs() < 0.36 {
+                let fitting = if lateral > 0.39 && b < 0.23 * w && dx > 0.035 * w {
+                    MIRROR
+                } else if lateral < 0.33 && 0.15 * w < dx && dx < 0.66 * w && dx > 3. * dy.max(dz) {
+                    WIPER
+                } else {
+                    continue;
+                };
+                fittings += 1;
+                if along.abs() > 0.05 {
+                    evidence |= if along > 0. { 1 } else { 2 };
+                }
+                fitting
+            } else {
+                continue;
+            };
+            candidates.push((i, kind, side, along));
+        }
+        if quadrants != 0b1111 {
+            return Ok(());
+        }
+        out[body] = [BODY, 0, 0];
+        let front = match (fittings >= 2, evidence) {
+            (true, 1) => 1.,
+            (true, 2) => -1.,
+            _ => 0.,
+        };
+        // 1..4 = X-, X+, Y-, Y+. 5/6 = rear/front or left/right.
+        let axis = |index: usize, value: f64| 1 + 2 * index as u8 + u8::from(value > 0.);
+        for (i, kind, side, along) in candidates {
+            let end = if kind != WHEEL {
+                0
+            } else if front == 0. {
+                axis(length, along)
+            } else {
+                5 + u8::from(along * front > 0.)
+            };
+            let lateral = if front == 0. {
+                axis(width, side)
+            } else {
+                5 + u8::from(side * front * if width == 0 { 1. } else { -1. } > 0.)
+            };
+            out[i] = [kind, end, lateral];
+        }
+        Ok(())
+    }
+}
+
 /// Symmetry inferred from at least two labelled pairs. The geometry is a
 /// hint for inspection, never a constraint on unpaired objects.
 pub struct PairedCenters {

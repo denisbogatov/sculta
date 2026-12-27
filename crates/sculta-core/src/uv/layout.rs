@@ -76,6 +76,17 @@ pub struct MirrorStack<'a> {
     pub domains: Option<&'a [(String, u32)]>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum PackingScale {
+    Fit,
+    TranslateOnly,
+    /// Translate without resizing. PixelPlacement.gap is the inter-chart
+    /// spacing only. The explicit margin applies to the tile and region.
+    TranslateWithMargin {
+        margin_pixels: f64,
+    },
+}
+
 pub struct PixelPlacement<'a> {
     pub rotate: bool,
     pub gap: f64,
@@ -692,6 +703,7 @@ impl Atlas {
             charts,
             padding,
             rotate,
+            None,
             restore,
             None,
         )
@@ -705,6 +717,7 @@ impl Atlas {
         charts: &[usize],
         padding: Padding,
         rotate: bool,
+        fixed_margin: Option<f64>,
         restore: Option<f64>,
         keys: Option<&[u64]>,
     ) -> Result<Fit, String> {
@@ -750,7 +763,7 @@ impl Atlas {
                     .iter()
                     .all(|&x| x >= 0. && x + side <= 1. + f64::EPSILON) =>
             {
-                if gap * 2. >= side {
+                if fixed_margin.unwrap_or(gap) * 2. >= side {
                     return Err("packing gutter must be less than half the region side".into());
                 }
                 origin = start;
@@ -776,41 +789,56 @@ impl Atlas {
             }
             _ => return Err("invalid padding".into()),
         };
-        let mut range = 0.0..size * largest.recip();
-        let mut scaled = dimensions.clone();
-        let mut solution = None;
-        // Keep the last successful solution even if the heuristic fails
-        // to find another one at a neighboring scale.
-        for _ in 0..18 {
-            let factor = (range.start + range.end) / 2.;
-            for (dst, &(x, y)) in scaled.iter_mut().zip(&dimensions) {
-                *dst = (x * factor, y * factor);
+        // MaxRects includes half a pad on each side of every box. Adjust
+        // both sides of the bin and its origin, leaving pair spacing intact.
+        // The offset can be negative even though the final inset cannot.
+        let shift = fixed_margin.map_or(0., |margin| margin - constant);
+        let (poses, scale) = if fixed_margin.is_some() {
+            let side = size - 2. * (translation + shift);
+            let poses = super::try_pack_unrotated(&dimensions, side, constant + guard)
+                .ok_or("no placement at original scale with requested spacing")?;
+            (poses, 1.)
+        } else {
+            let mut range = 0.0..size * largest.recip();
+            let mut scaled = dimensions.clone();
+            let mut solution = None;
+            // Keep the last successful solution even if the heuristic fails
+            // to find another one at a neighboring scale.
+            for _ in 0..18 {
+                let factor = (range.start + range.end) / 2.;
+                for (dst, &(x, y)) in scaled.iter_mut().zip(&dimensions) {
+                    *dst = (x * factor, y * factor);
+                }
+                let distance = constant + factor * proportional + guard;
+                let side = size - 2. * translation;
+                let poses = if rotate {
+                    super::try_pack_maxrects(&scaled, side, distance, &super::UV_POLICY_ARMS[0])
+                } else {
+                    super::try_pack_unrotated(&scaled, side, distance)
+                };
+                if let Some(poses) = poses {
+                    solution = Some(poses);
+                    range.start = factor;
+                } else {
+                    range.end = factor;
+                }
             }
-            let distance = constant + factor * proportional + guard;
-            let side = size - 2. * translation;
-            let poses = if rotate {
-                super::try_pack_maxrects(&scaled, side, distance, &super::UV_POLICY_ARMS[0])
-            } else {
-                super::try_pack_unrotated(&scaled, side, distance)
-            };
-            if let Some(poses) = poses {
-                solution = Some(poses);
-                range.start = factor;
-            } else {
-                range.end = factor;
-            }
-        }
-        let poses = solution.ok_or("no placement with requested spacing")?;
+            let poses = solution.ok_or("no placement with requested spacing")?;
+            (poses, range.start)
+        };
         if poses.len() != charts.len() || (!rotate && poses.iter().any(|pose| pose.2)) {
             return Err("placement does not satisfy the orientation policy".into());
         }
         for (pose, &c) in poses.into_iter().zip(charts) {
-            slots[c] = Some((pose.0 + origin[0], pose.1 + origin[1], pose.2));
+            slots[c] = Some((
+                pose.0 + origin[0] + shift,
+                pose.1 + origin[1] + shift,
+                pose.2,
+            ));
         }
-        let scale = range.start;
         let raw = self.place(coordinates, &slots, translation, scale)?;
         let gap = constant + proportional * scale;
-        let inset = (constant + gap) / 2.;
+        let inset = fixed_margin.unwrap_or((constant + gap) / 2.);
         let store = |ratio: f64| -> Result<_, String> {
             let data: Vec<_> = raw
                 .iter()
@@ -908,8 +936,40 @@ impl Atlas {
         pixels: u32,
         placement: PixelPlacement<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
-        let packed =
-            self.place_pixels(mesh, coordinates, seams, keys, corners, pixels, placement)?;
+        self.pack_pixels_with_scale(
+            mesh,
+            coordinates,
+            seams,
+            keys,
+            corners,
+            pixels,
+            placement,
+            PackingScale::Fit,
+        )
+    }
+
+    /// TranslateOnly preserves chart orientation and size, including on partial selections.
+    pub fn pack_pixels_with_scale(
+        &self,
+        mesh: &PolyMesh,
+        coordinates: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        corners: &[Vec<u64>],
+        pixels: u32,
+        placement: PixelPlacement<'_>,
+        sizing: PackingScale,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        let packed = self.place_pixels(
+            mesh,
+            coordinates,
+            seams,
+            keys,
+            corners,
+            pixels,
+            placement,
+            sizing,
+        )?;
         verify_placement(mesh, coordinates, &packed.0, keys, corners, None)?;
         Ok(packed)
     }
@@ -923,7 +983,11 @@ impl Atlas {
         corners: &[Vec<u64>],
         pixels: u32,
         placement: PixelPlacement<'_>,
+        sizing: PackingScale,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        if sizing != PackingScale::Fit && (placement.rotate || !placement.mirrors.is_empty()) {
+            return Err("translation-only packing excludes rotation and mirror stacks".into());
+        }
         if pixels == 0 || self.groups.len() > 128 {
             return Err("pixel packing requires a positive size and at most 128 charts".into());
         }
@@ -977,6 +1041,21 @@ impl Atlas {
         if side == 0 || side > pixels || x > pixels - side || y > pixels - side {
             return Err("packing region outside the texture".into());
         }
+        let margin = match sizing {
+            PackingScale::Fit => None,
+            PackingScale::TranslateOnly => Some(gap),
+            PackingScale::TranslateWithMargin { margin_pixels } => {
+                if self.resolution != pixels
+                    || !margin_pixels.is_finite()
+                    || margin_pixels < 0.
+                    || !gap.is_finite()
+                    || gap < 0.
+                {
+                    return Err("invalid packing resolution, margin or spacing".into());
+                }
+                Some(margin_pixels)
+            }
+        };
         let result = self.fit_by_face(
             mesh,
             coordinates,
@@ -988,6 +1067,7 @@ impl Atlas {
                 gap: gap / resolution,
             },
             rotate,
+            margin.map(|value| value / resolution),
             None,
             Some(keys),
         )?;
@@ -1004,7 +1084,16 @@ impl Atlas {
             return Err("packing changed UV cuts".into());
         }
         let measured = Self::analyze(mesh, &stored, seams, pixels)?;
-        measured.validate_edit(mesh, &stored, keys, pixels, gap, mirrors, domains)?;
+        measured.validate_spacing(
+            mesh,
+            &stored,
+            keys,
+            pixels,
+            margin.unwrap_or(gap),
+            gap,
+            mirrors,
+            domains,
+        )?;
         Ok((stored, measured))
     }
 
@@ -1580,8 +1669,7 @@ impl Atlas {
         Ok(())
     }
 
-    /// Resolve polygon-side addresses without introducing draw diagonals.
-    pub fn inspect(
+    fn validated_sides(
         &self,
         mesh: &PolyMesh,
         uv: &[[f32; 2]],
@@ -1590,7 +1678,7 @@ impl Atlas {
         vertices_by_face: &[Vec<u64>],
         chosen: &[usize],
         corner_limit: usize,
-    ) -> Result<Vec<Facet>, String> {
+    ) -> Result<HashMap<(u64, u64), Side>, String> {
         let n = mesh.faces.len();
         if polygons.len() != n
             || vertices_by_face.len() != n
@@ -1625,6 +1713,29 @@ impl Atlas {
                 }
             }
         }
+        Ok(lookup)
+    }
+
+    /// Resolve polygon-side addresses without introducing draw diagonals.
+    pub fn inspect(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        polygons: &[u64],
+        vertices_by_face: &[Vec<u64>],
+        chosen: &[usize],
+        corner_limit: usize,
+    ) -> Result<Vec<Facet>, String> {
+        let lookup = self.validated_sides(
+            mesh,
+            uv,
+            seams,
+            polygons,
+            vertices_by_face,
+            chosen,
+            corner_limit,
+        )?;
         let mut result = Vec::with_capacity(chosen.len());
         for &i in chosen {
             let ring = &mesh.faces[i].verts;
@@ -2505,13 +2616,29 @@ impl Atlas {
         mirrors: &[[u64; 2]],
         domains: Option<&[(String, u32)]>,
     ) -> Result<Coverage, String> {
+        self.validate_spacing(
+            mesh, uv, keys, pixels, clearance, clearance, mirrors, domains,
+        )
+    }
+
+    fn validate_spacing(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        keys: &[u64],
+        pixels: u32,
+        margin: f64,
+        clearance: f64,
+        mirrors: &[[u64; 2]],
+        domains: Option<&[(String, u32)]>,
+    ) -> Result<Coverage, String> {
         let check = self.domain_coverage(mesh, uv, keys, mirrors, domains, pixels, clearance)?;
         if let Some(pair) = check.first_conflict {
             return Err(format!("UV overlap at polygons {pair:?}"));
         }
-        if check.border_pixels < clearance {
+        if check.border_pixels < margin {
             return Err(format!(
-                "tile clearance {} px at polygon {}, required {clearance} px",
+                "tile clearance {} px at polygon {}, required {margin} px",
                 check.border_pixels, check.border_face_id
             ));
         }
@@ -2992,7 +3119,93 @@ struct PinSelection {
     slots: [usize; 2],
 }
 
+#[derive(Clone, Copy)]
+pub enum FanBoundary {
+    /// Compare UV endpoints only. For inspecting physical continuity.
+    Physical,
+    /// Also stop at a seam declared on either bank.
+    IncludeSeams,
+}
+
+fn uncut_fans(
+    uv: &[[f32; 2]],
+    seams: &[bool],
+    sides: &HashMap<(u64, u64), Side>,
+    target: &HashSet<u64>,
+    policy: FanBoundary,
+) -> Result<Vec<u32>, String> {
+    // A chart can loop back to the same mesh point across a slit.
+    // Join only corners linked by an uncut fan, never by position.
+    use crate::invariants::dsu_union;
+    let count = u32::try_from(uv.len()).map_err(|_| "too many solve corners")?;
+    let mut parent: Vec<_> = (0..count).collect();
+    for (&(a, b), side) in sides {
+        let Some(mate) = sides.get(&(b, a)) else {
+            continue;
+        };
+        if a >= b || !target.contains(&side.owner) || !target.contains(&mate.owner) {
+            continue;
+        }
+        let split = match policy {
+            FanBoundary::Physical => side.separated(Some(mate), uv),
+            FanBoundary::IncludeSeams => side.cut(Some(mate), uv, seams),
+        };
+        if !split {
+            dsu_union(&mut parent, side.from as u32, mate.to as u32);
+            dsu_union(&mut parent, side.to as u32, mate.from as u32);
+        }
+    }
+    Ok(parent)
+}
+
 impl Atlas {
+    /// Read directed [polygon, point, successor] classes in authored order.
+    /// The caller supplies authorized owners for this exact mesh and UV revision.
+    /// Neither a common fan nor a common coordinate grants access across an edge.
+    pub fn corner_fans(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        rings: &[Vec<u64>],
+        owners: &[u64],
+        policy: FanBoundary,
+    ) -> Result<Vec<Vec<[u64; 3]>>, String> {
+        use crate::invariants::dsu_find;
+        let scope: HashSet<_> = owners.iter().copied().collect();
+        if scope.is_empty()
+            || scope.len() != owners.len()
+            || uv.iter().flatten().any(|x| !x.is_finite())
+        {
+            return Err("invalid UV fan input".into());
+        }
+        let sides = self
+            .validated_sides(mesh, uv, seams, keys, rings, &[], 0)
+            .map_err(|_| "invalid directed UV domain")?;
+        if keys.iter().filter(|key| scope.contains(*key)).count() != scope.len() {
+            return Err("invalid UV fan scope".into());
+        }
+        let mut parent = uncut_fans(uv, seams, &sides, &scope, policy)?;
+        let mut classes = Vec::<Vec<[u64; 3]>>::new();
+        let mut slots = HashMap::new();
+        for (i, &owner) in keys.iter().enumerate() {
+            if !scope.contains(&owner) {
+                continue;
+            }
+            let ring = &rings[i];
+            for (j, &point) in ring.iter().enumerate() {
+                let root = dsu_find(&mut parent, (self.rings[i].start + j) as u32);
+                let slot = *slots.entry(root).or_insert_with(|| {
+                    classes.push(Vec::new());
+                    classes.len() - 1
+                });
+                classes[slot].push([owner, point, ring[(j + 1) % ring.len()]]);
+            }
+        }
+        Ok(classes)
+    }
+
     fn pin_selection(
         &self,
         mesh: &PolyMesh,
@@ -3015,23 +3228,10 @@ impl Atlas {
         // The solver takes mesh order, not the connectivity traversal order.
         let mut indices = first.clone();
         indices.sort_unstable();
-        self.inspect(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
+        use crate::invariants::dsu_find;
+        let sides = self.validated_sides(mesh, uv, seams, keys, ids, &indices, usize::MAX)?;
         let target: HashSet<_> = targets.iter().copied().collect();
-        // A chart can loop back to the same mesh point across a slit.
-        // Join only corners linked by an uncut fan, never by position.
-        use crate::invariants::{dsu_find, dsu_union};
-        let count = u32::try_from(uv.len()).map_err(|_| "too many solve corners")?;
-        let mut parent: Vec<_> = (0..count).collect();
-        let sides = directed_sides(keys, ids, uv.len())?;
-        for (&(a, b), side) in &sides {
-            let Some(mate) = sides.get(&(b, a)) else {
-                continue;
-            };
-            if a < b && target.contains(&side.owner) && !side.cut(Some(mate), uv, seams) {
-                dsu_union(&mut parent, side.from as u32, mate.to as u32);
-                dsu_union(&mut parent, side.to as u32, mate.from as u32);
-            }
-        }
+        let mut parent = uncut_fans(uv, seams, &sides, &target, FanBoundary::IncludeSeams)?;
         let mut domain = PolyMesh::new();
         let mut original = Vec::new();
         let mut vertices = HashMap::new();
@@ -3794,6 +3994,7 @@ fn project_into(
             domains: None,
             mirrors: &[],
         },
+        PackingScale::Fit,
     )?;
     let result = Atlas::analyze(mesh, &stored, seams, pixels)?;
     if result.labels != packed.labels
