@@ -272,9 +272,17 @@ fn project_spans(
                         match triangle_contact(left, right)? {
                             Contact::Gap(d) if d.is_finite() && d > clearance => (),
                             Contact::Overlap => {
-                                return Err("Split overlapping UV faces before painting".into())
+                                return Err(format!(
+                                    "FACE {} overlaps another UV face. Separate the UVs before painting.",
+                                    face.id.escape_debug()
+                                ))
                             }
-                            _ => return Err("Leave a full texel between paint recipients".into()),
+                            _ => {
+                                return Err(format!(
+                                    "Leave more than one texel between FACE {} and other UV faces.",
+                                    face.id.escape_debug()
+                                ))
+                            }
                         }
                     }
                 }

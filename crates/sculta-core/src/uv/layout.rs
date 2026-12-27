@@ -746,11 +746,13 @@ impl Atlas {
             } if restore.is_none()
                 && side > 0.
                 && gap >= 0.
-                && gap * 2. < side
                 && start
                     .iter()
                     .all(|&x| x >= 0. && x + side <= 1. + f64::EPSILON) =>
             {
+                if gap * 2. >= side {
+                    return Err("packing gutter must be less than half the region side".into());
+                }
                 origin = start;
                 size = side;
                 (gap, 0., (gap + guard) / 2.)
