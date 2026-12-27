@@ -257,6 +257,214 @@ pub fn shifted_recess(
     Some(result)
 }
 
+/// Carry the two sides of a diagonally split box panel through a fold.
+/// Only the common diagonal may move. Its two triangles inherit separate
+/// plane supports. No existing surface or directed corner is rewritten.
+pub fn shifted_diagonal(source: &PolyMesh, target: &PolyMesh, packed: &[[f32; 3]]) -> Option<PolyMesh> {
+    use crate::{boolean, invariants::MeshInvariants, AnalyticSurface};
+
+    if source.verts.len() != 12
+        || packed.len() != 12
+        || source.faces.len() != 11
+        || source.placement_count != 1
+        || source.render_meta.is_some()
+    {
+        return None;
+    }
+    let ids = crate::spatial::ordered_sources(source, target)?;
+    let mut result = source.clone();
+    let mut moved = Vec::new();
+    for (&id, &p) in ids.iter().zip(&target.verts) {
+        let q = packed[id];
+        if !p.is_finite()
+            || crate::quad_ring::obj_position(source.verts[id]).map(|x| x as f32) != q
+            || packed.iter().filter(|&&v| v == q).count() != 1
+        {
+            return None;
+        }
+        if p.to_f32_array() != q {
+            if packed.contains(&p.to_f32_array()) {
+                return None;
+            }
+            moved.push(id);
+            result.verts[id] = p;
+        }
+    }
+    let [a, b]: [usize; 2] = moved.try_into().ok()?;
+
+    // Reconstruct the donor rectangle from the two opposite traversals.
+    let mut halves = [None; 2];
+    let mut shell = PolyMesh::new();
+    let cap = source.faces.iter().position(|f| f.has_tag("inner"))?;
+    let first = cap.checked_sub(4)?;
+    let inner = &source.faces[cap];
+    if inner.verts.len() != 4 || inner.surface.is_none() {
+        return None;
+    }
+    let mut outer = [None; 12];
+    for (i, &p) in source.verts.iter().enumerate() {
+        if !inner.verts.contains(&i) {
+            outer[i] = Some(shell.add_vert(p));
+        }
+    }
+    let mut donor = inner.clone();
+    for k in 0..4 {
+        let wall = &source.faces[first + k];
+        let next = (k + 1) % 4;
+        if wall.verts.len() != 4
+            || !wall.has_tag("rim")
+            || wall.surface.is_some()
+            || wall.op_id != inner.op_id
+            || wall.verts[1] != *source.faces[first + next].verts.first()?
+            || wall.verts[2] != inner.verts[next]
+            || wall.verts[3] != inner.verts[k]
+            || !crate::quad_ring::planar_convex_quad(source, first + k)
+        {
+            return None;
+        }
+        donor.verts[k] = wall.verts[0];
+    }
+    shell.faces.push(donor);
+    for (i, face) in source.faces.iter().enumerate() {
+        if (first..=cap).contains(&i) {
+            continue;
+        }
+        if face.verts.len() == 4 {
+            shell.faces.push(face.clone());
+            continue;
+        }
+        if face.verts.len() != 3 {
+            return None;
+        }
+        let k = face.verts.iter().position(|&v| v == a)?;
+        let c = face.verts[(k + 1) % 3];
+        let d = face.verts[(k + 2) % 3];
+        let side = usize::from(c == b);
+        if (c != b && d != b) || halves[side].replace((i, if side == 0 { c } else { d })).is_some() {
+            return None;
+        }
+    }
+    let (left, c) = halves[0]?;
+    let (right, d) = halves[1]?;
+    let key = source.faces[left].surface?;
+    let other = source.faces[right].surface?;
+    if key.id != other.id || key.same_sense != other.same_sense {
+        return None;
+    }
+    shell.add_face([a, c, b, d], 0, None);
+    for f in &mut shell.faces {
+        for v in &mut f.verts {
+            *v = outer[*v]?;
+        }
+    }
+    let panels = box_panels(&shell).ok()?;
+    let axis = panels.last()?.0;
+    let bounds = shell.aabb();
+    if panels.first()?.0 == axis
+        || !inner.verts.iter().all(|&id| {
+            let p = source.verts[id].to_array();
+            (0..3).all(|k| bounds.min.to_array()[k] < p[k] && p[k] < bounds.max.to_array()[k])
+        })
+    {
+        return None;
+    }
+    let depth = result.verts[a].to_array()[axis];
+    for v in [a, b] {
+        let p = result.verts[v];
+        if p.to_array()[axis] != depth
+            || p.to_f32_array()[axis] == packed[v][axis]
+            || (0..3).any(|k| k != axis && p.to_f32_array()[k] != packed[v][k])
+        {
+            return None;
+        }
+        // OBJ transport rounds the other coordinates. Keep the exact native
+        // coordinates on the two adjacent analytic planes.
+        let mut next = source.verts[v].to_array();
+        next[axis] = depth;
+        result.verts[v] = Vec3::from_array(next);
+    }
+
+    // Test the saved diagonal as well as either downstream tessellation.
+    // All four projected turns must stay positive, including on an unowned rim.
+    let mut saved = PolyMesh::new();
+    saved.verts.clone_from(&result.verts);
+    let mut alternate = saved.clone();
+    for (i, face) in source.faces.iter().enumerate() {
+        let normal = source.face_normal(i);
+        let after = result.face_normal(i);
+        if normal.dot(after) <= 0. {
+            return None;
+        }
+        let n = face.verts.len();
+        for k in 0..n {
+            let at = |j: usize| result.verts[face.verts[(k + j) % n]];
+            let cross = (at(1) - at(0)).cross(at(2) - at(0));
+            if cross.dot(normal) <= 0. || cross.dot(after) <= 0. {
+                return None;
+            }
+        }
+        let triangles = source.triangulate_face_corners(i);
+        if triangles.len() != n - 2 {
+            return None;
+        }
+        let rim = (first..cap).contains(&i);
+        for tri in triangles {
+            saved.add_face(tri.map(|k| face.verts[k]).to_vec(), 0, None);
+            // Rotating the four corner addresses swaps the two diagonals.
+            alternate.add_face(tri.map(|k| face.verts[(k + usize::from(rim)) % n]).to_vec(), 0, None);
+        }
+        if rim {
+            continue;
+        }
+        let mut reference = face.surface?;
+        let original = source.surfaces.get(reference.id as usize)?;
+        let origin = source.verts[face.verts[0]];
+        if !original.is_valid()
+            || !original.same_oriented_plane(
+                reference.same_sense,
+                &AnalyticSurface::plane(origin, normal),
+                true,
+                1e-6,
+            )
+            || face
+                .verts
+                .iter()
+                .any(|&v| original.signed_distance(source.verts[v]).abs() > 1e-6)
+        {
+            return None;
+        }
+        if i == left || i == right {
+            let plane = AnalyticSurface::plane(
+                result.verts[face.verts[0]],
+                if reference.same_sense { after } else { -after },
+            );
+            if !plane.is_valid()
+                || face
+                    .verts
+                    .iter()
+                    .any(|&v| plane.signed_distance(result.verts[v]).abs() > 1e-10)
+            {
+                return None;
+            }
+            reference.id = result.add_surface(plane);
+            result.faces[i].surface = Some(reference);
+        } else if reference.id == key.id
+            || face
+                .verts
+                .iter()
+                .any(|&v| original.signed_distance(result.verts[v]).abs() > 1e-6)
+        {
+            return None;
+        }
+    }
+    for mesh in [&result, &saved, &alternate] {
+        if !MeshInvariants::compute(mesh).is_valid_solid() || boolean::has_self_intersections(mesh) {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 /// Carry six distinct plane keys through a uniform displacement of one
 /// complete box panel. Ordered corner correspondence is mandatory. The
 /// untouched opposite panel pins the permutation and the outward half-spaces
