@@ -3526,7 +3526,7 @@ impl WitnessFit {
         if near.is_some_and(|v| !v.is_finite() || v <= 0. || inverse == 0.) {
             return Err(Self::SECTION_ERROR.into());
         }
-        let min_w = near.map_or(0.12, |depth| depth * inverse * (1. - 1e-8));
+        let min_w = near.map_or(0.12, |depth| PhotoWindow::preview_w(depth, inverse));
         let mut cropped = false;
         let mut clipped = 0;
         let mut hits = 0;
@@ -4881,6 +4881,34 @@ pub struct PhotoWindow {
 impl PhotoWindow {
     pub const CLOSE: &'static str = "Geometry too close to the camera";
 
+    fn preview_w(near: f64, inverse: f64) -> f64 {
+        near * inverse * (1. - 1e-8)
+    }
+
+    /// Keep the geometric plane exact. Only division by perspective W uses slack.
+    pub fn near_limits(near: f64, inverse: f64) -> Result<[f64; 2], String> {
+        let plane = near - 1. / inverse;
+        let min_w = Self::preview_w(near, inverse);
+        if near <= 0. || inverse <= 0. || !plane.is_finite() || !min_w.is_finite() {
+            return Err("Invalid near plane".into());
+        }
+        Ok([plane, min_w])
+    }
+
+    /// Classify camera-local rows before any screen conversion.
+    pub fn near_mask(points: &[[f64; 3]], plane: f64, output: &mut [u8]) -> Result<(), String> {
+        if points.len() != output.len() || !plane.is_finite() {
+            return Err("Invalid near mask".into());
+        }
+        for (&[_, _, z], flag) in points.iter().zip(output) {
+            if !z.is_finite() {
+                return Err("Invalid local depth".into());
+            }
+            *flag = u8::from(z >= plane);
+        }
+        Ok(())
+    }
+
     /// Map projected screen pixels to a supersampled crop without shifting depth.
     pub fn draw_crop(
         points: &[[f64; 3]],
@@ -4942,7 +4970,7 @@ impl PhotoWindow {
         {
             return Err("Invalid preview parameters".into());
         }
-        let min_w = near.map_or(0.12, |v| v * self.inverse * (1. - 1e-8));
+        let min_w = near.map_or(0.12, |v| Self::preview_w(v, self.inverse));
         for (&point, out) in points.iter().zip(output) {
             *out = self.screen(point, min_w)?;
         }

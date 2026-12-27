@@ -2743,7 +2743,26 @@ impl PolyMesh {
                             .ok_or("bisect: invalid surface reference")?;
                         let d = surface.signed_distance(out.verts[mid]);
                         if !d.is_finite() || d.abs() > 1e-9 * self.face_area(id).sqrt() {
-                            return Err("bisect: point off analytic surface".into());
+                            // A saved axis plane can retain its analytic f64 origin while
+                            // the endpoints have both gone through the f32 point buffer.
+                            // Require the exact packed coordinate, not a wider tolerance.
+                            let packed_plane = match surface {
+                                AnalyticSurface::Plane { origin, normal, .. } => {
+                                    let n = normal.to_array();
+                                    (0..3).any(|axis| {
+                                        let packed = origin.to_array()[axis] as f32;
+                                        n[axis].abs() == 1.
+                                            && (0..3).all(|k| k == axis || n[k] == 0.)
+                                            && [v, face.verts[j]].iter().all(|&id|
+                                                self.verts[id].to_array()[axis] == f64::from(packed))
+                                            && out.verts[mid].to_f32_array()[axis] == packed
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if !d.is_finite() || !packed_plane {
+                                return Err("bisect: point off analytic surface".into());
+                            }
                         }
                     }
                     let t = step as f64 / (cuts + 1) as f64;
