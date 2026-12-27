@@ -418,39 +418,77 @@ impl Surface<'_> {
     pub fn bisected(
         &self,
         out: &Self,
-        mut pair: [u32; 2],
+        pair: [u32; 2],
         middle: u32,
+        eps: f32,
+    ) -> Result<(), EdgeError> {
+        self.divided(out, pair, &[middle], eps)
+    }
+
+    /// Check the selected stations in both directed polygon loops. Output point
+    /// IDs follow packing order, which need not start at the smaller endpoint.
+    pub fn divided(
+        &self,
+        out: &Self,
+        mut pair: [u32; 2],
+        stations: &[u32],
         eps: f32,
     ) -> Result<(), EdgeError> {
         use EdgeError::*;
         pair.sort_unstable();
-        if !geom::within(
-            out.xyz[middle as usize],
-            geom::bounds_center(pair.map(|i| self.xyz[i as usize])),
-            eps,
-        ) {
-            return Err(Position);
+        let count = stations.len();
+        if !(1..=2).contains(&count)
+            || pair[0] == pair[1]
+            || pair[1] as usize >= self.xyz.len()
+            || out.xyz.len() != self.xyz.len() + count
+            || self.mesh.spans.len() != out.mesh.spans.len()
+            || stations.iter().any(|&v| v as usize >= out.xyz.len())
+            || count == 2 && stations[0] == stations[1]
+        {
+            return Err(Size);
         }
-        let mut hits = 0;
+        let ends = pair.map(|i| self.xyz[i as usize]);
+        let mut map = Correspondence::default();
+        let mut ordered = [None; 2];
+        let mut sides = [false; 2];
         for face in 0..self.mesh.spans.len() {
             let mut ids = out.row(face).iter().copied();
             for (&id, edge) in self.row(face).iter().zip(self.mesh.perimeter(face)) {
                 let next = ids.next().ok_or(Binding)?;
-                if next == middle || self.xyz[id as usize] != out.xyz[next as usize] {
+                if stations.contains(&next) || !map.bind(id, next)
+                    || self.xyz[id as usize] != out.xyz[next as usize]
+                {
                     return Err(Binding);
                 }
-                if edge == pair {
-                    if ids.next() != Some(middle) {
-                        return Err(Missing);
+                if edge != pair {
+                    continue;
+                }
+                let reverse = id == pair[1];
+                if std::mem::replace(&mut sides[reverse as usize], true) {
+                    return Err(Degree);
+                }
+                for step in 0..count {
+                    let v = ids.next().filter(|v| stations.contains(v)).ok_or(Missing)?;
+                    let k = if reverse { count - step - 1 } else { step };
+                    if ordered[k].is_some_and(|prior| prior != v) || ordered[1 - k] == Some(v) {
+                        return Err(Binding);
                     }
-                    hits += 1;
+                    ordered[k] = Some(v);
+                    let expected = if count == 1 {
+                        geom::bounds_center(ends)
+                    } else {
+                        geom::edge_sample(ends[0], ends[1], (k + 1) as f32 / 3.)
+                    };
+                    if !geom::within(out.xyz[v as usize], expected, eps) {
+                        return Err(Position);
+                    }
                 }
             }
             if ids.next().is_some() {
                 return Err(Extra);
             }
         }
-        if hits != 2 {
+        if sides != [true; 2] {
             return Err(Degree);
         }
         Ok(())
