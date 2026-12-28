@@ -6,14 +6,14 @@ use sculta_lang::{eval_script, Dialect};
 
 #[test]
 fn merged_scene_preserves_per_part_smooth_and_flat_normals_regardless_of_name_order() {
-    // Issue #822 exact repro in both alphabetical orders.
+    // A flat ramp and a round drop, once with the ramp first by name and once with the drop first.
     let src_flat_first = r#"
-a_wall = box(0.4, 0.4, 0.8, at=(-0.8, 0, 0)) | flat()
-z_orb  = sphere(0.4, segs=18, rings=12, at=(0.8, 0, 0)) | smooth(80)
+a_ramp = extrude2d([(0, 0), (2.2, 0), (0, 1.3)], -0.8, 0.8, plane="xz") | flat()
+z_drop = capsule(0.6, 1.4, segs=28, at=(-1.4, 0.3, 1)) | smooth(50)
 "#;
     let src_smooth_first = r#"
-a_orb  = sphere(0.4, segs=18, rings=12, at=(0.8, 0, 0)) | smooth(80)
-z_wall = box(0.4, 0.4, 0.8, at=(-0.8, 0, 0)) | flat()
+z_ramp = extrude2d([(0, 0), (2.2, 0), (0, 1.3)], -0.8, 0.8, plane="xz") | flat()
+a_drop = capsule(0.6, 1.4, segs=28, at=(-1.4, 0.3, 1)) | smooth(50)
 "#;
 
     let mut s1 = Scene::new();
@@ -29,46 +29,46 @@ z_wall = box(0.4, 0.4, 0.8, at=(-0.8, 0, 0)) | flat()
     assert!(m2.has_any_smooth());
 
     // Verify corner normals on flat-first merged mesh:
-    // First 6 faces (a_wall) must be strictly flat; remaining faces (z_orb) must be smoothly shaded.
-    let wall_faces = s1.get_part("a_wall").unwrap().faces.len();
+    // The faces of a_ramp come first and must be strictly flat; those of z_drop must be smooth.
+    let ramp_faces = s1.get_part("a_ramp").unwrap().faces.len();
     let cn1 = m1.compute_corner_normals();
-    for (fi, corners) in cn1.iter().enumerate().take(wall_faces) {
+    for (fi, corners) in cn1.iter().enumerate().take(ramp_faces) {
         let fn0 = m1.face_normal(fi);
         for &n in corners {
             assert!(
                 (n - fn0).len() < 1e-9,
-                "flat wall face {fi} must keep flat corner normal"
+                "flat ramp face {fi} must keep flat corner normal"
             );
         }
     }
-    let orb_smooth_corners = (wall_faces..m1.faces.len())
+    let drop_smooth_faces = (ramp_faces..m1.faces.len())
         .filter(|&fi| {
             let fn0 = m1.face_normal(fi);
             cn1[fi].iter().any(|&n| (n - fn0).len() > 1e-3)
         })
         .count();
     assert!(
-        orb_smooth_corners > 50,
-        "z_orb must stay smoothly shaded in merged scene (got only {orb_smooth_corners} smooth faces)"
+        drop_smooth_faces > 50,
+        "z_drop must stay smoothly shaded in merged scene (got only {drop_smooth_faces} smooth faces)"
     );
 
     // Triangulated merged mesh must also keep smooth spans and distinct flat vs smooth shading.
     let tri = m1.triangulated();
     assert_eq!(tri.smooth_spans().len(), 2);
-    let tri_wall_end = tri.smooth_spans()[0].face_end;
+    let tri_ramp_end = tri.smooth_spans()[0].face_end;
     let tri_cn = tri.compute_corner_normals();
-    for (fi, corners) in tri_cn.iter().enumerate().take(tri_wall_end) {
+    for (fi, corners) in tri_cn.iter().enumerate().take(tri_ramp_end) {
         let fn0 = tri.face_normal(fi);
         for &n in corners {
-            assert!((n - fn0).len() < 1e-9, "triangulated flat wall face {fi} bent");
+            assert!((n - fn0).len() < 1e-9, "triangulated flat ramp face {fi} bent");
         }
     }
     assert!(
-        (tri_wall_end..tri.faces.len()).any(|fi| {
+        (tri_ramp_end..tri.faces.len()).any(|fi| {
             let fn0 = tri.face_normal(fi);
             tri_cn[fi].iter().any(|&n| (n - fn0).len() > 1e-3)
         }),
-        "triangulated orb lost smooth shading"
+        "triangulated drop lost smooth shading"
     );
 
     // Software renders must be byte-for-byte identical regardless of alphabetical part naming.
@@ -178,22 +178,19 @@ fn pchip_scales_is_monotone_and_rejects_invalid_inputs() {
     .unwrap_err();
     assert!(err.contains("unknown cap style"), "unexpected cap err: {err}");
 
-    // Issue #770 exact hair-strand repro + mutual exclusion between scales= and scale_end=.
+    // #770: a tendril that swells and then thins out over five scales along seven path points, and the
+    // same with a twist. Also mutual exclusion between scales= and scale_end=.
     let mut s770 = Scene::new();
     eval_script(
         &mut s770,
         Dialect::Pipe,
         r#"
-strand = sweep([(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)],
-               [(0,0,0),(1,0,0.3),(2,0,0.4),(3,0,0.3),(4,0,0)],
-               scales=[0.4, 1.6, 1.2, 0.15])
-twisted = sweep([(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)],
-                [(0,0,0),(1,0,0.3),(2,0,0.4),(3,0,0.3),(4,0,0)],
-                scales=[0.4, 1.6, 1.2, 0.15], twist=45)
+tendril = sweep([(-0.05, -0.03), (0.05, -0.03), (0.06, 0.02), (0, 0.05), (-0.06, 0.02)], [(0, 0, 0), (0.1, 0, 0.4), (0.25, 0.05, 0.8), (0.45, 0.15, 1.15), (0.7, 0.3, 1.4), (1, 0.5, 1.55), (1.3, 0.75, 1.6)], scales=[0.4, 1, 0.8, 0.35, 0.06])
+curled = sweep([(-0.05, -0.03), (0.05, -0.03), (0.06, 0.02), (0, 0.05), (-0.06, 0.02)], [(0, 0, 0), (0.1, 0, 0.4), (0.25, 0.05, 0.8), (0.45, 0.15, 1.15), (0.7, 0.3, 1.4), (1, 0.5, 1.55), (1.3, 0.75, 1.6)], scales=[0.4, 1, 0.8, 0.35, 0.06], twist=140)
 "#,
     )
-    .expect("#770 strand with scales");
-    for name in ["strand", "twisted"] {
+    .expect("#770 tendril with scales");
+    for name in ["tendril", "curled"] {
         let m = s770.get_part(name).unwrap();
         assert!(MeshInvariants::compute(m).is_valid_solid());
         assert!(m.signed_volume() > 0.0);

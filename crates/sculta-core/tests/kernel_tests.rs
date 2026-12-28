@@ -6,6 +6,24 @@ use sculta_core::Scene;
 use std::time::Instant;
 
 #[test]
+fn adjacency_preserves_face_order_and_directed_edge_multiplicity() {
+    use sculta_core::{Face, PolyMesh};
+
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, -Vec3::Y];
+    mesh.faces = vec![
+        Face::new(vec![0, 1, 2], 1, 0),
+        Face::new(vec![1, 0, 3], 2, 0),
+        Face::new(vec![0, 0, 1, 4], 3, 0),
+    ];
+    let adj = mesh.build_adjacency();
+    assert_eq!(adj.edge_faces[&(0, 1)].as_slice(), &[0, 1, 2]);
+    assert_eq!(adj.directed_counts[&(0, 1)], 2);
+    assert_eq!(adj.directed_counts[&(1, 0)], 1);
+    assert!(!adj.directed_counts.contains_key(&(0, 0)));
+}
+
+#[test]
 fn test_coplanar_union_exact_watertight() {
     // Coplanar-face union of two touching cubes must merge cleanly with zero non-manifold edges.
     let mut s = Scene::new();
@@ -673,8 +691,10 @@ fn test_strict_patterns_zero_vol_and_scale_invariant_csg() {
         .is_err());
     assert!(sv.add_sphere("z3", 0.0, 16, 8, Vec3::ZERO).is_err());
     assert!(sv.add_torus("z4", 1.0, 0.0, 16, 8, Vec3::ZERO).is_err());
-    assert!(sv.add_torus("z5", 1.0, 1.0, 16, 8, Vec3::ZERO).is_err());
-    assert!(sv.add_torus("z6", 1.0, 2.0, 16, 8, Vec3::ZERO).is_err());
+    // A tube at least as wide as its ring would intersect itself.
+    for (ring, tube) in [(1.0, 1.0), (1.0, 2.0)] {
+        assert!(sv.add_torus("z5", ring, tube, 16, 8, Vec3::ZERO).is_err());
+    }
     for r in [1.0, 2.0] {
         assert!(sculta_core::primitives::make_torus(1.0, r, 16, 8, 1).faces.is_empty());
     }
@@ -978,45 +998,48 @@ fn test_rim_breaking_scallop_cuts() {
     use sculta_core::boolean::boolean_batch;
     use sculta_core::primitives::make_cylinder;
 
-    // Hollow ring base: cyl(0.6, 0.5, segs=48) | cut(cyl(0.25, 1))
+    // A thick ring (outer radius 0.9, bore 0.55) with seven shallow scallops in its rim.
     let mut base_s = Scene::new();
     base_s.strict_manifold = true;
-    base_s
-        .add_cyl("ring", 0.6, 0.5, 48, Vec3::ZERO, 'z')
-        .unwrap();
-    base_s
-        .add_cyl("bore", 0.25, 1.0, 32, Vec3::ZERO, 'z')
-        .unwrap();
+    base_s.add_cyl("ring", 0.9, 0.5, 48, Vec3::ZERO, 'z').unwrap();
+    base_s.add_cyl("bore", 0.55, 0.7, 48, Vec3::ZERO, 'z').unwrap();
     base_s
         .boolean_parts("ring", "bore", BoolOp::Difference, false)
         .unwrap();
     let base = (**base_s.get_part("ring").unwrap()).clone();
 
-    let pts = [
-        Vec3::new(0.58, 0.0, 0.0),
-        Vec3::new(0.29, 0.502, 0.0),
-        Vec3::new(-0.29, 0.502, 0.0),
-        Vec3::new(-0.58, 0.0, 0.0),
-        Vec3::new(-0.29, -0.502, 0.0),
-        Vec3::new(0.29, -0.502, 0.0),
-    ];
+    // Tool centres lie 0.04 inside the rim, so every 0.12 cutter breaks through it. None is on an
+    // axis, and every other one is rounded to three decimals to spoil the symmetry.
+    const SCALLOPS: usize = 7;
+    let cutter = |op: u32| make_cylinder(0.12, 0.8, 20, op);
+    let pts: Vec<Vec3> = (0..SCALLOPS)
+        .map(|i| {
+            let angle = 0.2 + std::f64::consts::TAU * i as f64 / SCALLOPS as f64;
+            let p = Vec3::new(0.86 * angle.cos(), 0.86 * angle.sin(), 0.0);
+            if i % 2 == 0 {
+                Vec3::new((p.x * 1e3).round() / 1e3, (p.y * 1e3).round() / 1e3, 0.0)
+            } else {
+                p
+            }
+        })
+        .collect();
 
-    // 1. Single failing 120-deg cut alone
-    let mut c120 = make_cylinder(0.05, 0.7, 32, 10);
-    c120.translate(pts[2]);
+    // 1. The third scallop alone, 114 degrees around the ring
+    let mut lone = cutter(10);
+    lone.translate(pts[2]);
     let single =
-        sculta_core::boolean::boolean_op(&base, &c120, BoolOp::Difference, None, 11).unwrap();
+        sculta_core::boolean::boolean_op(&base, &lone, BoolOp::Difference, None, 11).unwrap();
     let sinv = MeshInvariants::compute(&single);
     assert!(
         sinv.is_valid_solid() && sinv.genus == 1,
-        "single 120-deg scallop cut failed: {sinv:?}"
+        "single scallop cut failed: {sinv:?}"
     );
 
-    // 2. All 6 batched cuts
+    // 2. All scallops in one batch
     let tools: Vec<_> = pts
         .iter()
         .map(|&p| {
-            let mut c = make_cylinder(0.05, 0.7, 32, 12);
+            let mut c = cutter(12);
             c.translate(p);
             c
         })
@@ -1025,10 +1048,10 @@ fn test_rim_breaking_scallop_cuts() {
     let binv = MeshInvariants::compute(&batched);
     assert!(
         binv.is_valid_solid() && binv.genus == 1,
-        "batched 6 scallop cuts failed: {binv:?}"
+        "batched scallop cuts failed: {binv:?}"
     );
 
-    // 3. All 6 sequential cuts
+    // 3. The same scallops one after the other
     let mut seq = base;
     for (i, t) in tools.iter().enumerate() {
         seq = sculta_core::boolean::boolean_op(&seq, t, BoolOp::Difference, None, 20 + i as u32)
@@ -1037,7 +1060,7 @@ fn test_rim_breaking_scallop_cuts() {
     let qinv = MeshInvariants::compute(&seq);
     assert!(
         qinv.is_valid_solid() && qinv.genus == 1,
-        "sequential 6 scallop cuts failed: {qinv:?}"
+        "sequential scallop cuts failed: {qinv:?}"
     );
 }
 
@@ -1274,66 +1297,63 @@ fn test_strict_volume_floor_is_relative_to_the_part() {
 
 #[test]
 fn test_shell_preserves_walls_on_notches_and_holes() {
-    // 1. L-shaped tray: outline area=5, inward 0.1 offset area=3.84 -> wall section=1.16, vol=1.544
+    // A right-angled outline of area A and perimeter P has 4 more outer than inner corners, so an
+    // inward offset by t leaves the cavity C = A - P*t + 4*t^2. The open tray of height H then has
+    // the volume A*H - C*(H - t), and a section above its floor has the area A - C.
+    let tray = |area: f64, perimeter: f64, wall: f64, height: f64| {
+        let cavity = area - perimeter * wall + 4.0 * wall * wall;
+        (area * height - cavity * (height - wall), area - cavity)
+    };
+
+    // 1. A step with one inner corner: A = 5*1.2 + 2*1.8 = 9.6, P = 2*(5 + 3) = 16.
     let mut s = Scene::new();
     s.strict_manifold = true;
-    s.add_extrude_2d(
-        "l_tray",
-        &[
-            (0.0, 0.0),
-            (3.0, 0.0),
-            (3.0, 1.0),
-            (1.0, 1.0),
-            (1.0, 3.0),
-            (0.0, 3.0),
-        ],
-        0.0,
-        1.0,
-    )
-    .unwrap();
-    let l_inv = s.shell("l_tray", 0.1, true).unwrap();
-    assert!(l_inv.is_valid_solid(), "l_tray invalid: {l_inv:?}");
+    let (step_vol, step_area) = tray(9.6, 16.0, 0.15, 0.8);
+    let step = [(0.0, 0.0), (5.0, 0.0), (5.0, 1.2), (2.0, 1.2), (2.0, 3.0), (0.0, 3.0)];
+    s.add_extrude_2d("step", &step, 0.0, 0.8).unwrap();
+    let l_inv = s.shell("step", 0.15, true).unwrap();
+    assert!(l_inv.is_valid_solid(), "step invalid: {l_inv:?}");
     assert!(
-        (l_inv.volume - 1.544).abs() < 1e-3,
-        "l_tray vol={}, expected 1.544",
+        (l_inv.volume - step_vol).abs() < 1e-3,
+        "step vol={}, expected {step_vol}",
         l_inv.volume
     );
-    let l_sec = s.section_z("l_tray", 0.5).unwrap();
+    let l_sec = s.section_z("step", 0.4).unwrap();
     assert_eq!(
         l_sec.loops, 2,
-        "l_tray section at z=0.5 should have outer+inner loop, got {:?}",
+        "step section at mid-height should have outer+inner loop, got {:?}",
         l_sec
     );
     assert!(
-        (l_sec.area - 1.16).abs() < 1e-3,
-        "l_tray section area={}, expected 1.16",
+        (l_sec.area - step_area).abs() < 1e-3,
+        "step section area={}, expected {step_area}",
         l_sec.area
     );
 
-    // 2. U-shaped tray: outline area = 8 (4*3 - 2*2); inward 0.1 shell has exact volume 2.384.
-    s.add_extrude_2d(
-        "u_tray",
-        &[
-            (0.0, 0.0),
-            (4.0, 0.0),
-            (4.0, 3.0),
-            (3.0, 3.0),
-            (3.0, 1.0),
-            (1.0, 1.0),
-            (1.0, 3.0),
-            (0.0, 3.0),
-        ],
-        0.0,
-        1.0,
-    )
-    .unwrap();
-    let u_inv = s.shell("u_tray", 0.1, true).unwrap();
-    assert!(u_inv.is_valid_solid(), "u_tray invalid: {u_inv:?}");
+    // 2. A T with an off-centre stem, two inner corners: A = 6*1.4 + 1.5*2.2 = 11.7,
+    //    P = 2*(6 + 3.6) = 19.2.
+    let (tee_vol, tee_area) = tray(11.7, 19.2, 0.15, 0.9);
+    let tee = [
+        (1.1, -2.2),
+        (2.6, -2.2),
+        (2.6, 0.0),
+        (6.0, 0.0),
+        (6.0, 1.4),
+        (0.0, 1.4),
+        (0.0, 0.0),
+        (1.1, 0.0),
+    ];
+    s.add_extrude_2d("tee", &tee, 0.0, 0.9).unwrap();
+    let u_inv = s.shell("tee", 0.15, true).unwrap();
+    assert!(u_inv.is_valid_solid(), "tee invalid: {u_inv:?}");
     assert!(
-        (u_inv.volume - 2.384).abs() < 1e-3,
-        "u_tray vol={}, expected 2.384",
+        (u_inv.volume - tee_vol).abs() < 1e-3,
+        "tee vol={}, expected {tee_vol}",
         u_inv.volume
     );
+    let u_sec = s.section_z("tee", 0.45).unwrap();
+    assert_eq!(u_sec.loops, 2, "tee section: {u_sec:?}");
+    assert!((u_sec.area - tee_area).abs() < 1e-3, "tee section area={}", u_sec.area);
 
     // 3. Box with a through-hole: 4x4x1 minus cyl(r=0.5), shelled by 0.1 -> ~3.237 with 0.1 wall around hole
     s.add_box("holed", 4.0, 4.0, 1.0, Vec3::ZERO).unwrap();

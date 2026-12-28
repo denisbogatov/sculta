@@ -1,6 +1,6 @@
 # Language, units, and formats reference
 
-Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.4.7`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
+Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.6.0`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
 
 ## Coordinate system and evaluation rules
 
@@ -10,7 +10,7 @@ Authoritative specification for Sculta's two modeling dialects, semantic selecto
 - **Variables & scope**: Scalar variables persist across stateful `eval` calls (such as MCP sessions) and roll back with `tx`. Mesh variables prefixed with `_` (for example `_tmp = ...`) stay local to the script and do not pollute `scene.parts` or `scene: true` exports. Use `del("name")` to delete a named part from `scene.parts`.
 - **Comments** start with `#` and run to the end of the line in both dialects. Put one on its own line or after a statement such as `base = box(4, 2, 0.4)  # plate`. Sculta-Pipe keeps a quoted `#` as text, uses `//` for floor division and rejects `/* */` comments.
 - **Undo and rollback** apply to the session. A successful edit creates one undo step for the entire `eval_script` call. Read-only queries and checkpoints leave the undo stack unchanged. If a statement fails or violates strict invariants, Sculta restores the previous geometry, scalar variables, units and history. To return to a point within a script, use `checkpoint("x")` before editing and `rollback("x")` to restore it. In Compact, use `ckpt x` and `rb x`.
-- **Error fixes**: When a `Sculta-Pipe` script fails and a correction verifies in memory, the error ends with `; fix: <corrected line>`. Several fixed lines appear as `; fix line N: ...`, and an error that still remains further down appears as `; next: ...`. Fixes cover common foreign idioms, such as method chaining (`box(...).cut(...)`), mesh `+`/`-`, OpenSCAD `cube`/`difference`/`$fn`/`center=true`/vector arguments, `fillet`/`chamfer`, named colours, and misspelt names or keywords. A fix is shown only if the patched script evaluates past that line on a scratch copy of the scene, so the grammar is unchanged and working scripts behave as before. When nothing verifies, the error may end with `; hint: ...` instead.
+- **Error fixes**: When a `Sculta-Pipe` script fails, the error ends with `; fix: <corrected line>`. Several fixed lines appear as `; fix line N: ...`, and an error that still remains further down appears as `; next: ...`. Fixes cover common foreign idioms, such as method chaining (`box(...).cut(...)`), mesh `+`/`-`, OpenSCAD `cube`/`difference`/`$fn`/`center=true`/vector arguments, `fillet`/`chamfer`, named colours, and misspelt names or keywords. A fix is shown only if the patched script evaluates past that line on a sandboxed scratch copy of the scene (with filesystem imports disabled), so the grammar is unchanged and working scripts behave as before. When nothing verifies, the error may end with `; hint: ...` instead.
 
 ## Dialects
 
@@ -32,16 +32,15 @@ Every expression in `Sculta-Pipe` can use these, inside `at=[...]` comprehension
 | `min(a, b, ...)`, `max(a, b, ...)` | Smallest or largest of two or more numbers. Bare `min` and `max` are still selector keywords, as in `align(z, min)`. | Fewer than two numbers |
 | `clamp(x, lo, hi)` | `x` held inside `[lo, hi]`. | `lo > hi` |
 | `"tile_" + i` | When either operand is a string, join strings and numbers from left to right. Use parentheses for arithmetic, as in `"tile_" + (i + 1)`. | Invalid operand or more than 16 MiB of combined join results in one evaluation |
-| `len(xs)` | Count the top-level items in a list or the Unicode scalar values in a string. | The input is neither a list nor a string |
-| `sum(xs)` | Add the numbers in a list from left to right. An empty list gives zero. | The input is not a numeric list or the total is non-finite |
+| `len(xs)` | Number of top-level items in a list, or of Unicode scalar values in a string. | `xs` is neither a list nor a string |
+| `sum(xs)` | Total of a list of numbers, added from left to right. An empty list gives `0`. | Not a list of numbers, or a total that is not finite |
 | `pow(base, exp)` | `base` raised to `exp`. | A result that is not finite, such as `pow(-8, 1/3)` |
 | `rand(i, seed=0)` | A number in `[0, 1)` fixed by `i` and `seed`. It has no state, so the same whole-number arguments give the same number on every run, platform and call order; use the loop index and a literal seed, as in `rand(i, 7)`. | `i` or `seed` is not a whole number from `-2^32` to `2^32` |
 
 A zero result is always `0`, never `-0`, and a result that is not finite is an error.
-Pass one input to `len` or `sum`, either by position or with the keyword `xs=` or `list=`.
-For example, `p = box(len([1,2,3]), sum([1,2,3]), len("abcd"))` builds a 3 × 6 × 4 box.
+`len` and `sum` take exactly one input, given by position, as `xs=` or as `list=`. With `gaps = [0.2, 0.3, 0.5]`, `box(sum(gaps) + len(gaps), len("ABCD"), 1)` is a 4 x 4 x 1 box: the gaps add up to 1, there are 3 of them, and the string has 4 characters.
 
-`sin`, `cos`, `atan2` and `pow` come from the platform maths library and can differ in the last bit between native and WASM.
+`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, and `pow` come from the platform maths library and can differ in the last bit (1 ULP) between native and WASM builds.
 `floor`, `ceil`, `round` and `%` of such a value can therefore differ between the two when it sits exactly on a boundary, as in any language that uses the platform library.
 `rand` takes whole numbers so that passing such a value straight in fails with an error on at least one of the two instead of moving a part; a whole number computed from it, for example with `round` or a subtraction, can still differ.
 `rand` is SplitMix64 over the IEEE-754 bits of both arguments, with `-0` taken as `0`: `(mix(bits(i) ^ mix(bits(seed))) >> 11) / 2^53`.
@@ -72,6 +71,12 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | `thread` | `thread(r0, r1, pitch, turns)` | Helical screw thread solid (`r0`/`r_minor`, `r1`/`r_major`). |
 | `sweep` | `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` | Parallel-transport 3D rail sweep with optional taper and twist. |
 | `text3d` | `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text (`size=` alias; uppercase-only built-in font). |
+
+> **Hollow `revolve()` bowl profile:** an open profile automatically caps to the `r = 0` axis, which fills the center. To build a hollow stadium bowl or open ring, trace both the outer and inner wall and repeat the starting `(r, z)` point to close the 2D loop:
+> ```text
+> bowl = revolve([(18, 0), (26, 0), (30, 8), (28, 8), (24, 1.5), (18, 1.5), (18, 0)], segs=48)
+> assert section_loops(bowl, 4.0) == 2   # open interior cavity (genus 1)
+> ```
 
 ## Core `Sculta-Pipe` operators and queries
 

@@ -1,6 +1,6 @@
 import { inflateSync } from "node:zlib";
 
-// Sculta writes 8-bit RGB or RGBA scanlines with the PNG Sub filter.
+/** Decode an RGB or RGBA preview. The result gives the pixel at (x, y) as one big-endian integer. */
 export function pixels(bytes: Uint8Array) {
   const png = Buffer.from(bytes);
   const channels = png[25] === 6 ? 4 : 3;
@@ -14,7 +14,7 @@ export function pixels(bytes: Uint8Array) {
   const rgb = inflateSync(Buffer.concat(chunks));
   for (let i = 0; i < rgb.length; i += stride) {
     if (rgb[i] !== 1) throw new Error("Expected a Sub-filtered PNG row");
-    for (let j = i + 1 + channels; j < i + stride; j++) rgb[j] += rgb[j - channels];
+    for (let j = i + 1 + channels; j < i + stride; j++) rgb[j] = (rgb[j] + rgb[j - channels]) & 255;
   }
-  return (x: number, y: number) => rgb.readUIntBE(1 + y * stride + channels * x, channels);
+  return (x: number, y: number) => rgb.readUIntBE(y * stride + 1 + x * channels, channels);
 }

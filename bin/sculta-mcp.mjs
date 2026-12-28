@@ -18,6 +18,124 @@ const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
 ).version;
 
+const INVALID_PARAMS = -32602;
+
+/**
+ * MCP prompts. "{target}" in `text` becomes the caller's argument, or `fallback` without one.
+ * Keep names, arguments and wording the same as in the native server.
+ */
+const PROMPTS = [
+  {
+    name: "print-ready-part",
+    description: "Model a part in millimetres, prove it is printable, and write a preview and a 3MF file.",
+    argument: { name: "part", description: "Part to prepare; the whole scene if omitted." },
+    fallback: "the whole scene",
+    text:
+      'Get {target} ready for 3D printing with Sculta. Begin the script with units("mm") and send it to eval with strict=true, ' +
+      "so a broken solid is rolled back. Next call inspect with part set to each part's name: the solid must be closed " +
+      "(WT=ok NM=0 B=0), its bbox should start at z=0 so that it rests on the print bed, and wall_min and wall_p01 should be " +
+      "at least 1.2 mm, or the minimum the user gave for their printer. Call inspect with lint=true for loose shells and other " +
+      "faults, correct them with eval, and measure again. Once everything passes, call export once with " +
+      'paths=["preview.png", "print.3mf"], plus part for a single part or scene=true for all parts. Look at the preview, then ' +
+      "report the size, the thinnest wall and the files written.",
+  },
+  {
+    name: "visual-review",
+    description: "Judge the shape and proportions of a part from its measurements, several views and a section.",
+    argument: { name: "part", description: "Part to review; the whole scene if omitted." },
+    fallback: "the whole scene",
+    text:
+      "Review how {target} looks before it is exported from Sculta. Start with the numbers: call inspect with part set to the " +
+      "part's name for size, symmetry and walls (no arguments for the whole scene), then inspect with lint=true for its findings. " +
+      'Then look at it: call export with a .png path and view="quad", again with view="iso" and size=1024, and once more with ' +
+      'mode="section" to see the inside; add part for a single part or scene=true for all parts. Compare the pictures with what ' +
+      "was asked for: outline, proportions, edge softness, how details sit on the surface, and hollow or solid areas. Name the " +
+      "most visible problem first, change only the lines that cause it with eval, and render the same views again. Export the " +
+      "final model only when both the numbers and the pictures are right.",
+  },
+  {
+    name: "assembly-check",
+    description: "Check that the parts of a scene rest, touch and clear each other as intended, then export it.",
+    argument: { name: "parts", description: "Parts to check, separated by commas; every part in the scene if omitted." },
+    fallback: "every part in the scene",
+    text:
+      "Check the fit of {target} in Sculta. Call inspect without arguments to list the parts with their positions, and " +
+      'inspect with topic="scene" for the assert syntax. Decide for each pair whether it should touch, be joined or keep a gap. ' +
+      "Call inspect with lint=true and compare its contacts line and findings with that plan: look for floating parts, overlaps " +
+      "and gaps too small to be meant. State the plan as checks in an eval call, using assert with grounded(part) for what stands " +
+      "on the floor, connected() when all parts must hang together, connected(part) for a part that must be one piece, and " +
+      "clearance(a, b) compared with the gap you want, or with 0.001 for parts that touch. Move or resize the " +
+      'parts that fail and repeat until all checks pass. Finish with export using scene=true and paths=["assembly.png", ' +
+      '"assembly.glb"], confirm in the picture that no part is missing, and list any contact you left on purpose.',
+  },
+];
+
+const SPEC_URI = "sculta://spec";
+
+/** MCP resources: the short specification (no topic), then one entry for each topic. */
+const RESOURCES = [
+  [null, "Sculta-Pipe specification", "Short specification of the modeling language."],
+  ["patterns", "Modeling patterns", "Ways to build detailed props from several parts."],
+  ["deform", "Deforming and blending", "Hollowing, bending, surface mapping and smooth blends."],
+  ["curves", "Sketches and curves", "2D profiles, splines, extrusions and sweeps."],
+  ["uv", "UVs and vertex colors", "Unwrapping, tangents, vertex colors and decimation."],
+  ["normals", "Normals and shading", "Smooth and flat shading, normals and tangents."],
+  ["remesh", "Repair and import", "Mesh repair, remeshing, plane cuts and file import."],
+  ["scene", "Scenes and assertions", "Groups, instances and checks between parts."],
+].map(([topic, name, description]) => ({
+  topic,
+  entry: { uri: topic ? `${SPEC_URI}/${topic}` : SPEC_URI, name, description, mimeType: "text/plain" },
+}));
+
+function invalidParams(what, valid) {
+  return { error: { code: INVALID_PARAMS, message: `unknown ${what}; use one of: ${valid.join(", ")}` } };
+}
+
+/** The prompt and resource methods. Each takes `params` and gives the `result` or `error` member. */
+function buildCatalog(readTopic, specPipe) {
+  return new Map([
+    [
+      "prompts/list",
+      () => ({
+        result: {
+          prompts: PROMPTS.map(({ name, description, argument }) => ({
+            name,
+            description,
+            arguments: [{ ...argument, required: false }],
+          })),
+        },
+      }),
+    ],
+    [
+      "prompts/get",
+      (params) => {
+        const prompt = PROMPTS.find((p) => p.name === params?.name);
+        if (!prompt) return invalidParams("prompt", PROMPTS.map((p) => p.name));
+        const given = params.arguments?.[prompt.argument.name];
+        const target = (typeof given === "string" && given.trim()) || prompt.fallback;
+        const text = prompt.text.split("{target}").join(target);
+        return {
+          result: {
+            description: prompt.description,
+            messages: [{ role: "user", content: { type: "text", text } }],
+          },
+        };
+      },
+    ],
+    ["resources/list", () => ({ result: { resources: RESOURCES.map((r) => r.entry) } })],
+    [
+      "resources/read",
+      (params) => {
+        const found = RESOURCES.find((r) => r.entry.uri === params?.uri);
+        if (!found) return invalidParams("resource", RESOURCES.map((r) => r.entry.uri));
+        const { uri, mimeType } = found.entry;
+        const text = found.topic ? readTopic(found.topic) : specPipe;
+        return { result: { contents: [{ uri, mimeType, text }] } };
+      },
+    ],
+  ]);
+}
+
 function buildToolsSchema(specPipe) {
   return [
     {
@@ -59,7 +177,7 @@ function buildToolsSchema(specPipe) {
           part: { type: "string" },
           topic: {
             type: "string",
-            enum: ["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
+            enum: ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
             description: "Spec topic.",
           },
         },
@@ -449,7 +567,9 @@ async function preloadLocalAssets(session, code, seen = new Set(), depth = 0) {
   }
 }
 
-const renderViews = new Set(["quad", "all", "front", "f", "back", "b", "right", "r", "left", "l", "top", "t", "iso", "hero"]);
+const renderViews = new Set([
+  "quad", "all", "front", "f", "back", "b", "right", "r", "left", "l", "top", "t", "iso", "hero",
+]);
 const renderModes = new Map([
   ["shaded", "shaded"], ["default", "shaded"], ["studio", "shaded"],
   ["section", "section"], ["cutaway", "section"], ["cross", "section"],
@@ -567,9 +687,9 @@ async function handleToolCall(engine, session, name, args) {
           const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view, mode });
           lines.push(msg);
           if (inline && pngBytes) pngs.push(pngBytes);
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          lines.push(`ERR: export '${p}' failed: ${detail}`);
+        } catch (exportErr) {
+          const reason = exportErr instanceof Error ? exportErr.message : String(exportErr);
+          lines.push(`ERR: export '${p}' failed: ${reason}`);
           return [true, lines.join("\n"), []];
         }
       }
@@ -654,9 +774,11 @@ async function runServer() {
   let engine = await loadSculta();
   const specPipe = engine.spec({ dialect: "pipe", gbnf: false });
   const tools = buildToolsSchema(specPipe);
+  // `engine` is replaced after a trap, so it is looked up at each call.
+  const catalog = buildCatalog((topic) => engine.specTopic(topic), specPipe);
   let session = engine.createSession();
   let recSeq = 0;
-  let journalWarningShown = false;
+  let journalWarned = false;
   let prevCallFailed = false;
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -688,7 +810,7 @@ async function runServer() {
         id,
         result: {
           protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, prompts: {}, resources: {} },
           serverInfo: { name: "sculta-mcp", version: VERSION },
         },
       });
@@ -696,6 +818,8 @@ async function runServer() {
       send({ jsonrpc: "2.0", id, result: {} });
     } else if (method === "tools/list") {
       send({ jsonrpc: "2.0", id, result: { tools } });
+    } else if (catalog.has(method)) {
+      send({ jsonrpc: "2.0", id, ...catalog.get(method)(req.params) });
     } else if (method === "tools/call") {
       const name = req.params?.name ?? "";
       const args = req.params?.arguments ?? {};
@@ -712,7 +836,7 @@ async function runServer() {
       const isRetry = prevCallFailed && !isError;
       prevCallFailed = Boolean(isError);
       if (logPath) {
-        const error = await appendJournal(
+        const journalError = await appendJournal(
           logPath,
           recSeq,
           name,
@@ -724,9 +848,9 @@ async function runServer() {
           performance.now() - t0,
           isRetry
         );
-        if (error && !journalWarningShown) {
-          journalWarningShown = true;
-          process.stderr.write(`WARN: Sculta could not write the MCP journal '${logPath}': ${error.message}\n`);
+        if (journalError && !journalWarned) {
+          journalWarned = true;
+          process.stderr.write(`WARN: could not write the MCP journal '${logPath}': ${journalError.message}\n`);
         }
       }
       const content = [{ type: "text", text }];

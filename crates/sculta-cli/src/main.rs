@@ -1,5 +1,6 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 
+use sculta_core::render::{render_view_bytes, PreviewFormat};
 use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
@@ -26,27 +27,30 @@ pub(crate) fn write_stdout_line(line: &str) -> bool {
         }
     }
 }
-
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const PREVIEW_OPTIONS: &str =
     "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa]";
 const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
 
+const IMAGE: &str = if PreviewFormat::JPEG_ENABLED { "PNG|JPG|JPEG" } else { "PNG" };
+
+/// The usage line of a command, or `None` when there is no such command.
 fn command_usage(cmd: &str) -> Option<String> {
-    let options = match cmd {
+    let options: String = match cmd {
         "eval" | "lint" => format!(
-            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render {IMAGE}] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] {DRAW_OPTIONS} [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--render) {IMAGE} [--draw SVG] {DRAW_OPTIONS} [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
         ),
         "draw" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG {DRAW_OPTIONS} [--render PNG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG {DRAW_OPTIONS} [--render {IMAGE}] {PREVIEW_OPTIONS} [file|-]"
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
         "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
         "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]".into(),
-        "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
+        "spec" => "[--dialect|-d pipe|compact] [[--topic|-t] TOPIC] [--gbnf]".into(),
+        "doctor" => "[--json]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -57,24 +61,23 @@ fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
     let usage = [
-        "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "version",
+        "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "doctor",
+        "version",
     ]
-    .iter()
-    .filter_map(|cmd| command_usage(cmd))
-    .collect::<Vec<_>>()
-    .join("\n  ");
+    .map(|cmd| format!("  {}", command_usage(cmd).expect("listed commands have a usage line")))
+    .join("\n");
     write_stdout_line(&format!(
-        "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n\
-         USAGE:\n  {usage}\n  sculta help [subcommand]\n  sculta --help\n\n\
+        "sculta {VERSION} — headless 3D modelling for scripts and coding agents\n\n\
+         USAGE:\n{usage}\n  sculta help [subcommand]\n  sculta --help\n\n\
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
-           --out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.\n\
-           --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
+           --out, -o FILE        Write a mesh or {IMAGE}. Repeat or separate paths with commas for eval and lint.\n\
+           --render {IMAGE}          Render studio preview (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --mode MODE           Preview mode: shaded|section|wire|scale (default: shaded)\n\
            --aa                  Enable 2x supersampled antialiasing on PNG previews\n\
-           --size PX             Preview PNG size in pixels (default: 512)\n\
+           --size PX             Preview image size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
@@ -82,11 +85,11 @@ fn print_help() {
            --fit SPEC            Attach designer-supplied fit designation (e.g. H7 or 20=H7; repeatable, implies --callouts)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
           --chord-tol LEN       Max radial chord error for circular features in model units (#880)\n\
-           --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
+           --strict, --no-strict Reject non-manifold results and Booleans that needed a shifted tool (default: strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --contact-tolerance L Absolute NEAR_GAP window in model units\n\
                                  (default: {general_gap:e} * each pair's bounding-box diagonal, {mechanical_gap:e} with --profile mechanical|print)\n\
-           --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
+           --report-disjoint     List every pair of separate parts with the distance between them\n\
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
            --smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)\n\
@@ -95,7 +98,7 @@ fn print_help() {
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
            sculta convert part.3mf part.glb\n\
            sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png\n\
-           sculta spec --topic deform     # also: curves, uv, remesh, scene, stdlib\n\
+           sculta spec --topic patterns   # also: deform, curves, uv, remesh, scene, stdlib, limits\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
@@ -114,55 +117,204 @@ pub(crate) fn option_value(args: &[String], i: usize) -> Option<&str> {
     Some(value)
 }
 
+/// Report a wrong command line and stop with the exit code for usage errors.
+fn usage_error(problem: &str) -> ! {
+    eprintln!("ERR: {problem}");
+    process::exit(2)
+}
+
+/// The unit named after the `--unit` flag at `args[i]`. A missing or unknown one is a usage error.
+fn unit_argument(args: &[String], i: usize) -> Unit {
+    let Some(name) = option_value(args, i) else {
+        usage_error("--unit requires value (m|cm|mm|um|in|ft)");
+    };
+    Unit::parse(name).unwrap_or_else(|problem| usage_error(&problem))
+}
+
 fn set_input_file(input: &mut Option<String>, arg: &str) {
-    if input.is_some() {
-        eprintln!("ERR: unexpected extra input file '{arg}' (only one script file is accepted)");
-        process::exit(2);
+    if input.replace(arg.to_string()).is_some() {
+        usage_error(&format!("unexpected extra input file '{arg}' (only one script file is accepted)"));
     }
-    *input = Some(arg.to_string());
 }
 
-fn is_help(arg: &str) -> bool {
-    matches!(arg, "--help" | "-h")
-}
+const HELP_FLAGS: [&str; 2] = ["-h", "--help"];
 
-fn unknown_command(cmd: &str) -> ! {
-    if cmd == "docs" {
-        eprintln!("ERR: unknown subcommand 'docs'. Run `sculta spec` for the language reference or `sculta --help` for usage.");
-    } else {
-        eprintln!("ERR: unknown subcommand '{cmd}'. Run `sculta --help`.");
-    }
-    process::exit(2);
+fn unknown_command(name: &str) -> ! {
+    let advice = match name {
+        "docs" => "Run `sculta spec` for the language reference or `sculta --help` for usage.",
+        _ => "Run `sculta --help`.",
+    };
+    usage_error(&format!("unknown subcommand '{name}'. {advice}"))
 }
 
 fn main() {
+    sculta_core::import::apply_env_import_limits();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(cmd) = args.first().map(String::as_str) else {
-        print_help();
-        return;
+    let cmd = args.first().map_or("--help", String::as_str);
+    let topic = match args.get(1) {
+        Some(arg) if cmd == "help" && !HELP_FLAGS.contains(&arg.as_str()) => arg.as_str(),
+        _ => cmd,
     };
-    if is_help(cmd)
-        || (cmd == "help" && args.get(1).is_none_or(|arg| is_help(arg) || arg == "help"))
-    {
+    if topic == "help" || HELP_FLAGS.contains(&topic) {
         print_help();
         return;
     }
     let help_flag = args[1..]
         .iter()
         .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| is_help(arg));
+        .any(|arg| HELP_FLAGS.contains(&arg.as_str()));
     if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag) {
-        let topic = if cmd == "help" { &args[1] } else { cmd };
         let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
         write_stdout_line(&format!(
             "USAGE:\n  {usage}\n\n  -h, --help  Print this help"
         ));
         return;
     }
-
     match cmd {
         "version" | "--version" | "-V" => {
             write_stdout_line(&format!("sculta {VERSION}"));
+            return;
+        }
+        "doctor" => {
+            let mut as_json = false;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other => {
+                        eprintln!(
+                            "ERR: unknown argument '{other}' for `sculta doctor`. Usage: sculta doctor [--json]"
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
+            let exe_path = std::env::current_exe().ok();
+            let probe_tool = |bin: &str| -> Option<String> {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let node_ver = probe_tool("node");
+            let npm_ver = probe_tool("npm");
+
+            let mut wasm_path: Option<PathBuf> = None;
+            let mut candidates = Vec::new();
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("wasm").join("sculta.wasm"));
+            }
+            if let Some(ref exe) = exe_path {
+                for anc in exe.ancestors().take(4) {
+                    candidates.push(anc.join("wasm").join("sculta.wasm"));
+                }
+            }
+            for cand in candidates {
+                if cand.is_file() {
+                    wasm_path = Some(cand);
+                    break;
+                }
+            }
+            let wasm_size = wasm_path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len());
+
+            let env_root = std::env::var("SCULTA_MCP_ROOT");
+            let (mcp_root_ok, mcp_root_status, mcp_roots, mcp_root_err) = match env_root {
+                Err(std::env::VarError::NotPresent) => {
+                    (true, "unrestricted", Vec::<String>::new(), None)
+                }
+                Err(std::env::VarError::NotUnicode(_)) => (
+                    false,
+                    "error",
+                    Vec::new(),
+                    Some("SCULTA_MCP_ROOT is not valid UTF-8".into()),
+                ),
+                Ok(ref raw) if raw.is_empty() => {
+                    (true, "unrestricted", Vec::<String>::new(), None)
+                }
+                Ok(raw) => match sculta_core::fs_roots::parse_roots_from(
+                    std::iter::empty::<&str>(),
+                    Some(raw),
+                ) {
+                    Ok(roots) => (
+                        true,
+                        "ok",
+                        roots.into_iter().map(|p| p.display().to_string()).collect(),
+                        None,
+                    ),
+                    Err(e) => (false, "error", Vec::new(), Some(e)),
+                },
+            };
+
+            let ok = mcp_root_ok;
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": ok,
+                    "cli": {
+                        "version": VERSION,
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                        "exe": exe_path.as_ref().map(|p| p.display().to_string()),
+                    },
+                    "wasm": {
+                        "present": wasm_path.is_some(),
+                        "path": wasm_path.as_ref().map(|p| p.display().to_string()),
+                        "size_bytes": wasm_size,
+                    },
+                    "node": {
+                        "present": node_ver.is_some(),
+                        "version": node_ver,
+                    },
+                    "npm": {
+                        "present": npm_ver.is_some(),
+                        "version": npm_ver,
+                    },
+                    "mcp_root": {
+                        "status": mcp_root_status,
+                        "roots": mcp_roots,
+                        "error": mcp_root_err,
+                    }
+                });
+                write_stdout_line(&payload.to_string());
+            } else {
+                write_stdout_line(&format!(
+                    "sculta doctor ({VERSION} {}-{})",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ));
+                if let (Some(p), Some(sz)) = (&wasm_path, wasm_size) {
+                    write_stdout_line(&format!(
+                        "  wasm:     present ({} bytes at {})",
+                        sz,
+                        p.display()
+                    ));
+                } else {
+                    write_stdout_line("  wasm:     not found (optional)");
+                }
+                write_stdout_line(&format!(
+                    "  node:     {}",
+                    node_ver.as_deref().unwrap_or("not found (optional)")
+                ));
+                write_stdout_line(&format!(
+                    "  npm:      {}",
+                    npm_ver.as_deref().unwrap_or("not found (optional)")
+                ));
+                if let Some(ref err) = mcp_root_err {
+                    write_stdout_line(&format!("  mcp_root: ERROR ({err})"));
+                } else if mcp_roots.is_empty() {
+                    write_stdout_line("  mcp_root: unrestricted (SCULTA_MCP_ROOT unset)");
+                } else {
+                    write_stdout_line(&format!("  mcp_root: ok ({})", mcp_roots.join(", ")));
+                }
+                write_stdout_line(if ok { "OK" } else { "ERR: doctor check failed" });
+            }
+            if !ok {
+                process::exit(1);
+            }
             return;
         }
         "spec" => {
@@ -186,7 +338,7 @@ fn main() {
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
                             eprintln!(
-                                "ERR: --topic requires value (deform|curves|uv|remesh|scene|stdlib|limits)"
+                                "ERR: --topic requires value (patterns|deform|curves|uv|remesh|scene|stdlib|limits)"
                             );
                             process::exit(2);
                         }
@@ -342,14 +494,7 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--unit" | "-u" => {
-                        if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --unit requires value (m|cm|mm|um|in|ft)");
-                            process::exit(2);
-                        }
-                        unit = Unit::parse(&args[i + 1]).unwrap_or_else(|e| {
-                            eprintln!("ERR: {e}");
-                            process::exit(2);
-                        });
+                        unit = unit_argument(&args, i);
                         i += 2;
                     }
                     "--json" => {
@@ -562,14 +707,15 @@ fn main() {
     let mut as_json = false;
     let mut export_scene = false;
     let mut out_paths: Vec<PathBuf> = Vec::new();
-    let mut render_path: Option<PathBuf> = None;
-    let mut draw_path: Option<PathBuf> = None;
+    let mut render_paths: Vec<PathBuf> = Vec::new();
+    let mut draw_paths: Vec<PathBuf> = Vec::new();
     let mut blueprint_opts = sculta_core::BlueprintOptions::default();
     let mut render_size: usize = 512;
-    let mut render_view: String = "quad".into();
+    let mut render_view = String::from("quad");
     let mut render_mode = sculta_core::RenderMode::Shaded;
     let mut render_aa = false;
     let mut camera_path = None;
+    let mut turntable_frames: Option<usize> = None;
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
     let mut options_ended = false;
@@ -597,14 +743,7 @@ fn main() {
                 i += 2;
             }
             "--unit" | "-u" => {
-                if option_value(&args, i).is_none() {
-                    eprintln!("ERR: --unit requires value (m|cm|mm|um|in|ft)");
-                    process::exit(2);
-                }
-                unit = Some(Unit::parse(&args[i + 1]).unwrap_or_else(|e| {
-                    eprintln!("ERR: {e}");
-                    process::exit(2);
-                }));
+                unit = Some(unit_argument(&args, i));
                 i += 2;
             }
             "--chord-tol" => {
@@ -626,9 +765,9 @@ fn main() {
                     process::exit(2);
                 }
                 if is_render_cmd {
-                    render_path = Some(PathBuf::from(&args[i + 1]));
+                    render_paths.push(PathBuf::from(&args[i + 1]));
                 } else if is_draw_cmd {
-                    draw_path = Some(PathBuf::from(&args[i + 1]));
+                    draw_paths.push(PathBuf::from(&args[i + 1]));
                 } else {
                     for part in args[i + 1].split(',') {
                         let p = part.trim();
@@ -643,10 +782,10 @@ fn main() {
             }
             "--render" => {
                 if option_value(&args, i).is_none() {
-                    eprintln!("ERR: --render requires PNG path");
+                    eprintln!("ERR: --render requires {IMAGE} path");
                     process::exit(2);
                 }
-                render_path = Some(PathBuf::from(&args[i + 1]));
+                render_paths.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--draw" => {
@@ -654,7 +793,7 @@ fn main() {
                     eprintln!("ERR: --draw requires SVG path");
                     process::exit(2);
                 }
-                draw_path = Some(PathBuf::from(&args[i + 1]));
+                draw_paths.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--callouts" => {
@@ -681,6 +820,20 @@ fn main() {
                 })));
                 i += 2;
             }
+            "--turntable" if is_render_cmd => {
+                let raw = option_value(&args, i).unwrap_or_else(|| {
+                    eprintln!("ERR: --turntable requires a positive frame count (e.g. --turntable 36)");
+                    process::exit(2)
+                });
+                match raw.parse::<usize>() {
+                    Ok(n) if (1..=3600).contains(&n) => turntable_frames = Some(n),
+                    _ => {
+                        eprintln!("ERR: --turntable must be an integer in 1..=3600 (got '{raw}')");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--size" => {
                 preset_option = true;
                 if option_value(&args, i).is_none() {
@@ -698,6 +851,12 @@ fn main() {
                     eprintln!("ERR: invalid --size '0': expected positive integer");
                     process::exit(2);
                 }
+                let used = sculta_core::render::preview_size(render_size);
+                if used != render_size {
+                    eprintln!(
+                        "WARN: --size {render_size} is outside 128 to 2048; previews are rendered at {used} px"
+                    );
+                }
                 i += 2;
             }
             "--view" => {
@@ -706,7 +865,7 @@ fn main() {
                     eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
                     process::exit(2);
                 }
-                render_view = args[i + 1].clone();
+                render_view.clone_from(&args[i + 1]);
                 i += 2;
             }
             "--mode" => {
@@ -746,13 +905,41 @@ fn main() {
                 fs_import_root = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--max-faces" => {
+                let Some(raw) = option_value(&args, i) else {
+                    eprintln!("ERR: --max-faces requires a positive integer");
+                    process::exit(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => sculta_core::import::set_import_limits(None, Some(n)),
+                    _ => {
+                        eprintln!("ERR: --max-faces must be a positive integer (got '{raw}')");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--max-import-bytes" => {
+                let Some(raw) = option_value(&args, i) else {
+                    eprintln!("ERR: --max-import-bytes requires a positive integer");
+                    process::exit(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => sculta_core::import::set_import_limits(Some(n), None),
+                    _ => {
+                        eprintln!("ERR: --max-import-bytes must be a positive integer (got '{raw}')");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--critique" => {
                 critique = true;
                 i += 1;
             }
             "--profile" => {
                 if option_value(&args, i).is_none() {
-                    eprintln!("ERR: --profile requires value (general|mechanical|print)");
+                    eprintln!("ERR: --profile requires value (general|mechanical|print|visual)");
                     process::exit(2);
                 }
                 lint_profile = LintProfile::parse(&args[i + 1]).unwrap_or_else(|e| {
@@ -771,16 +958,15 @@ fn main() {
                     eprintln!("ERR: --contact-tolerance requires a length in model units");
                     process::exit(2);
                 }
-                match args[i + 1].parse::<f64>() {
-                    Ok(t) if t.is_finite() && t > 0.0 => contact_tolerance = Some(t),
-                    _ => {
-                        eprintln!(
-                            "ERR: --contact-tolerance must be a positive finite length (got '{}')",
-                            args[i + 1]
-                        );
-                        process::exit(2);
-                    }
+                let len = args[i + 1].parse::<f64>().unwrap_or(f64::NAN);
+                if !len.is_finite() || len <= 0.0 {
+                    eprintln!(
+                        "ERR: --contact-tolerance must be positive and finite (got '{}')",
+                        args[i + 1]
+                    );
+                    process::exit(2);
                 }
+                contact_tolerance = Some(len);
                 i += 2;
             }
             "--report-disjoint" => {
@@ -830,23 +1016,42 @@ fn main() {
         }
     }
 
-    if is_render_cmd && render_path.is_none() {
-        eprintln!("ERR: `sculta render` requires `--out preview.png`");
+    if is_render_cmd && render_paths.is_empty() && turntable_frames.is_none() {
+        eprintln!("ERR: `sculta render` requires `--out preview.png` or `--turntable N`");
         process::exit(2);
     }
     if preset_option && camera_path.is_some() {
         eprintln!("ERR: --camera supplies both view and image dimensions");
         process::exit(2)
     }
-    if is_draw_cmd && draw_path.is_none() {
+    if is_draw_cmd && draw_paths.is_empty() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
-    if let Some(ref png) = render_path {
-        require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+    if turntable_frames.is_none() {
+        for path in &render_paths {
+            if PreviewFormat::from_path(path).is_none() {
+                let flag = if is_render_cmd { "--out" } else { "--render" };
+                let extra = if PreviewFormat::JPEG_ENABLED { " or a .jpg/.jpeg path" } else { "" };
+                eprintln!("ERR: {flag} expects a .png path{extra} (got '{}')", path.display());
+                process::exit(2);
+            }
+        }
     }
-    if let Some(ref svg) = draw_path {
-        require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
+    for draw_path in &draw_paths {
+        let ext = draw_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "svg" | "pdf" | "dxf") {
+            let flag = if is_draw_cmd { "--out" } else { "--draw" };
+            eprintln!(
+                "ERR: {flag} expects a .svg, .pdf, or .dxf path (got '{}')",
+                draw_path.display()
+            );
+            process::exit(2);
+        }
     }
 
     let fail_io = |msg: String| -> ! {
@@ -883,8 +1088,8 @@ fn main() {
     }
     // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
     scene.export_settings = export_settings;
-    if let Some(u) = unit {
-        scene.unit = u;
+    if let Some(unit) = unit {
+        scene.unit = unit;
     }
     if let Some(tol) = chord_tol {
         scene.set_chord_tol(Some(tol));
@@ -892,7 +1097,8 @@ fn main() {
 
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(mut obs) => {
-            let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
+            let wrote_any =
+                !out_paths.is_empty() || !render_paths.is_empty() || !draw_paths.is_empty();
             if !export_scene && wrote_any {
                 if let Some((last, omitted, total_omitted)) = scene.implicit_single_export_omitted() {
                     let total_objs = 1 + total_omitted;
@@ -945,10 +1151,7 @@ fn main() {
             // Reject an unsupported later format before replacing any earlier output.
             if out_paths.len() > 1 {
                 for out in &out_paths {
-                    if out
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                    {
+                    if PreviewFormat::from_path(out).is_some() {
                         continue; // CLI previews use the renderer, even for single parts.
                     }
                     if let Err(err) = sculta_core::export::validate_export_path(out, export_scene) {
@@ -956,34 +1159,52 @@ fn main() {
                     }
                 }
             }
-            for out in out_paths.iter().chain(render_path.iter()) {
-                if out
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            if let Some(frames) = turntable_frames {
+                let target_dir = out_paths
+                    .first()
+                    .or(render_paths.first())
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from("frames"));
+                if let Err(e) =
+                    camera::render_turntable(&scene, export_scene, frames, render_size, &target_dir)
                 {
+                    fail_output(format!("turntable render failed: {e}"));
+                }
+                out_paths.clear();
+                render_paths.clear();
+            }
+            for out in out_paths.iter().chain(render_paths.iter()) {
+                if let Some(format) = PreviewFormat::from_path(out) {
                     let preview_opts = sculta_core::render::PreviewOptions {
                         mode: render_mode,
                         aa: render_aa,
+                        unit_label: Some(scene.unit.symbol()),
                         ..Default::default()
                     };
                     let res = if let Some(ref path) = camera_path {
-                        camera::render(&scene, export_scene, path, out)
+                        let mesh = if export_scene { scene.scene_mesh_view() } else { scene.mesh_view(None) }
+                            .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
+                        camera::render(&mesh, path, format)
                     } else if export_scene {
-                        scene.render_preview_scene_view_with_options(
-                            out,
-                            render_size,
-                            &render_view,
-                            preview_opts,
-                        )
+                        scene
+                            .render_scene_preview(render_size, &render_view, preview_opts, format)
+                            .map_err(|e| e.to_string())
                     } else {
-                        scene.render_preview_view_with_options(
-                            out,
-                            None,
-                            render_size,
-                            &render_view,
-                            preview_opts,
-                        )
-                    };
+                        let mesh = scene
+                            .mesh_view(None)
+                            .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
+                        if format == PreviewFormat::Png {
+                            sculta_core::render::render_view_png_with_options(
+                                &mesh,
+                                render_size,
+                                &render_view,
+                                preview_opts,
+                            )
+                        } else {
+                            render_view_bytes(&mesh, render_size, &render_view, format)
+                        }
+                    }
+                    .and_then(|bytes| std::fs::write(out, bytes).map_err(|e| format!("write {}: {e}", out.display())));
                     if let Err(e) = res {
                         fail_output(format!("render failed: {e}"));
                     }
@@ -995,11 +1216,34 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            if let Some(ref svg) = draw_path {
-                let res = if export_scene {
-                    scene.export_blueprint_svg_scene_with_options(svg, &blueprint_opts)
-                } else {
-                    scene.export_blueprint_svg_with_options(svg, None, &blueprint_opts)
+            for draw_path in &draw_paths {
+                let ext = draw_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let res = match ext.as_str() {
+                    "pdf" => {
+                        if export_scene {
+                            scene.export_blueprint_pdf_scene_with_options(draw_path, &blueprint_opts)
+                        } else {
+                            scene.export_blueprint_pdf_with_options(draw_path, None, &blueprint_opts)
+                        }
+                    }
+                    "dxf" => {
+                        if export_scene {
+                            scene.export_scene_path(draw_path).map(|_| ())
+                        } else {
+                            scene.export(draw_path, None).map(|_| ())
+                        }
+                    }
+                    _ => {
+                        if export_scene {
+                            scene.export_blueprint_svg_scene_with_options(draw_path, &blueprint_opts)
+                        } else {
+                            scene.export_blueprint_svg_with_options(draw_path, None, &blueprint_opts)
+                        }
+                    }
                 };
                 if let Err(e) = res {
                     fail_output(format!("draw failed: {e}"));
@@ -1074,20 +1318,5 @@ fn main() {
             }
             process::exit(1);
         }
-    }
-}
-
-/// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always
-/// gets PNG bytes and the draw path always gets SVG, whatever the file is called.
-fn require_extension(flag: &str, path: &Path, ext: &str) {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-    {
-        eprintln!(
-            "ERR: {flag} expects a .{ext} path (got '{}')",
-            path.display()
-        );
-        process::exit(2);
     }
 }

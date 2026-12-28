@@ -182,31 +182,29 @@ fn explicit_placements_only_excuse_the_requested_copies() {
 }
 
 #[test]
-fn non_union_patterns_only_excuse_the_requested_copies() {
+fn separate_pattern_copies_are_not_floating_but_stray_bodies_are() {
     for code in [
-        "drawers = box(1,1,1) | array(6,(2,0,0),union=false)",
+        "p = box(1,1,1) | array(6,(2,0,0),union=false)",
         "p = box(1,1,1) | radial(6,r=4,union=false)",
-        "p = box(1,1,1) | pattern_linear(3,(2,0,0),union=false) | array(2,(0,2,0),union=false)",
-        "p = box(1,1,1,at=[(0,0,0),(0,0,2)]) | pattern_radial(4,r=3,union=false)",
+        "p = box(1,1,1) | pattern_linear(3,(2,0,0),union=false) | array(2,(0,3,0),union=false)",
+        "p = box(1,1,1,at=[(0,0,0),(0,0,3)]) | pattern_radial(4,r=3,union=false)",
     ] {
         let report = eval_clean_scene(code).lint(LintOptions::default());
         assert!(report.clean, "{code}: {:?}", report.findings);
     }
 
-    // A stray body in the source or added afterwards must still be reported.
+    let stray = "box(1,1,1) | add(box(1,1,1,at=(0,0,5)))";
     for code in [
-        "p = box(1,1,1) | add(box(1,1,1,at=(0,0,3))) | array(2,(2,0,0),union=false)",
-        "p = box(1,1,1) | radial(4,r=3,union=false) | add(box(1,1,1))",
-        "p = box(1,1,1) | array(2,(2,0,0),union=true)",
+        &*format!("p = {stray} | array(3,(2,0,0),union=false)"),
+        "p = box(1,1,1) | radial(4,r=3,union=false) | add(box(1,1,1,at=(0,0,5)))",
+        "p = box(1,1,1) | array(3,(2,0,0),union=true)",
     ] {
         let report = eval_clean_scene(code).lint(LintOptions::default());
-        assert!(
-            report.findings.iter().any(|f| f.code == "FLOATING_SHELL"),
-            "{code}: {:?}",
-            report.findings
-        );
+        let floating = report.findings.iter().any(|f| f.code == "FLOATING_SHELL");
+        assert!(floating, "{code}: {:?}", report.findings);
     }
 
+    // The copies are excused from being one body, not from the other checks.
     let thin = eval_clean_scene("p = box(10,10,0.02) | array(2,(12,0,0),union=false)");
     let report = thin.lint(LintOptions::default());
     assert!(report.findings.iter().any(|f| f.code == "THIN_WALL"));
@@ -266,61 +264,57 @@ fn contacts_cover_transformed_instances_and_large_assemblies() {
     let rep_y = disjoint_y.lint(LintOptions::default());
     assert!(rep_y.clean && rep_y.findings.is_empty(), "{:?}", rep_y.findings);
 
-    // 91 overlapping boxes give 4095 candidates. One isolated touching pair fits exactly.
-    let exact = eval_clean_scene(
-        "_p=box(1,1,1)\ninst(_p,at=[(0,0.01*i,0) for i in range(91)])\n\
-         a=box(1,1,1,at=(4,0,0))\nb=box(1,1,1,at=(5,0,0))",
+    // 91 overlapping boxes make 4,095 pairs. One more pair fills the budget exactly.
+    let full = eval_clean_scene(
+        "_p=box(1,1,1)\ninst(_p,at=[(0.01*i,0,0) for i in range(91)])\n\
+         a=box(1,1,1,at=(10,0,0))\nb=box(1,1,1,at=(11,0,0))",
     );
-    let report = exact.lint(LintOptions::default());
+    let report = full.lint(LintOptions::default());
     assert_eq!(report.contacts.len(), 4096);
     assert!(!report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
 }
-
 #[test]
-fn contact_budget_counts_only_skipped_candidates() {
-    let warning = |scene: &Scene, report_disjoint| {
-        let report = scene.lint(LintOptions {
-            report_disjoint,
-            ..Default::default()
-        });
-        assert!(!report.clean);
-        assert_eq!(report.contacts.len(), 4096);
-        report
-            .findings
-            .into_iter()
-            .find(|f| f.code == "CONTACT_CHECK_INCOMPLETE")
-            .expect("expected a contact budget warning")
-            .message
-    };
+fn an_exhausted_contact_budget_is_reported_with_the_number_skipped() {
+    const CHECKED: usize = 4096;
+    let pairs = |n: usize| n * (n - 1) / 2;
+    // A floor of 40 x 30 tiles on a slab. Count the tiles that share a side or a corner, and add
+    // the slab under each of them.
+    let tiles: Vec<(i32, i32)> = (0..40).flat_map(|x| (0..30).map(move |y| (x, y))).collect();
+    let touching = tiles.iter().enumerate().map(|(i, a)| {
+        tiles[..i].iter().filter(|b| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1).count()
+    });
+    let floor = touching.sum::<usize>() + tiles.len();
+    // A list holds up to 512 places, so the tiles come in three strips.
+    let mut floor_script =
+        String::from("slab = box(40, 30, 2, at=(19.5, 14.5, -1))\n_tile = box(1, 1, 0.5, at=(0, 0, 0.25))\n");
+    for (strip, from) in [("near", 0), ("middle", 10), ("far", 20)] {
+        let places = format!("(x, y + {from}, 0) for x in range(40) for y in range(10)");
+        floor_script.push_str(&format!("inst(_tile, at=[{places}], name=\"{strip}\")\n"));
+    }
 
-    // The 50 by 20 roof in #458. Every tile touches the slab, plus edge and corner neighbors.
-    let roof = eval_clean_scene(
-        "slab=box(50,20,1,z0=-1)\n_tile=box(1,1,1,z0=0)\n\
-         inst(_tile,at=[(i%50-24.5,floor(i/50)-9.5,0) for i in range(500)],name=\"a\")\n\
-         inst(_tile,at=[(i%50-24.5,floor(i/50)+0.5,0) for i in range(500)],name=\"b\")",
-    );
-    let msg = warning(&roof, false);
-    assert!(msg.contains("4096 of 4792 candidate pairs checked, 696 skipped"), "{msg}");
-
-    // Every probe hits. Count the first skipped pair plus 65,536 bounded probes.
-    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range(400)])");
-    let msg = warning(&dense, false);
-    assert!(msg.contains("4096 candidate pairs checked, at least 65537 skipped"), "{msg}");
-
-    // Rejected comparisons spend the counting budget, but are not skipped candidates.
-    // The first 92 boxes contribute 4,186 candidates. The last pair is beyond the probe limit.
-    let sparse = eval_clean_scene(
-        "_p=box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range(92)],name=\"cluster\")\n\
-         inst(_p,at=[(5,3*i,0) for i in range(400)],name=\"row\")\n\
-         a=box(1,1,1,at=(9,0,0))\nb=box(1,1,1,at=(10,0,0))",
-    );
-    let msg = warning(&sparse, false);
-    assert!(msg.contains("4096 candidate pairs checked, at least 90 skipped"), "{msg}");
-
-    // All 400 * 399 / 2 pairs qualify with --report-disjoint, even for distant boxes.
-    let far = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(3*i,0,0) for i in range(400)])");
-    let msg = warning(&far, true);
-    assert!(msg.contains("4096 of 79800 candidate pairs checked, 75704 skipped"), "{msg}");
+    let row = |n: usize, pitch: f64| format!("_p = box(1, 1, 1)\ninst(_p, at=[(0, {pitch} * i, 0) for i in range({n})])");
+    let counted = |all: usize| format!("{CHECKED} of {all} candidate pairs checked, {} skipped", all - CHECKED);
+    let at_least = |skipped: usize| format!("{CHECKED} candidate pairs checked, at least {skipped} skipped");
+    // The boxes are looked at from left to right, and counting stops after 65,537 pairs beyond the
+    // checked ones. Pairs that are far apart use up that count without being candidates, unless
+    // their distances are asked for too. So of the last scene only the pairs in the pile are known,
+    // and not the two boxes that touch to the right of the tower.
+    let crowd = "_p = box(1, 1, 1)\ninst(_p, at=[(0.002 * i, 0, 0) for i in range(94)], name=\"pile\")\n\
+                 inst(_p, at=[(6, 0, 3 * i) for i in range(400)], name=\"tower\")\n\
+                 left = box(1, 1, 1, at=(12, 0, 0))\nright = box(1, 1, 1, at=(13, 0, 0))";
+    for (script, report_disjoint, message) in [
+        (floor_script, false, counted(floor)),
+        (row(120, 0.004), false, counted(pairs(120))),
+        (row(450, 0.001), false, at_least(65_537)),
+        (row(130, 2.5), true, counted(pairs(130))),
+        (crowd.to_owned(), false, at_least(pairs(94) - CHECKED)),
+    ] {
+        let report = eval_clean_scene(&script).lint(LintOptions { report_disjoint, ..LintOptions::default() });
+        let incomplete: Vec<_> = report.findings.iter().filter(|f| f.code == "CONTACT_CHECK_INCOMPLETE").collect();
+        let [finding] = incomplete[..] else { panic!("one finding expected, not {incomplete:?}: {script}") };
+        assert_eq!((report.contacts.len(), report.clean, &*finding.part), (CHECKED, false, "scene"), "{script}");
+        assert!(finding.message.contains(&message), "{} does not say {message}: {script}", finding.message);
+    }
 }
 
 #[test]
@@ -338,42 +332,30 @@ fn gear_bore_fits_a_default_shaft_turned_with_the_gear() {
 }
 
 #[test]
-fn contact_tolerance_and_disjoint_reporting() {
-    // Regression: on a `units("mm")` model a 0.05 mm gap is 2.5e-5 of the pair diagonal, so the
-    // default scale-relative window (5e-4) never fires and the pair was silently dropped.
-    let mm_gap = "units(\"mm\")\n\
-                  a = box(10,10,2, z0=0)\n\
-                  b = box(10,10,2, z0=2.05)";
-    let scene = eval_clean_scene(mm_gap);
-    assert!(scene.lint(LintOptions::default()).contacts.is_empty());
-
-    let abs = scene.lint(LintOptions {
-        contact_tolerance: Some(0.1),
-        ..Default::default()
-    });
-    assert_eq!(abs.contacts.len(), 1);
-    assert_eq!(abs.contacts[0].kind, ContactKind::NearGap);
-    assert!((abs.contacts[0].min_distance - 0.05).abs() < 1e-9);
-    assert!(abs.findings.iter().any(|f| f.code == "GRAZING_GAP"));
-
-    // An absolute window also bounds the far side: a 0.5 mm gap stays disjoint at 0.1.
-    let far = eval_clean_scene("units(\"mm\")\na = box(10,10,2, z0=0)\nb = box(10,10,2, z0=2.5)");
-    assert!(far
-        .lint(LintOptions {
-            contact_tolerance: Some(0.1),
-            ..Default::default()
-        })
-        .contacts
-        .is_empty());
-
-    // DISJOINT pairs are opt-in and reported with their true separation.
-    let disjoint = scene.lint(LintOptions {
-        report_disjoint: true,
-        ..Default::default()
-    });
-    assert_eq!(disjoint.contacts.len(), 1);
-    assert_eq!(disjoint.contacts[0].kind, ContactKind::Disjoint);
-    assert!((disjoint.contacts[0].min_distance - 0.05).abs() < 1e-9);
+fn contact_tolerance_and_disjoint_reporting_are_opt_in() {
+    // Two blocks side by side. What the lint says about them follows from the gap, the tolerance
+    // and whether separate parts are to be listed.
+    for gap in [0.02, 0.3, 4.0] {
+        let blocks = eval_clean_scene(&format!(
+            "units(\"mm\")\nleft = box(6, 8, 5, at=(-3, 0, 0))\nright = box(4, 8, 5, at=({}, 0, 0))",
+            2.0 + gap
+        ));
+        for contact_tolerance in [None, Some(0.1), Some(0.5)] {
+            for report_disjoint in [false, true] {
+                let report = blocks.lint(LintOptions { contact_tolerance, report_disjoint, ..LintOptions::default() });
+                let near = contact_tolerance.is_some_and(|tolerance| gap <= tolerance);
+                let expected = match (near, report_disjoint) {
+                    (true, _) => Some(ContactKind::NearGap),
+                    (false, true) => Some(ContactKind::Disjoint),
+                    (false, false) => None,
+                };
+                let what = format!("gap {gap}, tolerance {contact_tolerance:?}, listed: {report_disjoint}");
+                assert_eq!(report.contacts.iter().map(|c| c.kind).collect::<Vec<_>>(), Vec::from_iter(expected), "{what}");
+                assert!(report.contacts.iter().all(|c| (c.min_distance - gap).abs() < 1e-9), "{what}: {:?}", report.contacts);
+                assert_eq!(report.findings.iter().any(|f| f.code == "GRAZING_GAP"), near, "{what}: {:?}", report.findings);
+            }
+        }
+    }
 }
 
 #[test]
@@ -424,11 +406,11 @@ fn dag_provenance_profiles_and_text3d_zero_false_positives() {
         .iter()
         .any(|f| f.code == "PART_INTERSECTION"));
 
-    // Rejected bare expression and underscore local assignment do NOT mark existing part consumed
     let mut s_bare = eval_clean_scene("a = box(2, 2, 2)");
-    assert!(eval_script(&mut s_bare, Dialect::Pipe, "a | add(box(2, 2, 2, at=(0.5, 0, 0)))").is_err());
+    let bare = "a | add(box(2, 2, 2, at=(0.5, 0, 0)))";
+    assert!(eval_script(&mut s_bare, Dialect::Pipe, bare).is_err());
     assert!(!s_bare.is_consumed_operand("a"));
-    eval_script(&mut s_bare, Dialect::Pipe, "_tmp = a | add(box(2, 2, 2, at=(0.5, 0, 0)))").unwrap();
+    eval_script(&mut s_bare, Dialect::Pipe, &format!("_tmp = {bare}")).expect("local copy");
     assert!(!s_bare.is_consumed_operand("a"));
 
     // text3d multi-glyph solids must not false-positive FLOATING_SHELL

@@ -4,9 +4,9 @@
 //! - X3D (`.x3d`) XML import & export
 
 use super::{
-    ensure_outward_winding_if_closed, exact_position_key, fmt_coord, mat4_apply, mat4_det3,
-    mat4_from_axis_angle, mat4_identity, mat4_mul, push_unique_name, representative_color,
-    scan_xml_events, unit_from_meters, xml_escape, XmlEvent, MAX_IMPORT_BYTES, MAX_IMPORT_FACES,
+    ensure_outward_winding_if_closed, fmt_coord, mat4_apply, mat4_det3, mat4_from_axis_angle,
+    mat4_identity, mat4_mul, push_unique_name, representative_color, scan_xml_events,
+    unit_from_meters, xml_escape, PositionWelder, XmlEvent, MAX_IMPORT_BYTES, MAX_IMPORT_FACES,
     MAX_IMPORT_VERTS,
 };
 use crate::codecs::read_zip_entries;
@@ -226,6 +226,7 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
     let mut cur_geom_name = String::new();
     let mut cur_geom_mat: Option<String> = None;
     let mut sources: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut first_source: Option<String> = None;
     let mut cur_source_id: Option<String> = None;
     let mut in_float_array = false;
     let mut vertices_to_source: HashMap<String, String> = HashMap::new();
@@ -313,6 +314,9 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                                         return Err(format!(
                                             "DAE exceeds max vertex budget ({MAX_IMPORT_VERTS})"
                                         ));
+                                    }
+                                    if sources.is_empty() {
+                                        first_source = Some(sid.clone());
                                     }
                                     sources.insert(sid.clone(), vals);
                                 }
@@ -402,7 +406,7 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                                 let pos_floats = cur_pos_source
                                     .as_deref()
                                     .and_then(|s| sources.get(s))
-                                    .or_else(|| sources.values().next());
+                                    .or_else(|| sources.get(first_source.as_deref()?));
                                 if let Some(floats) = pos_floats {
                                     let positions: Vec<Vec3> = floats
                                         .chunks_exact(3)
@@ -697,7 +701,7 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                 });
             }
         }
-        let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let mut welder = PositionWelder::default();
         let imported_tag = [crate::mesh::Tag::from("imported")];
         for f in &geo.faces {
             let mut ring: SmallVec<[usize; 4]> = SmallVec::new();
@@ -713,9 +717,7 @@ pub fn read_dae_parts(bytes: &[u8]) -> Result<(Unit, bool, super::NamedParts), S
                 } else {
                     wp
                 };
-                let vi = *weld
-                    .entry(exact_position_key(zp))
-                    .or_insert_with(|| mesh.add_vert(zp));
+                let vi = welder.vertex(&mut mesh, zp);
                 if ring.last() != Some(&vi) {
                     ring.push(vi);
                 }
@@ -1025,7 +1027,7 @@ pub fn read_amf_parts(bytes: &[u8]) -> Result<(Unit, Vec<(String, PolyMesh)>), S
                                     ..Default::default()
                                 });
                             }
-                            let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+                            let mut welder = PositionWelder::default();
                             let imported_tag = [crate::mesh::Tag::from("imported")];
                             for [i0, i1, i2] in raw_tris.drain(..) {
                                 let (Some(&p0), Some(&p1), Some(&p2)) =
@@ -1033,15 +1035,9 @@ pub fn read_amf_parts(bytes: &[u8]) -> Result<(Unit, Vec<(String, PolyMesh)>), S
                                 else {
                                     return Err("AMF triangle vertex index out of bounds".into());
                                 };
-                                let a = *weld
-                                    .entry(exact_position_key(p0))
-                                    .or_insert_with(|| mesh.add_vert(p0));
-                                let b = *weld
-                                    .entry(exact_position_key(p1))
-                                    .or_insert_with(|| mesh.add_vert(p1));
-                                let c = *weld
-                                    .entry(exact_position_key(p2))
-                                    .or_insert_with(|| mesh.add_vert(p2));
+                                let a = welder.vertex(&mut mesh, p0);
+                                let b = welder.vertex(&mut mesh, p1);
+                                let c = welder.vertex(&mut mesh, p2);
                                 if a != b && b != c && c != a {
                                     mesh.add_face_with_tags(
                                         SmallVec::from_slice(&[a, b, c]),
@@ -1329,7 +1325,7 @@ pub fn read_x3d_parts(bytes: &[u8], convert_yup: bool) -> Result<Vec<(String, Po
                 ..Default::default()
             });
         }
-        let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let mut welder = PositionWelder::default();
         let imported_tag = [crate::mesh::Tag::from("imported")];
         for f in faces {
             if *total_faces >= MAX_IMPORT_FACES {
@@ -1346,9 +1342,7 @@ pub fn read_x3d_parts(bytes: &[u8], convert_yup: bool) -> Result<Vec<(String, Po
                 } else {
                     wp
                 };
-                let vi = *weld
-                    .entry(exact_position_key(zp))
-                    .or_insert_with(|| mesh.add_vert(zp));
+                let vi = welder.vertex(&mut mesh, zp);
                 if ring.last() != Some(&vi) {
                     ring.push(vi);
                 }

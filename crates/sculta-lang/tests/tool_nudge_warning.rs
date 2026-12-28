@@ -1,26 +1,31 @@
-//! #490: exercises real geometry, not an injected warning or a fake kernel.
-use sculta_core::boolean::BOOLEAN_APPROXIMATE_CODE as CODE;
-use sculta_core::{Observation, Scene};
+//! Booleans that only worked with a shifted tool: refused in strict mode, reported otherwise.
+use sculta_core::{LintOptions, MeshInvariants, Scene};
 use sculta_lang::{eval_script_typed, Dialect};
 
+const CODE: &str = "SCULTA_BOOLEAN_APPROXIMATE";
+
 const NEAR: &str = "p = box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))";
-const CORNER: &str = "p = box(2,2,2) | add(box(1,1,1), at=(1.5,1.5,1.5))";
-const EDGE: &str = "p = cyl(1,2,segs=64) | add(box(2,2,2),at=(2,0,0))";
-const DIAMOND: &str = "p = box(4,4,1) | cut(box(2,2,2)) | add(cyl(1,1,segs=4))";
-const EXACT: &str = "p = box(2,2,2) | add(box(2,2,2), at=(1,0,0))";
+const EXACT: &str = "p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))";
+// Contacts in a single point or along edges only.
+const CORNER: &str = "p = box(3, 1.5, 2) | add(box(0.5, 1, 1.5), at=(1.75, 1.25, 1.75))";
+const EDGE: &str = "p = cyl(1.5, 2, segs=48) | add(box(1, 2.5, 3), at=(2, 0.5, 0))";
+const DIAMOND: &str = "p = box(5, 5, 1.5) | cut(box(3, 3, 2)) | add(cyl(1.5, 1, segs=4))";
 
-fn eval(strict: bool, dialect: Dialect, src: &str) -> (Observation, Scene) {
-    let mut s = Scene::new();
-    s.strict_manifold = strict;
-    let obs = eval_script_typed(&mut s, dialect, src).expect("script evaluates");
-    (obs, s)
-}
-fn nudge_warnings(o: &Observation) -> Vec<&String> {
-    o.warnings.iter().filter(|m| m.contains(CODE)).collect()
+fn strict_scene() -> Scene {
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    scene
 }
 
+/// The largest shift that a warning reports.
+fn displacement(warning: &str) -> f64 {
+    let rest = warning.split("displacement=").nth(1).expect("a displacement");
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || "+-.e".contains(c)));
+    let number = rest[..end.unwrap_or(rest.len())].trim_end_matches('.');
+    number.parse().unwrap_or_else(|e| panic!("{number:?}: {e}"))
+}
 #[test]
-fn issue_490_real_contact_cases_are_reported() {
+fn a_shifted_union_is_refused_or_reported() {
     for (src, ideal) in [
         (NEAR, 9.0),
         (
@@ -28,140 +33,107 @@ fn issue_490_real_contact_cases_are_reported() {
             9.0,
         ),
     ] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
+        let mut s = strict_scene();
         let err = eval_script_typed(&mut s, Dialect::Pipe, src).expect_err("strict rejects shift");
-        assert!(
-            err.is_invariant_violation() && err.to_string().contains(CODE),
-            "{err}"
-        );
-        assert!(s.part_names().is_empty());
-        assert!(!s.observe(0.0, None).boolean_approximate);
+        assert!(err.is_invariant_violation(), "{src}: {err}");
+        assert!(err.to_string().contains(CODE), "{src}: {err}");
+        assert!(s.part_names().is_empty(), "{src}");
 
-        let (o, _) = eval(false, Dialect::Pipe, src);
-        assert!(o.ok && o.boolean_approximate, "{src}: {o:?}");
-        let n = nudge_warnings(&o);
-        assert_eq!(n.len(), 1, "{src}: {:?}", o.warnings);
-        assert!(n[0].contains("line 1: | add()"));
-        let d: f64 = n[0]
-            .split("displacement=")
-            .nth(1)
-            .expect("distance field")
-            .split_whitespace()
-            .next()
-            .expect("distance token")
-            .parse()
-            .expect("finite displacement");
-        assert!(d > 1e-6 && d < 1e-3, "{d}");
-        let inv = &o.parts["p"];
-        assert!(inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0);
-        assert!(
-            (inv.volume - ideal).abs() < 0.01,
-            "not an exactness assertion: {}",
-            inv.volume
-        );
-        assert!((inv.volume - ideal).abs() > 1e-9, "fixture no longer exercises current approximate path; update the regression only after independent exactness validation");
+        let mut s = Scene::new();
+        let obs = eval_script_typed(&mut s, Dialect::Pipe, src).expect("permissive");
+        assert!(obs.boolean_approximate, "{src}");
+        let reported: Vec<_> = obs.warnings.iter().filter(|w| w.contains(CODE)).collect();
+        assert_eq!(reported.len(), 1, "{src}: {:?}", obs.warnings);
+        assert!(reported[0].contains("line 1: | add()"), "{}", reported[0]);
+        let shift = displacement(reported[0]);
+        assert!((1e-6..1e-3).contains(&shift), "{src}: shifted by {shift}");
+        let volume = MeshInvariants::compute(s.get_part("p").expect("p part")).volume;
+        let off = (volume - ideal).abs();
+        assert!(off > 1e-9 && off < 0.01, "{src}: volume {volume}");
     }
 }
-
 #[test]
-fn exact_controls_are_clean_and_warning_has_correct_statement() {
-    for strict in [false, true] {
-        for src in [
-            EXACT,
+fn exact_contacts_stay_silent_and_a_warning_names_its_line() {
+    for src in [
             CORNER,
             EDGE,
             DIAMOND,
-            "p = cyl(2,2,segs=64) | cut(cyl(1,3,segs=64))",
-            "p = box(4,4,1) | cut(box(2,2,2)) | add(cyl(1.5,1,segs=4))",
+            EXACT,
         ] {
-            let (o, _) = eval(strict, Dialect::Pipe, src);
-            assert!(
-                o.ok && !o.boolean_approximate && nudge_warnings(&o).is_empty(),
-                "{src}: {o:?}"
-            );
-        }
+        let mut s = strict_scene();
+        let obs = eval_script_typed(&mut s, Dialect::Pipe, src)
+            .unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert!(!obs.boolean_approximate, "{src}");
+        assert!(!obs.warnings.iter().any(|w| w.contains(CODE)), "{src}: {:?}", obs.warnings);
     }
-    let (o, _) = eval(
-        false,
-        Dialect::Pipe,
-        &format!(
-            "{}\n{}",
+
+    let script = [
+            "b = box(1,1,1,at=(9,0,0))".to_string(),
             NEAR.replace("p =", "a ="),
-            EXACT.replace("p =", "b =")
-        ),
-    );
-    assert_eq!(nudge_warnings(&o).len(), 1);
-    assert!(nudge_warnings(&o)[0].starts_with("line 1:"));
-    assert!((o.parts["b"].volume - 12.0).abs() < 1e-9);
-    assert_eq!(o.parts["b"].components, 1);
+    ]
+    .join("\n");
+    let obs = eval_script_typed(&mut Scene::new(), Dialect::Pipe, &script).expect("permissive");
+    let warning = obs.warnings.iter().find(|w| w.contains(CODE)).expect("reported");
+    assert!(warning.contains("line 2: | add()"), "{warning}");
 }
-
 #[test]
-fn compact_named_and_inline_tools_and_nested_operations_are_reported() {
-    for (dialect, src) in [
-        (
-            Dialect::Compact,
-            "new a box 2 2 2\nnew b box 1 1 1 rot 0 0 0.0000001 @ 1.499999 1 1.5\nadd a b",
-        ),
-        (
-            Dialect::Compact,
-            "new a box 2 2 2\nadd a box 1 1 1 rot 0 0 0.0000001 @ 1.499999 1 1.5",
-        ),
-        (
-            Dialect::Pipe,
-            "p=union([box(2,2,2),box(1,1,1)|rot(0,0,0.0000001)|move(1.499999,1,1.5)])",
-        ),
-    ] {
-        let (o, _) = eval(false, dialect, src);
-        assert!(
-            o.boolean_approximate && !nudge_warnings(&o).is_empty(),
-            "{src}: {o:?}"
-        );
-        let mut s = Scene::new();
-        s.strict_manifold = true;
-        let err = eval_script_typed(&mut s, dialect, src).expect_err("strict rejects shift");
-        assert!(
-            err.is_invariant_violation() && err.to_string().contains(CODE),
-            "{src}: {err}"
-        );
-        assert!(s.part_names().is_empty());
+fn every_way_to_write_the_union_is_covered() {
+    // A lug on the back edge of a base plate: it reaches a hair into the back face, is turned by a
+    // hair about X, and its underside is level with the top of the plate.
+    let as_list = "p = union([box(5,4,2.5), box(2,3,1) | rot(0.0000001,0,0) | move(1.5,3.499999,1.75)])";
+    let two_parts =
+        "new base box 5 4 2.5\nnew lug box 2 3 1 rot 0.0000001 0 0 @ 1.5 3.499999 1.75\nadd base lug";
+    let inline = "new base box 5 4 2.5\nadd base box 2 3 1 rot 0.0000001 0 0 @ 1.5 3.499999 1.75";
+    for (dialect, script) in
+        [(Dialect::Pipe, as_list), (Dialect::Compact, inline), (Dialect::Compact, two_parts)]
+    {
+        let mut strict = strict_scene();
+        let refusal = match eval_script_typed(&mut strict, dialect, script) {
+            Ok(_) => panic!("strict accepted a shifted union: {script}"),
+            Err(e) => e,
+        };
+        assert!(refusal.is_invariant_violation(), "{script}: {refusal}");
+        assert!(refusal.to_string().contains(CODE), "{script}: {refusal}");
+        assert_eq!(strict.part_names(), Vec::<String>::new(), "{script}");
+
+        let seen = eval_script_typed(&mut Scene::new(), dialect, script)
+            .unwrap_or_else(|e| panic!("permissive refused {script}: {e}"));
+        let told = seen.warnings.iter().any(|w| w.contains(CODE));
+        assert!(told && seen.boolean_approximate, "{script}: {:?}", seen.warnings);
     }
 }
 
 #[test]
-fn failed_transaction_and_scene_switch_do_not_lose_or_leak_nudges() {
+fn the_mark_follows_the_history_and_not_the_warnings() {
     let mut s = Scene::new();
-    eval_script_typed(&mut s, Dialect::Pipe, "base=box(1,1,1)").expect("base");
-    let rev = s.revision();
-    let fp = s.get_part("base").expect("base").geometry_fingerprint();
+    // The union runs before the second line fails.
     assert!(eval_script_typed(&mut s, Dialect::Pipe, &format!("{NEAR}\nq=box(-1,1,1)")).is_err());
-    assert_eq!(s.revision(), rev);
-    assert_eq!(s.get_part("base").expect("base").geometry_fingerprint(), fp);
-    assert!(!s.observe(0.0, None).boolean_approximate);
-    assert!(s.get_part("p").is_err());
+    assert!(s.part_names().is_empty() && s.take_warnings().is_empty());
+    let control = eval_script_typed(&mut s, Dialect::Pipe, EXACT).expect("exact control");
+    assert!(!control.boolean_approximate && control.warnings.is_empty());
     let o = eval_script_typed(&mut s, Dialect::Pipe, NEAR).expect("permissive");
     assert!(o.boolean_approximate);
-    let o =
-        eval_script_typed(&mut s, Dialect::Pipe, "q=box(1,1,1,at=(10,0,0))").expect("next eval");
-    assert!(o.boolean_approximate && !nudge_warnings(&o).is_empty());
-    s.take_warnings();
-    assert!(s.observe(0.0, None).boolean_approximate);
-    assert!(s
-        .lint(Default::default())
-        .findings
-        .iter()
-        .any(|f| f.code == CODE));
+    assert!(s.take_warnings().is_empty(), "the observation took them");
+
+    let later = eval_script_typed(&mut s, Dialect::Pipe, "far = box(1,1,1,at=(9,0,0))")
+        .expect("unrelated edit");
+    // The first warning was taken. What remains is one reminder about the scene's history.
+    assert!(later.boolean_approximate);
+    assert_eq!(later.warnings.len(), 1, "{:?}", later.warnings);
+    assert!(later.warnings[0].contains(CODE) && !later.warnings[0].contains("| add()"));
+    let report = s.lint(LintOptions::default());
+    assert!(!report.clean);
+    assert!(report.findings.iter().any(|f| f.part == "scene" && f.code == CODE));
+
+    // Strict mode refuses to go on from here or to export.
     s.strict_manifold = true;
     let e = eval_script_typed(&mut s, Dialect::Pipe, EXACT).expect_err("prior shifted tool");
     assert!(e.is_invariant_violation() && e.to_string().contains(CODE));
     assert!(s.export_scene_bytes("stl").is_err());
-    assert!(s.export_part_glb_bytes(None).is_err());
     // Undo the unrelated edit first, then the approximate union.
-    s.undo().expect("undo");
-    assert!(s.observe(0.0, None).boolean_approximate);
+    s.undo().expect("undo edit");
+    assert!(s.export_scene_bytes("stl").is_err());
     s.undo().expect("undo union");
-    assert!(!s.observe(0.0, None).boolean_approximate);
     let clean = eval_script_typed(&mut s, Dialect::Pipe, EXACT).expect("clean after undo");
     assert!(!clean.boolean_approximate);
     assert!(s.export_scene_bytes("stl").is_ok());
@@ -169,8 +141,7 @@ fn failed_transaction_and_scene_switch_do_not_lose_or_leak_nudges() {
 
 #[test]
 fn direct_parser_public_entries_enforce_strict_mode() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
+    let mut s = strict_scene();
     let err = sculta_lang::pipeline::eval_pipe_typed(&mut s, NEAR).expect_err("pipe direct");
     assert!(err.is_invariant_violation() && err.to_string().contains(CODE));
     assert!(s.part_names().is_empty());

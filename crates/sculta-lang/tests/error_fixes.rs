@@ -147,3 +147,40 @@ fn repair_does_not_touch_the_scene_or_working_scripts() {
     assert_eq!(s.get_part("base").unwrap().faces.len(), 6);
     assert_eq!(s.get_scalar("w"), Some(3.0));
 }
+
+#[test]
+fn issue_902_repair_verifies_hints_without_filesystem_imports() {
+    let mut s = scene();
+    assert!(s.allow_fs_import, "fresh Scene allows disk imports by default");
+    let e = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "part = cube(1,2,3)\nother = load(\"example.obj\")",
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("; fix: part = box(1,2,3)") || e.contains("; fix line 1: part = box(1,2,3)"),
+        "expected verified box fix, got: {e}"
+    );
+    assert!(
+        e.contains("next: line 2:") && e.contains("filesystem import disabled"),
+        "expected sandboxed load() diagnostic on line 2, got: {e}"
+    );
+    assert!(s.allow_fs_import, "real scene permissions must remain unchanged");
+    assert!(s.part_names().is_empty(), "real scene must stay clean");
+
+    // Even when a real file exists on disk, speculative hint verification must not read it.
+    let tmp = std::env::temp_dir().join("sculta_issue_902_probe.obj");
+    std::fs::write(&tmp, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let script = format!(
+        "part = cube(1,2,3)\nother = load(\"{}\")",
+        tmp.display().to_string().replace('\\', "/")
+    );
+    let e2 = eval_script(&mut s, Dialect::Pipe, &script).unwrap_err();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        e2.contains("filesystem import disabled"),
+        "scratch verification must not read existing local files: {e2}"
+    );
+    assert!(s.allow_fs_import);
+}

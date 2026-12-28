@@ -20,11 +20,13 @@ fn fill_warnings(w: &[String]) -> usize {
 }
 
 #[test]
-fn ring_profiles_from_the_issue_warn() {
+fn open_profiles_away_from_the_axis_warn() {
     for prof in [
-        "[(5,0),(10,0),(10,5),(5,5)]",
-        "[(5,5),(10,5),(10,0),(5,0)]",
-        "[(20,0),(25,0),(25,9),(11,9)]",
+        // A rectangle, the same the other way round, and a profile with sloped sides
+        // whose ends are its lowest and highest points.
+        "[(6,1),(9,1),(9,5),(6,5)]",
+        "[(6,5),(9,5),(9,1),(6,1)]",
+        "[(7,0),(12,1),(11,4),(6,6)]",
     ] {
         let (_, w) = eval(&format!("units(\"mm\")\nr = revolve({prof}, segs=128)"));
         assert_eq!(fill_warnings(&w), 1, "{prof}: {w:?}");
@@ -34,11 +36,11 @@ fn ring_profiles_from_the_issue_warn() {
 
 #[test]
 fn closing_the_profile_on_its_first_point_gives_the_ring() {
-    let (s, w) = eval("units(\"mm\")\nr = revolve([(5,0),(10,0),(10,5),(5,5),(5,0)], segs=128)");
+    let (s, w) = eval("units(\"mm\")\nr = revolve([(6,1),(9,1),(9,5),(6,5),(6,1)], segs=128)");
     assert_eq!(fill_warnings(&w), 0, "{w:?}");
     let inv = MeshInvariants::compute(s.get_part("r").unwrap());
-    // 128-gon annulus, r 5..10, h 5 (the value given in #535).
-    let want = 0.5 * 128.0 * (2.0 * std::f64::consts::PI / 128.0).sin() * (100.0 - 25.0) * 5.0;
+    // 128-gon annulus, r 6..9, h 4: (n/2) sin(2 pi / n) (r2^2 - r1^2) h.
+    let want = 0.5 * 128.0 * (2.0 * std::f64::consts::PI / 128.0).sin() * (81.0 - 36.0) * 4.0;
     assert!(inv.watertight && inv.genus == 1, "{inv:?}");
     assert!(
         (inv.volume - want).abs() < 1e-6 * want,

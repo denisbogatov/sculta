@@ -54,9 +54,28 @@ pub(crate) fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     }
 }
 
-pub(crate) fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
-    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
-    (bits(v.x), bits(v.y), bits(v.z))
+/// Hands out mesh vertices by position: a position seen before gets its existing vertex, a new one is
+/// appended to the mesh.
+///
+/// Coordinates match only when they are bit-identical, except that `-0.0` and `0.0` are the same.
+#[derive(Default)]
+pub(crate) struct PositionWelder {
+    known: HashMap<[u64; 3], usize>,
+}
+
+impl PositionWelder {
+    /// Index in `mesh` of the vertex at `position`. Use one welder per mesh.
+    pub(crate) fn vertex(&mut self, mesh: &mut PolyMesh, position: Vec3) -> usize {
+        const NEGATIVE_ZERO: u64 = 1 << 63;
+        let key = [position.x, position.y, position.z].map(|c| match c.to_bits() {
+            NEGATIVE_ZERO => 0,
+            bits => bits,
+        });
+        *self
+            .known
+            .entry(key)
+            .or_insert_with(|| mesh.add_vert(position))
+    }
 }
 
 pub(crate) fn push_unique_name(base: &str, used: &mut HashSet<String>) -> String {
@@ -278,25 +297,9 @@ pub fn read_obj_parts_with_opts(
     let mut current_faces: Vec<SmallVec<[usize; 4]>> = Vec::new();
     let mut total_faces = 0usize;
 
-    let mut lines = crate::import::obj_lines(text);
-    let mut continued = String::new();
-    while let Some(line) = lines.next() {
-        let mut l = obj_line_strip_comment(line);
-        continued.clear();
-        while let Some(prefix) = l.strip_suffix('\\') {
-            continued.push_str(prefix);
-            continued.push(' ');
-            l = obj_line_strip_comment(
-                lines
-                    .next()
-                    .ok_or_else(|| "OBJ unfinished line continuation".to_string())?,
-            );
-        }
-        if !continued.is_empty() {
-            continued.push_str(l);
-            l = &continued;
-        }
-        let mut tokens = l.split_whitespace();
+    for record in crate::import::obj_records(text, obj_line_strip_comment) {
+        let record = record?;
+        let mut tokens = record.split_whitespace();
         let Some(tag) = tokens.next() else {
             continue;
         };
@@ -408,14 +411,12 @@ pub fn read_obj_parts_with_opts(
     let imported_tag = [crate::mesh::Tag::from("imported")];
     for (raw_name, faces) in parts_raw {
         let mut mesh = PolyMesh::new();
-        let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let mut welder = PositionWelder::default();
         for ring in faces {
             let mut mapped: SmallVec<[usize; 4]> = SmallVec::new();
             for raw_vi in ring {
                 let p = raw_verts[raw_vi];
-                let vi = *weld
-                    .entry(exact_position_key(p))
-                    .or_insert_with(|| mesh.add_vert(p));
+                let vi = welder.vertex(&mut mesh, p);
                 if mapped.last() != Some(&vi) {
                     mapped.push(vi);
                 }
@@ -1016,7 +1017,7 @@ fn parse_3mf_model_xml(xml: &str) -> Result<ThreeMfModel, String> {
 struct ThreeMfEmitter<'a> {
     models: &'a HashMap<String, ThreeMfModel>,
     out: PolyMesh,
-    weld: HashMap<(u64, u64, u64), usize>,
+    welder: PositionWelder,
     mat_slots: HashMap<(String, u32, usize), u16>,
     face_count: usize,
     imported_tag: [crate::mesh::Tag; 1],
@@ -1027,7 +1028,7 @@ impl<'a> ThreeMfEmitter<'a> {
         Self {
             models,
             out: PolyMesh::new(),
-            weld: HashMap::new(),
+            welder: PositionWelder::default(),
             mat_slots: HashMap::new(),
             face_count: 0,
             imported_tag: [crate::mesh::Tag::from("imported")],
@@ -1087,11 +1088,7 @@ impl<'a> ThreeMfEmitter<'a> {
         let mut local_v: Vec<usize> = Vec::with_capacity(obj.verts.len());
         for &v in &obj.verts {
             let wp = xf.apply(v);
-            let vi = *self
-                .weld
-                .entry(exact_position_key(wp))
-                .or_insert_with(|| self.out.add_vert(wp));
-            local_v.push(vi);
+            local_v.push(self.welder.vertex(&mut self.out, wp));
         }
         for tri in &obj.tris {
             if self.face_count >= MAX_IMPORT_FACES {
@@ -1796,16 +1793,14 @@ pub fn read_ply_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     }
 
     let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut welder = PositionWelder::default();
     let imported_tag = [crate::mesh::Tag::from("imported")];
     for (ring, fcol) in raw_faces {
         let mut mapped: SmallVec<[usize; 4]> = SmallVec::new();
         let mut corner_cols: Vec<[f32; 4]> = Vec::new();
         for raw_vi in ring {
             let p = raw_verts[raw_vi];
-            let vi = *weld
-                .entry(exact_position_key(p))
-                .or_insert_with(|| mesh.add_vert(p));
+            let vi = welder.vertex(&mut mesh, p);
             if mapped.last() != Some(&vi) {
                 mapped.push(vi);
                 if has_vert_colors {
@@ -2121,7 +2116,7 @@ pub fn read_off_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     }
 
     let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut welder = PositionWelder::default();
     let imported_tag = [crate::mesh::Tag::from("imported")];
     for _ in 0..num_faces {
         let line = lines.next().ok_or("truncated OFF face list")?;
@@ -2148,9 +2143,7 @@ pub fn read_off_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 return Err("OFF face vertex index out of bounds".into());
             }
             let p = raw_verts[raw_vi];
-            let vi = *weld
-                .entry(exact_position_key(p))
-                .or_insert_with(|| mesh.add_vert(p));
+            let vi = welder.vertex(&mut mesh, p);
             if mapped.last() != Some(&vi) {
                 mapped.push(vi);
                 if has_colors {

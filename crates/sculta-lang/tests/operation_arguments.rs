@@ -1,126 +1,145 @@
+//! Operation arguments that the kernel refuses, and the nearby values that it accepts.
 use sculta_core::ops::{bevel_edges, decimate_mesh};
 use sculta_core::primitives::make_box;
 use sculta_core::{EdgeSelector, Scene};
 use sculta_lang::{eval_script, Dialect};
 
 #[test]
-fn invalid_mesh_arguments_report_the_parameter() {
-    for (op, needle) in [
-        ("bevel(all, -0.1)", "bevel: width"),
-        ("bevel(all, width=0)", "bevel: width"),
-        ("remesh(-1)", "remesh: voxel_size"),
-        ("remesh(size=-1)", "remesh: voxel_size"),
-        ("decimate(2)", "decimate: ratio"),
-        ("lod(ratio=1.001)", "decimate: ratio"),
-    ] {
-        let script = format!("p = box(1,1,1) | {op}");
-        let err = eval_script(&mut Scene::new(), Dialect::Pipe, &script).unwrap_err();
-        assert!(err.contains(needle), "{op}: {err}");
+fn out_of_range_sizes_are_errors_and_the_limits_are_not() {
+    /// What has to come of a step on a block.
+    enum Outcome {
+        Refused(&'static str),
+        /// A sound part with a number of faces in this range.
+        Faces(std::ops::RangeInclusive<usize>),
     }
-}
-
-#[test]
-fn mesh_arguments_allow_auto_sizing_and_valid_decimation_targets() {
-    for op in [
-        "remesh(0)",
-        "decimate(1)",
-        "decimate(0.01)",
-        "decimate(faces=6)",
+    use Outcome::{Faces, Refused};
+    for (step, outcome) in [
+        ("lod(ratio=3)", Refused("decimate: ratio")),
+        ("decimate(1.25)", Refused("decimate: ratio")),
+        ("remesh(size=-0.2)", Refused("remesh: voxel_size")),
+        ("remesh(-4)", Refused("remesh: voxel_size")),
+        ("bevel(vertical, width=0.0)", Refused("bevel: width")),
+        ("bevel(all, -0.02)", Refused("bevel: width")),
+        // The largest ratio keeps all, a tiny one or a target cannot open the block, and a voxel
+        // size of 0 stands for one that fits the part.
+        ("decimate(1.0)", Faces(6..=12)),
+        ("decimate(0.02)", Faces(4..=12)),
+        ("decimate(faces=8)", Faces(4..=12)),
+        ("remesh(0)", Faces(100..=usize::MAX)),
     ] {
-        let script = format!("p = box(1,1,1) | {op}");
         let mut scene = Scene::new();
-        scene.strict_manifold = true;
-        let obs = eval_script(&mut scene, Dialect::Pipe, &script).unwrap();
-        assert!(obs.ok, "{op}: {}", obs.text);
+        // What is refused is refused in a permissive scene too, and the rest is good enough for a
+        // strict one.
+        scene.strict_manifold = matches!(outcome, Faces(_));
+        let script = format!("block = box(2, 1.5, 1) | {step}");
+        match (eval_script(&mut scene, Dialect::Pipe, &script), outcome) {
+            (Err(why), Refused(reason)) => assert!(why.contains(reason), "{step}: {why}"),
+            (Ok(report), Faces(range)) => {
+                let faces = scene.get_part("block").expect("block").faces.len();
+                assert!(report.ok && range.contains(&faces), "{step}: {faces} faces, {}", report.text);
+            }
+            (Ok(report), Refused(_)) => panic!("{step} was accepted: {}", report.text),
+            (Err(why), Faces(_)) => panic!("{step} was refused: {why}"),
+        }
     }
 }
 
 #[test]
-fn bevel_and_decimate_reject_non_finite_arguments_at_the_core_boundary() {
-    let mesh = make_box(1.0, 1.0, 1.0, 1);
-    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-        assert!(bevel_edges(&mesh, &EdgeSelector::All, value, 1, 2).is_err());
-        assert!(decimate_mesh(&mesh, value, None, 2).is_err());
+fn non_finite_sizes_fail_in_the_kernel_itself() {
+    let slab = make_box(3.0, 2.0, 0.5, 1);
+    let bevel = |width: f64| bevel_edges(&slab, &EdgeSelector::All, width, 1, 2).map(drop);
+    let decimate = |ratio: f64| decimate_mesh(&slab, ratio, None, 2).map(drop);
+    type Operation<'a> = &'a dyn Fn(f64) -> Result<(), String>;
+    for (name, operation) in [("bevel", &bevel as Operation), ("decimate", &decimate)] {
+        assert_eq!(operation(0.1), Ok(()), "{name} with a size that is fine");
+        let accepted: Vec<f64> =
+            [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().filter(|&size| operation(size).is_ok()).collect();
+        assert!(accepted.is_empty(), "{name} took {accepted:?}");
+    }
+}
+
+/// Warnings of a permissive run of `script`.
+fn warnings_of(script: &str) -> Vec<String> {
+    eval_script(&mut Scene::new(), Dialect::Pipe, script)
+        .unwrap_or_else(|e| panic!("{script}: {e}"))
+        .warnings
+}
+
+#[test]
+fn a_named_list_of_meshes_is_reported_as_not_exported() {
+    let list = "rods = [cyl(0.2, 1, at=(k, 0, 0)) for k in range(3)]";
+    let warnings = warnings_of(list);
+    let hit = warnings
+        .iter()
+        .find(|w| w.contains("'rods' holds a list of meshes"))
+        .unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(hit.contains("rods = union([...])"), "{hit}");
+    assert!(!hit.contains("earlier"), "{hit}");
+
+    let warnings = warnings_of(&format!("rods = box(1, 1, 1)\n{list}"));
+    let hit = warnings
+        .iter()
+        .find(|w| w.contains("'rods' holds a list of meshes"))
+        .unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(hit.contains("earlier") && hit.contains("export"), "{hit}");
+
+    for quiet in [
+        "_rods = [cyl(0.2, 1, at=(k, 0, 0)) for k in range(3)]\nrack = box(4, 1, 0.3) | add(_rods)",
+        "gaps = [0.5 * k for k in range(4)]\npost = box(1, 1, sum(gaps))",
+        "steps = [box(1, 1, 0.2 + 0.2 * k, at=(0.8 * k, 0, 0)) for k in range(3)] | flat()",
+    ] {
+        let warnings = warnings_of(quiet);
+        assert!(!warnings.iter().any(|w| w.contains("list of meshes")), "{quiet}: {warnings:?}");
     }
 }
 
 #[test]
-fn issue_774_777_named_mesh_list_warns_and_notes_shadowed_part() {
-    let mut scene = Scene::new();
-    let obs = eval_script(
-        &mut scene,
-        Dialect::Pipe,
-        "posts = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(3)]",
-    )
-    .unwrap();
-    let w = obs.warnings.join(" | ");
-    assert!(
-        w.contains("'posts' holds a list of meshes") && w.contains("posts = union([...])"),
-        "{w}"
+fn colours_and_material_values_out_of_range_say_what_was_used() {
+    let warnings = warnings_of(
+        r#"
+lamp = box(1, 1, 1) | mat("hot", color=(255, 128, 0), metallic=3, roughness=-1, alpha=2, emissive=(5, 0, 0), transmission=2, ior=5, emissive_strength=-1)
+sign = box(1, 1, 1, at=(3, 0, 0)) | color(255, 0, 0)
+wall = box(1, 1, 1, at=(6, 0, 0)) | vcolor(color=(255, 128, 0))
+"#,
     );
-    assert!(!w.contains("earlier part"), "{w}");
-
-    // Shadowing an existing scene part notes that the old part remains exported.
-    let mut scene = Scene::new();
-    let obs = eval_script(
-        &mut scene,
-        Dialect::Pipe,
-        "posts = box(4, 5, 6, at=(30, 0, 0))\nposts = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(3)]",
-    )
-    .unwrap();
-    let w = obs.warnings.join(" | ");
-    assert!(
-        w.contains("the earlier part 'posts' is still in the scene and will be exported"),
-        "{w}"
-    );
-
-    // Underscore helper lists, numeric lists, and piped mesh lists stay silent.
-    let mut scene = Scene::new();
-    let obs = eval_script(
-        &mut scene,
-        Dialect::Pipe,
-        "_posts = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(3)]\nxs = [1, 2]\nmerged = [box(1, 1, 1), box(1, 1, 1, at=(2, 0, 0))] | flat()\nplate = box(5, 1, 0.2) | add(_posts)",
-    )
-    .unwrap();
-    assert!(obs.warnings.is_empty(), "{:?}", obs.warnings);
-}
-
-#[test]
-fn issue_776_out_of_range_material_and_color_values_warn() {
-    let mut scene = Scene::new();
-    let obs = eval_script(
-        &mut scene,
-        Dialect::Pipe,
-        r#"a = box(1, 1, 1) | mat("orange", color=(255, 128, 0), metallic=3, roughness=-1, alpha=2, emissive=(5, 0, 0), transmission=2, ior=5, emissive_strength=-1)
-b = box(1, 1, 1, at=(3, 0, 0)) | color(255, 0, 0)
-c = box(1, 1, 1, at=(6, 0, 0)) | vcolor(color=(255, 128, 0))"#,
-    )
-    .unwrap();
-    let w = obs.warnings.join(" | ");
-    for needle in [
+    let has = |context: &str, change: &str| {
+        warnings.iter().any(|w| w.contains(context) && w.contains(change))
+    };
+    for change in [
         "color=(255, 128, 0) clamped to (1, 1, 0)",
-        "divide 0-255 values by 255",
         "metallic=3 clamped to 1",
         "roughness=-1 clamped to 0",
         "alpha=2 clamped to 1",
         "emissive=(5, 0, 0) clamped to (1, 0, 0)",
-        "emissive_strength=-1 clamped to 0",
         "transmission=2 clamped to 1",
         "ior=5 clamped to 3",
-        "color(): color=(255, 0, 0) clamped to (1, 0, 0)",
-        "vcolor(): color=(255, 128, 0) clamped to (1, 1, 0)",
+        "emissive_strength=-1 clamped to 0",
     ] {
-        assert!(w.contains(needle), "missing {needle:?} in {w}");
+        assert!(has("mat()", change), "{change}: {warnings:?}");
     }
+    assert!(has("| color()", "color=(255, 0, 0) clamped to (1, 0, 0)"), "{warnings:?}");
+    assert!(has("vcolor()", "color=(255, 128, 0) clamped to (1, 1, 0)"), "{warnings:?}");
 
-    let mut scene = Scene::new();
-    let obs = eval_script(
-        &mut scene,
-        Dialect::Pipe,
-        r#"a = box(1, 1, 1) | mat("o", color=(1, 0.5, 0), metallic=1, roughness=0, ior=1.5, emissive_strength=2)"#,
-    )
-    .unwrap();
-    assert!(obs.warnings.is_empty(), "{:?}", obs.warnings);
+    // Name, colour, metallic, roughness and alpha can also be given by position.
+    let warnings = warnings_of(r#"lamp = box(1, 1, 1) | mat("hot", (2, 0, 0), 4, -3, 7)"#);
+    for change in [
+        "color=(2, 0, 0) clamped to (1, 0, 0)",
+        "metallic=4 clamped to 1",
+        "roughness=-3 clamped to 0",
+        "alpha=7 clamped to 1",
+    ] {
+        assert!(warnings.iter().any(|w| w.contains(change)), "{change}: {warnings:?}");
+    }
+    // The advice for colours on a 0-255 scale. None of the values given here is 255.
+    assert!(warnings.iter().any(|w| w.contains("color=") && w.contains("255")), "{warnings:?}");
+
+    for quiet in [
+        r#"lamp = box(1, 1, 1) | mat("ok", color=(0, 1, 0.5), metallic=1, roughness=0, alpha=1, emissive=(1, 0, 0), transmission=0, ior=3, emissive_strength=2)"#,
+        r#"lamp = box(1, 1, 1) | mat("ok", (0, 1, 0.5), 1, 0, 0.5)"#,
+    ] {
+        let warnings = warnings_of(quiet);
+        assert!(warnings.is_empty(), "{quiet}: {warnings:?}");
+    }
 }
 
 #[test]
@@ -143,19 +162,22 @@ fn issue_765_text3d_warns_on_lowercase_and_stays_silent_on_uppercase() {
 fn issue_775_pipe_extrude2d_rejects_invalid_holes() {
     for (script, needle) in [
         (
-            "a = extrude2d([(0,0),(4,0),(4,4),(0,4)], 0, 1, holes=[[(5,5),(6,5),(6,6),(5,6)]])",
+            // A triangle whose square hole lies beyond its slanted side.
+            "p = extrude2d([(0, 0), (6, 0), (1.5, 4)], 0, 0.8, holes=[[(5, 3), (6, 3), (6, 3.5), (5, 3.5)]])",
             "hole 0 must lie strictly inside",
         ),
         (
-            "a = extrude2d([(0,0),(4,0),(4,4),(0,4)], 0, 1, holes=[[(0,1),(1,1),(1,2),(0,2)]])",
+            // A triangular hole with one edge on the bottom side.
+            "p = extrude2d([(0, 0), (6, 0), (1.5, 4)], 0, 0.8, holes=[[(1.5, 0), (3, 0), (2, 1)]])",
             "hole 0 must lie strictly inside",
         ),
         (
-            "a = extrude2d([(0,0),(4,0),(4,4),(0,4)], 0, 1, holes=[[(1,1),(2.5,1),(2.5,2),(1,2)],[(2,1),(3,1),(3,2),(2,2)]])",
+            // Two holes, each inside the triangle, that share the area around (2, 1).
+            "p = extrude2d([(0, 0), (6, 0), (1.5, 4)], 0, 0.8, holes=[[(1.2, 0.6), (2.4, 0.6), (1.8, 1.8)], [(1.8, 0.5), (3.4, 0.5), (3.4, 1.4), (1.8, 1.4)]])",
             "holes 0 and 1 overlap",
         ),
         (
-            "a = [(0,0),(4,0),(4,4),(0,4)] | extrude2d(0, 1, holes=[[(5,5),(6,5),(6,6),(5,6)]])",
+            "p = [(0, 0), (6, 0), (1.5, 4)] | extrude2d(0, 0.8, holes=[[(5, 3), (6, 3), (6, 3.5), (5, 3.5)]])",
             "hole 0 must lie strictly inside",
         ),
     ] {
@@ -170,22 +192,50 @@ fn issue_775_pipe_extrude2d_rejects_invalid_holes() {
 fn issue_832_thin_tilted_sheets_add_cleanly_under_strict() {
     let mut scene = Scene::new();
     scene.strict_manifold = true;
-    let script = r#"
-def tri(p, q, r) = sheet([[p, q], [r, r]], t=0.02)
-a1 = (0, 0, 6)
-a2 = (4, -30, 7)
-c2 = (34, -26, 15)
-c1 = (30, 1, 15)
-c1b = (29, 5, 16)
-n0 = (25, 10, 5)
-c4 = (59, 8, 15)
-roof = add([tri(a1, a2, c2), tri(a1, c2, c1), tri(a1, c1b, n0), tri(n0, c1b, c4)])
-"#;
-    let obs = eval_script(&mut scene, Dialect::Pipe, script).expect("strict folded thin-sheet roof");
-    assert!(!obs.boolean_approximate, "roof should join without perturbation");
+    // A lopsided five-sided tent: triangles between neighbouring rim points and one shared apex.
+    // For some layouts the union needs a shifted tool, which strict mode refuses. Not for this one.
+    const THICKNESS: f64 = 0.004;
+    let apex = [0.45, -0.48, 1.58];
+    let rim: [[f64; 3]; 5] =
+        [[2.31, -0.2, 0.02], [0.39, 2.54, -0.06], [-1.88, 1.67, -0.14], [-2.56, -1.97, -0.27], [0.37, -2.42, 0.23]];
+    // plate(a, b, c) is the hull of the three corners moved by half the thickness to both sides.
+    let mut script = String::from(
+        "def minus(p, q) = (p[0] - q[0], p[1] - q[1], p[2] - q[2])
+def cross(u, v) = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+def along(p, n, s) = (p[0] + n[0] * s, p[1] + n[1] * s, p[2] + n[2] * s)
+def slab(a, b, c, n, s) = hull([along(p, n, s) for p in [a, b, c]] + [along(p, n, -s) for p in [a, b, c]])
+def thick(a, b, c, n, t) = slab(a, b, c, n, t / 2 / sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2))
+",
+    );
+    script.push_str(&format!(
+        "def plate(a, b, c) = thick(a, b, c, cross(minus(b, a), minus(c, a)), {THICKNESS})\n"
+    ));
+    let point = |p: [f64; 3]| format!("({}, {}, {})", p[0], p[1], p[2]);
+    let mut area = 0.0;
+    for i in 0..rim.len() {
+        let (b, c) = (rim[i], rim[(i + 1) % rim.len()]);
+        script.push_str(&format!("_p{i} = plate({}, {}, {})\n", point(apex), point(b), point(c)));
+        let [u, v] = [b, c].map(|p| [p[0] - apex[0], p[1] - apex[1], p[2] - apex[2]]);
+        let cross = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        area += cross.iter().map(|k| k * k).sum::<f64>().sqrt() / 2.0;
+    }
+    script.push_str("tent = _p0 | add([_p1, _p2, _p3, _p4])\n");
+    let obs = eval_script(&mut scene, Dialect::Pipe, &script).expect("strict folded thin-sheet tent");
+    assert!(!obs.boolean_approximate, "tent should join without perturbation");
     assert!(obs.warnings.is_empty(), "unexpected warnings: {:?}", obs.warnings);
-    let roof = scene.get_part("roof").unwrap();
-    let inv = sculta_core::invariants::MeshInvariants::compute(roof);
+    let tent = scene.get_part("tent").unwrap();
+    let inv = sculta_core::invariants::MeshInvariants::compute(tent);
     assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.genus == 0, "{inv:?}");
-    assert!((inv.volume - 25.112).abs() < 0.05, "unexpected vol={}", inv.volume);
+    // Neighbours overlap in a wedge of about (t^2 / 4) tan(fold / 2) along each shared edge, so the
+    // union is a little smaller than the sum of the plates.
+    let plates = area * THICKNESS;
+    assert!(
+        inv.volume < plates && inv.volume > 0.998 * plates,
+        "unexpected vol={} for plates of {plates}",
+        inv.volume
+    );
 }

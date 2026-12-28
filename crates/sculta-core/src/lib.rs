@@ -8,7 +8,7 @@
 //! - Copy-on-write (Arc) transactional snapshots/rollback and automatic topological invariants
 //! - Compact (~100-token) spatial/topological observation & delta channel
 //! - Native binary GLB (glTF 2.0 Y-up), analytic B-Rep STEP AP214, 3MF, OBJ, and binary STL export
-//! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
+//! - A model length unit per scene (default metre) that the 3MF, STEP and GLB exporters honour
 
 pub mod analytic;
 pub mod bevel;
@@ -27,6 +27,7 @@ pub mod edge_split;
 pub mod export;
 pub mod export_opts;
 pub mod face_fit;
+mod fasthash;
 pub mod features;
 pub(crate) mod formats;
 pub mod fs_roots;
@@ -36,6 +37,8 @@ pub mod invariants;
 pub mod math;
 pub mod influence;
 pub mod mesh;
+#[doc(hidden)]
+pub mod op_cache;
 pub mod ops;
 pub mod primitives;
 pub mod packed_placement;
@@ -58,6 +61,7 @@ pub mod sketch2d;
 pub mod packed_decimal;
 pub mod spatial;
 pub mod step_brep;
+pub mod ttf;
 pub mod units;
 pub mod model_paint;
 pub mod uv;
@@ -82,7 +86,9 @@ pub use mesh::{
 pub use ops::{grid_on_faces, FaceGridOptions};
 pub use render::{BlueprintOptions, FitCalloutSpec, PreviewOptions, RenderMode};
 pub use repair::{repair_mesh, RepairOptions, RepairReport};
-pub use scene::{Observation, Scene, SceneError, SectionObservation};
+pub use scene::{
+    Observation, Scene, SceneCamera, SceneError, SceneLight, SceneLightKind, SectionObservation,
+};
 pub use sdf_blend::{smooth_boolean, SmoothBoolOp};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use sketch2d::{

@@ -301,7 +301,7 @@ pub fn extract_uv_features_cached(
     }
     let ext_v = bb_max - bb_min;
     let mut ext = [ext_v.x.abs(), ext_v.y.abs(), ext_v.z.abs()];
-    ext.sort_by(|a, b| a.total_cmp(b));
+    ext.sort_by(f64::total_cmp);
     let ext_max = ext[2].max(1e-9);
     let aspect_mid = (ext[1] / ext_max).clamp(0.0, 1.0);
     let aspect_min = (ext[0] / ext_max).clamp(0.0, 1.0);
@@ -366,7 +366,10 @@ pub fn extract_uv_features_cached(
     let mut turn_sum = 0.0f64;
     let mut smooth_turn_sum = 0.0f64;
 
-    for (&(u, v), inc) in &adj.edge_faces {
+    // The turn sums round differently for each order of the edges, so fix the order.
+    let mut edges: Vec<_> = adj.edge_faces.iter().collect();
+    edges.sort_unstable_by_key(|&(&edge, _)| edge);
+    for (&(u, v), inc) in edges {
         if inc.len() == 2 {
             let (fa, fb) = (inc[0], inc[1]);
             let na = face_n[fa];

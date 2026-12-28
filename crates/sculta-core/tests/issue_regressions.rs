@@ -1,76 +1,62 @@
 //! Kernel invariant tests for multi-shell overlap checks, extreme-ratio CSG,
 //! self-intersection guards, exact inset geometry, text3d glyph validation, and revolve bounds.
-use sculta_core::boolean::{
-    check_overlapping_components, has_overlapping_components, OverlapCheck,
-};
-use sculta_core::invariants::MeshInvariants;
-use sculta_core::math::Vec3;
-use sculta_core::mesh::PolyMesh;
-use sculta_core::Scene;
+use sculta_core::boolean::{check_overlapping_components, has_overlapping_components, OverlapCheck};
+use sculta_core::{math::Vec3, MeshInvariants, PolyMesh, Scene};
 use std::time::Instant;
 
-fn add_tet(m: &mut PolyMesh, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
-    let base = m.verts.len();
-    for p in [a, b, c, d] {
-        m.add_vert(p);
+/// Add the tetrahedron with the base `a`, `b`, `c` to `m`, faces outward whatever the winding given.
+fn add_tet(m: &mut PolyMesh, a: Vec3, b: Vec3, c: Vec3, tip: Vec3) {
+    let [a, b, c, tip] = [a, b, c, tip].map(|corner| m.add_vert(corner));
+    let height = (m.verts[tip] - m.verts[a]).dot((m.verts[b] - m.verts[a]).cross(m.verts[c] - m.verts[a]));
+    // Seen from the tip the base has to run counter-clockwise.
+    let base = if height > 0.0 { [a, b, c] } else { [a, c, b] };
+    for i in 0..3 {
+        m.add_face(vec![base[i], base[(i + 1) % 3], tip], 0, None);
     }
-    // Outward winding when (b-a) x (c-a) points away from d.
-    let flip = (b - a).cross(c - a).dot(d - a) > 0.0;
-    let tris = [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]];
-    for t in tris {
-        let (i, j, k) = if flip {
-            (t[0], t[2], t[1])
-        } else {
-            (t[0], t[1], t[2])
-        };
-        m.add_face(vec![base + i, base + j, base + k], 0, None);
-    }
+    m.add_face(base.into_iter().rev().collect::<Vec<_>>(), 0, None);
 }
 
 /// N long thin parallel tetrahedra along (1,1,0): no two intersect, though every pair of
 /// axis-aligned shell bounding boxes overlaps.
 fn sliver_mesh(n: usize) -> PolyMesh {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let (along, across) = (Vec3::new(half, half, 0.0), Vec3::new(half, -half, 0.0));
+    let spacing = 5.0 / n as f64;
+    let width = (spacing / 4.0).min(0.001);
     let mut m = PolyMesh::new();
-    let l = 10.0;
-    let w = (0.25 * l * 0.5 / n as f64).min(0.001);
-    for k in 0..n {
-        let c = k as f64 * (l * 0.5 / n as f64);
+    for i in 0..n {
+        let start = Vec3::new(i as f64 * spacing, 0.0, 0.0);
         add_tet(
             &mut m,
-            Vec3::new(c, 0.0, 0.0),
-            Vec3::new(c + w, 0.0, 0.0),
-            Vec3::new(c + l, l, 0.0),
-            Vec3::new(c, 0.0, w),
+            start,
+            start + across * width,
+            start + Vec3::Z * width,
+            start + along * 10.0,
         );
     }
     m
 }
 
-/// Thousands of small loose shells, as in an import made of many separate pieces: a jittered grid of tets.
+/// N tetrahedra 0.5 to 0.6 in size, one in each cell of a unit grid, at jittered positions.
 fn loose_shell_mesh(n: usize) -> PolyMesh {
-    let mut m = PolyMesh::new();
-    let side = (n as f64).cbrt().ceil() as usize;
-    let mut s: u64 = 0x9E3779B97F4A7C15;
-    let mut rnd = move || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        (s >> 11) as f64 / (1u64 << 53) as f64
+    let side = (1..).find(|s: &usize| s.pow(3) >= n).expect("some cube holds n cells");
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
     };
-    for k in 0..n {
-        let (i, j, l) = (k % side, (k / side) % side, k / (side * side));
+    let mut m = PolyMesh::new();
+    for cell in 0..n {
+        let (i, j, l) = (cell % side, cell / side % side, cell / (side * side));
         let o = Vec3::new(
             i as f64 + rnd() * 0.2,
             j as f64 + rnd() * 0.2,
             l as f64 + rnd() * 0.2,
         );
-        add_tet(
-            &mut m,
-            o,
-            o + Vec3::new(0.5, 0.05, 0.0),
-            o + Vec3::new(0.1, 0.5, 0.05),
-            o + Vec3::new(0.2, 0.2, 0.6),
-        );
+        let size = 0.5 + 0.1 * rnd();
+        add_tet(&mut m, o, o + Vec3::X * size, o + Vec3::Y * size, o + Vec3::Z * size);
     }
     m
 }
@@ -79,15 +65,14 @@ fn loose_shell_mesh(n: usize) -> PolyMesh {
 fn overlap_check_is_near_linear_on_thousands_of_shells() {
     // Parallel diagonal slivers (overlapping AABBs) and jittered loose shells must both clear rapidly.
     let slivers = sliver_mesh(8000);
-    let t0 = Instant::now();
-    let r = check_overlapping_components(&slivers);
-    let dt_sliver = t0.elapsed().as_secs_f64();
-    assert_eq!(r, OverlapCheck::Clear, "parallel slivers do not overlap");
-
     let loose = loose_shell_mesh(6000);
-    let t1 = Instant::now();
+    let t0 = Instant::now();
+    let r1 = check_overlapping_components(&slivers);
+    let dt_sliver = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
     let r2 = check_overlapping_components(&loose);
-    let dt_loose = t1.elapsed().as_secs_f64();
+    let dt_loose = t0.elapsed().as_secs_f64();
+    assert_eq!(r1, OverlapCheck::Clear, "parallel slivers do not overlap");
     assert_eq!(
         r2,
         OverlapCheck::Clear,
@@ -115,9 +100,9 @@ fn strict_eval_path_on_slivers_is_fast_and_ok() {
     let inv = s
         .set_part("m", sliver_mesh(4000))
         .expect("valid disjoint slivers pass strict");
+    assert_eq!(inv.components, 4000);
     let obs = s.observe(0.0, None);
     let dt = t0.elapsed().as_secs_f64();
-    assert_eq!(inv.components, 4000);
     assert!(
         obs.warnings.iter().all(|w| !w.contains("overlap")),
         "{:?}",
@@ -132,22 +117,23 @@ fn strict_eval_path_on_slivers_is_fast_and_ok() {
 
 #[test]
 fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
-    // Crossing shells among thousands of clean ones.
+    // One extra shell in the cell already occupied by the first loose shell.
     let mut m = loose_shell_mesh(3000);
-    let o = Vec3::new(0.05, 0.05, 0.05);
+    assert!(!has_overlapping_components(&m));
+    let o = Vec3::splat(0.05);
     add_tet(
         &mut m,
         o,
-        o + Vec3::new(0.5, 0.05, 0.0),
-        o + Vec3::new(0.1, 0.5, 0.05),
-        o + Vec3::new(0.2, 0.2, 0.6),
+        o + Vec3::X * 0.55,
+        o + Vec3::Y * 0.55,
+        o + Vec3::Z * 0.55,
     );
     assert!(
         has_overlapping_components(&m),
         "a shell crossing another must be reported"
     );
 
-    // A small solid fully inside a large one (no triangle crossings at all).
+    // A small solid entirely inside a big one: no surfaces cross.
     let mut big = PolyMesh::new();
     add_tet(
         &mut big,
@@ -169,7 +155,7 @@ fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
         "contained solid must be reported"
     );
 
-    // Same two shells far apart: clear.
+    // The same two solids side by side.
     let mut apart = PolyMesh::new();
     add_tet(
         &mut apart,
@@ -187,7 +173,7 @@ fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
     );
     assert_eq!(check_overlapping_components(&apart), OverlapCheck::Clear);
 
-    // Slivers with one crossing sliver: the dominant-frame retry must still see it.
+    // One shell cutting across thousands of slivers.
     let mut sl = sliver_mesh(8000);
     add_tet(
         &mut sl,
@@ -224,7 +210,7 @@ fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
         "coplanar overlapping faces must be reported"
     );
 
-    // A valid closed shell (negative-volume inner cavity) stays clear.
+    // A cavity is a shell inside a shell, but not an overlap.
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
@@ -237,64 +223,68 @@ fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
         OverlapCheck::Clear
     );
 }
-
-// ---------------------------------------------------------------------------------------------
 // Extreme part-to-cutter size ratios in boolean difference
-// ---------------------------------------------------------------------------------------------
-
 #[test]
-fn cut_resolves_small_cutter_in_large_part() {
+fn a_unit_drill_goes_through_a_block_of_any_size() {
     use sculta_core::boolean::BoolOp;
-    // 32-gon prism area for r = 1.
-    let ngon_area = 0.5 * 32.0 * (2.0 * std::f64::consts::PI / 32.0).sin();
-    for size in [1.0e3, 1.0e4, 1.0e5, 1.0e6] {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
-        s.add_box("p", size, size, size, Vec3::ZERO).unwrap();
-        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z')
-            .unwrap();
-        let inv = s
-            .boolean_parts("p", "c", BoolOp::Difference, false)
-            .unwrap_or_else(|e| panic!("cut at ratio {size:e} must succeed: {e}"));
-        assert_eq!(inv.genus, 1, "through hole must exist at ratio {size:e}");
-        let removed = size * size * size - inv.volume;
-        let expect = ngon_area * size;
-        assert!(
-            (removed - expect).abs() <= expect * 1e-3 + size * size * size * 1e-12,
-            "ratio {size:e}: removed {removed} expected {expect}"
-        );
-        assert_eq!(inv.degenerate_faces, 0, "no slivers at ratio {size:e}");
+    // A regular 12-gon of radius 1 has an area of exactly 3.
+    const DRILL_AREA: f64 = 3.0;
+    let mut size = 1e3;
+    while size < 2e6 {
+        let at = Vec3::new(0.25 * size, -0.125 * size, 0.0);
+        let mut shop = Scene::new();
+        shop.strict_manifold = true;
+        shop.add_box("block", size, size, size, Vec3::ZERO).expect("block");
+        shop.add_cyl("drill", 1.0, 1.5 * size, 12, at, 'z').expect("drill");
+        let drilled = shop.boolean_parts("block", "drill", BoolOp::Difference, false);
+        let drilled = drilled.unwrap_or_else(|e| panic!("size {size:e}: {e}"));
+        assert_eq!((drilled.genus, drilled.degenerate_faces), (1, 0), "size {size:e}");
+
+        // The rims of the hole are the drill's own two outlines, one on each side of the block.
+        let block = shop.get_part("block").expect("block");
+        let mut rims = [0, 0];
+        for v in &block.verts {
+            if (v.x - at.x).hypot(v.y - at.y) < 2.0 {
+                assert!(((v.x - at.x).hypot(v.y - at.y) - 1.0).abs() < 1e-3, "size {size:e}: {v:?}");
+                assert!((v.z.abs() - 0.5 * size).abs() < 1e-12 * size, "size {size:e}: {v:?}");
+                rims[usize::from(v.z > 0.0)] += 1;
+            }
+        }
+        assert_eq!(rims, [12, 12], "size {size:e}");
+        let (whole, chips) = (size.powi(3), DRILL_AREA * size);
+        let error = whole - chips - drilled.volume;
+        assert!(error.abs() <= 1e-3 * chips + 1e-12 * whole, "size {size:e}: {error:e} of {chips:e}");
+        size *= 10.0;
     }
 }
 
 #[test]
 fn millimetre_plate_small_hole_is_clean() {
     use sculta_core::boolean::{has_self_intersections, BoolOp};
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.add_box("p", 500.0, 300.0, 4.0, Vec3::ZERO).unwrap();
-    s.add_cyl("c", 0.5, 10.0, 32, Vec3::ZERO, 'z').unwrap();
-    let inv = s
-        .boolean_parts("p", "c", BoolOp::Difference, false)
-        .unwrap();
-    assert_eq!(inv.genus, 1);
-    assert_eq!(
-        inv.degenerate_faces, 0,
-        "plate hole must not leave micro-sliver faces"
-    );
-    assert!(!has_self_intersections(s.get_part("p").unwrap()));
+    // A sheet of 420 x 260 x 3 with a hole of radius 0.4, away from the middle.
+    let (area, thickness, radius, sides) = (420.0 * 260.0, 3.0, 0.4, 24);
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    scene.add_box("sheet", 420.0, 260.0, thickness, Vec3::ZERO).expect("sheet");
+    let at = Vec3::new(-61.0, 37.0, 0.0);
+    scene.add_cyl("drill", radius, 8.0, sides, at, 'z').expect("drill");
+    let drilled = scene
+        .boolean_parts("sheet", "drill", BoolOp::Difference, false)
+        .expect("drill the sheet");
+    assert_eq!((drilled.genus, drilled.degenerate_faces), (1, 0), "one hole and no slivers");
+    let hole = 0.5 * sides as f64 * radius * radius * (std::f64::consts::TAU / sides as f64).sin();
+    let expected = (area - hole) * thickness;
+    assert!((drilled.volume - expected).abs() < 1e-6, "volume {}, not {expected}", drilled.volume);
+    assert!(!has_self_intersections(scene.get_part("sheet").expect("sheet")));
 }
 
 #[test]
 fn unresolvable_ratio_fails_loudly_never_silently() {
     use sculta_core::boolean::BoolOp;
-    // Far past f64-resolvable ratios the cut must either work or say why: never return the box.
-    for size in [1.0e9, 1.0e12, 1.0e15] {
+    // The hole may be beyond what doubles can resolve; an untouched part must then be an error.
+    for size in [1e9, 1e12, 1e15] {
         let mut s = Scene::new();
         s.add_box("p", size, size, size, Vec3::ZERO).unwrap();
-        // The tool is a needle a billion times longer than wide, which strict mode refuses as a
-        // part of its own (negligible volume). The cut is what is under test, so strict goes on
-        // once the tool exists.
         s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z')
             .unwrap();
         s.strict_manifold = true;
@@ -313,112 +303,129 @@ fn unresolvable_ratio_fails_loudly_never_silently() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------------------------
 // Single-shell self-intersection guards (deformed meshes, negative extrude, tube paths, empty CSG)
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn strict_rejects_single_shell_self_intersection() {
-    use sculta_core::boolean::has_self_intersections;
-    // One closed, consistently wound shell whose corner is dragged through the opposite faces.
-    let mut m = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 1);
-    let corner = m
-        .verts
-        .iter()
-        .position(|v| v.x > 0.0 && v.y > 0.0 && v.z > 0.0)
-        .unwrap();
-    m.verts[corner] = Vec3::new(-3.0, -3.0, -0.2);
-    let inv = MeshInvariants::compute(&m);
-    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.components == 1);
-    assert!(has_self_intersections(&m));
+    use sculta_core::boolean::{check_overlapping_components, has_self_intersections};
+    // Drag the lower left front corner of a block out through its right wall. The surface stays
+    // closed and in one piece, and passes through itself.
+    let mut twisted = sculta_core::primitives::make_box(4.0, 2.0, 3.0, 1);
+    for v in &mut twisted.verts {
+        if v.x < 0.0 && v.y < 0.0 && v.z < 0.0 {
+            *v = Vec3::new(5.0, 0.3, 0.4);
+        }
+    }
+    let shape = MeshInvariants::compute(&twisted);
+    assert_eq!((shape.components, shape.non_manifold_edges, shape.watertight), (1, 0, true));
+    // The check between shells has nothing to compare; the one within a shell finds it.
+    assert!(has_self_intersections(&twisted));
+    assert_eq!(check_overlapping_components(&twisted), OverlapCheck::Clear);
 
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    let err = s
-        .set_part("p", m.clone())
-        .expect_err("strict must reject a self-intersecting shell")
-        .to_string();
-    assert!(err.contains("self-intersecting"), "{err}");
+    let store = |strict: bool| {
+        let mut scene = Scene::new();
+        scene.strict_manifold = strict;
+        let stored = scene.set_part("twisted", twisted.clone()).map(drop);
+        (scene, stored)
+    };
+    let (_, refused) = store(true);
+    let reason = refused.expect_err("a strict scene takes no such part").to_string();
+    assert!(reason.contains("self-intersecting"), "{reason}");
 
-    // Non-strict keeps the part but must warn.
-    let mut loose = Scene::new();
-    loose.strict_manifold = false;
-    loose.set_part("p", m).unwrap();
-    let obs = loose.observe(0.0, None);
-    assert!(
-        obs.warnings.iter().any(|w| w.contains("self-intersecting")),
-        "{:?}",
-        obs.warnings
-    );
+    let (scene, kept) = store(false);
+    kept.expect("a permissive scene takes it");
+    let report = scene.observe(0.0, None);
+    assert!(!report.ok, "a part that crosses itself was called good");
+    assert!(report.warnings.concat().contains("self-intersecting"), "{:?}", report.warnings);
 }
 
 #[test]
-fn negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
+fn a_negative_extrude_takes_material_away_from_any_side() {
     use sculta_core::boolean::has_self_intersections;
+    use sculta_core::ops::extrude_faces;
     use sculta_core::selector::FaceSelector;
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.add_box("p", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
-    let inv = s
-        .extrude("p", &FaceSelector::Top, -0.5, None)
-        .expect("push the top face down by 0.5");
-    assert!((inv.volume - 2.0).abs() < 1e-6, "vol {}", inv.volume);
-    assert!(
-        (inv.bbox_max[2] - 0.0).abs() < 1e-9,
-        "top must now sit at z=0, got {}",
-        inv.bbox_max[2]
-    );
-    assert!((inv.bbox_min[2] + 0.5).abs() < 1e-9);
-    assert!(!has_self_intersections(s.get_part("p").unwrap()));
+    let sides = [3.0, 2.0, 1.5];
+    let block = sculta_core::primitives::make_box(sides[0], sides[1], sides[2], 1);
+    let scene_with_block = || {
+        let mut scene = Scene::new();
+        scene.strict_manifold = true;
+        scene.set_part("block", block.clone()).expect("a box");
+        scene
+    };
+    for (side, axis, at_max) in [
+        (FaceSelector::Top, 2, true),
+        (FaceSelector::Bottom, 2, false),
+        (FaceSelector::Left, 0, false),
+        (FaceSelector::Back, 1, true),
+    ] {
+        let thickness = sides[axis];
+        for share in [0.125, 0.5, 0.9] {
+            let depth = share * thickness;
+            let stored = scene_with_block().extrude("block", &side, -depth, None);
+            let stored = stored.unwrap_or_else(|e| panic!("{side:?} by {depth}: {e}"));
+            // A smaller box: one side has moved, the opposite one and the other four have not.
+            let (mut min, mut max) = (sides.map(|s| -0.5 * s), sides.map(|s| 0.5 * s));
+            if at_max {
+                max[axis] -= depth;
+            } else {
+                min[axis] += depth;
+            }
+            for (got, want) in stored.bbox_min.iter().chain(&stored.bbox_max).zip(min.iter().chain(&max)) {
+                assert!((got - want).abs() < 1e-9, "{side:?} by {depth}: {stored:?}");
+            }
+            let left = sides.iter().product::<f64>() * (1.0 - share);
+            assert!((stored.volume - left).abs() < 1e-9, "{side:?} by {depth}: volume {}", stored.volume);
 
-    // Past the opposite face nothing would remain: a named error, never a folded solid.
-    let mut s2 = Scene::new();
-    s2.strict_manifold = true;
-    s2.add_box("p", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
-    let err = s2
-        .extrude("p", &FaceSelector::Top, -2.0, None)
-        .expect_err("extrude through the part")
-        .to_string();
-    assert!(err.contains("extrude") && err.contains("-2"), "{err}");
+            let direct = extrude_faces(&block, &side, -depth, None, 2).expect("the same without a scene");
+            assert!((direct.signed_volume() - left).abs() < 1e-9 && !has_self_intersections(&direct), "{side:?}");
+        }
+        // Through the whole block, or beyond it.
+        for depth in [thickness, 2.0 * thickness] {
+            let refusals = [
+                scene_with_block().extrude("block", &side, -depth, None).map(drop).map_err(|e| e.to_string()),
+                extrude_faces(&block, &side, -depth, None, 2).map(drop),
+            ];
+            for refusal in refusals {
+                let why = refusal.expect_err("nothing would be left");
+                assert!(why.contains("extrude") && why.contains(&format!("-{depth}")), "{side:?}: {why}");
+            }
+        }
+    }
 
-    // Same rule without strict: the kernel op itself refuses.
-    let b = sculta_core::primitives::make_box(2.0, 2.0, 1.0, 1);
-    assert!(sculta_core::ops::extrude_faces(&b, &FaceSelector::Top, -2.0, None, 2).is_err());
-    let pocket = sculta_core::ops::extrude_faces(&b, &FaceSelector::Top, -0.25, None, 2).unwrap();
-    assert!(!has_self_intersections(&pocket));
-    assert!((pocket.signed_volume() - 3.0).abs() < 1e-6);
+    // The floor of a recess, pushed further down, makes a pocket with straight walls.
+    let mut scene = scene_with_block();
+    let recess = scene.inset("block", &FaceSelector::Top, 0.25, 0.0).expect("inset").volume;
+    let pocket = scene.extrude("block", &FaceSelector::Tag("inner".into()), -0.75, None).expect("pocket");
+    assert!((recess - pocket.volume - 2.5 * 1.5 * 0.75).abs() < 1e-9, "volume {}", pocket.volume);
+    assert_eq!(pocket.bbox_max[2], 0.75, "the rim stays where it was");
 }
 
 #[test]
 fn extrude_zero_distance_is_rejected() {
     use sculta_core::selector::FaceSelector;
-    // A zero distance used to return the part with four zero-area wall quads and a
-    // duplicated cap (V=12 F=10 for a box), and it still passed --strict.
-    let b = sculta_core::primitives::make_box(1.0, 1.0, 1.0, 1);
-    for d in [0.0, -0.0] {
-        let err = sculta_core::ops::extrude_faces(&b, &FaceSelector::Top, d, None, 2)
-            .expect_err("zero extrude");
-        assert!(err.contains("extrude") && err.contains("non-zero"), "{err}");
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    scene.add_box("plinth", 3.0, 2.0, 0.5, Vec3::ZERO).expect("plinth");
+    let before = std::sync::Arc::clone(scene.get_part("plinth").expect("plinth"));
+    for side in [FaceSelector::Right, FaceSelector::Top] {
+        for nothing in [-0.0, 0.0] {
+            let refusal = sculta_core::ops::extrude_faces(&before, &side, nothing, None, 7)
+                .expect_err("an extrusion by nothing");
+            for word in ["non-zero", "extrude"] {
+                assert!(refusal.contains(word), "{side:?} by {nothing:?}: {refusal}");
+            }
+            assert!(scene.extrude("plinth", &side, nothing, None).is_err(), "{side:?} by {nothing:?}");
+        }
     }
-
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.add_box("p", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
-    assert!(s.extrude("p", &FaceSelector::Top, 0.0, None).is_err());
-    assert_eq!(
-        s.get_part("p").unwrap().faces.len(),
-        6,
-        "a failed extrude leaves the part unchanged"
-    );
+    let after = scene.get_part("plinth").expect("the part is still there");
+    assert_eq!((after.faces.len(), &after.verts), (6, &before.verts), "refusals change nothing");
 }
 
 #[test]
 fn tube_repeated_closing_and_foldback_paths() {
-    use sculta_core::boolean::has_self_intersections;
     use sculta_core::primitives::make_tube;
     let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
-    // Repeated point: same solid as the path without it.
+    let bend = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)], 0.1, 12, false, 1).unwrap();
+    // A repeated point adds nothing.
     let dup = make_tube(
         &[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)],
         0.1,
@@ -427,10 +434,10 @@ fn tube_repeated_closing_and_foldback_paths() {
         1,
     )
     .unwrap();
-    let plain = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)], 0.1, 12, false, 1).unwrap();
-    assert_eq!(dup.verts.len(), plain.verts.len());
-    assert!(!has_self_intersections(&dup));
-    // End == start: a closed loop without caps (genus 1), not two overlapping end caps.
+    assert_eq!(dup.verts.len(), bend.verts.len());
+    assert!(MeshInvariants::compute(&dup).is_valid_solid());
+
+    // Ending on the first point closes the loop.
     let ring = make_tube(
         &[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 0.0)],
         0.1,
@@ -444,24 +451,22 @@ fn tube_repeated_closing_and_foldback_paths() {
         inv.watertight && inv.genus == 1,
         "closed loop must be a torus-like shell: {inv:?}"
     );
-    assert!(!has_self_intersections(&ring));
-    // Fold-back tighter than the radius: named error.
-    let err = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(0.0, 0.05)], 0.2, 12, false, 1).unwrap_err();
+    // The path doubles back closer than the tube is wide.
+    let hairpin = [p(0.0, 0.0), p(1.0, 0.0), p(0.0, 0.05)];
+    let err = make_tube(&hairpin, 0.2, 12, false, 1).unwrap_err();
     assert!(
         err.starts_with("tube:") && err.contains("self-intersects"),
         "{err}"
     );
-    // All points identical.
-    assert!(make_tube(&[p(1.0, 1.0), p(1.0, 1.0), p(1.0, 1.0)], 0.1, 12, false, 1).is_err());
-    // Controls stay valid.
-    for path in [
-        vec![p(0.0, 0.0), p(1.0, 0.0), p(2.0, 1.0)],
-        vec![p(0.0, 0.0), p(2.0, 0.0)],
-        vec![p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)],
-    ] {
-        let t = make_tube(&path, 0.1, 12, false, 1).unwrap();
-        assert!(!has_self_intersections(&t));
+    assert!(make_tube(&[p(1.0, 1.0); 3], 0.1, 12, false, 1).is_err());
+    let straight = [p(0.0, 0.0), p(1.0, 0.0)];
+    let square_u = [p(0.0, 1.0), p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)];
+    for path in [&straight[..], &square_u[..]] {
+        let tube = make_tube(path, 0.1, 12, false, 1).unwrap();
+        assert!(MeshInvariants::compute(&tube).is_valid_solid());
     }
+    let nan = make_tube(&[p(0.0, 0.0), p(f64::NAN, 0.0)], 0.1, 12, false, 1).unwrap_err();
+    assert!(nan.starts_with("tube:") && nan.contains('1'), "{nan}");
 }
 
 // Issues #42 and #71: every corner of a tube or sweep is a miter joint. The expected values are
@@ -746,74 +751,46 @@ fn a_path_that_turns_straight_back_is_a_named_error() {
 fn a_segment_too_short_for_its_miter_is_a_named_error() {
     use sculta_core::curves::make_sweep_advanced;
     use sculta_core::primitives::{make_sweep, make_tube};
-    // After a 120-degree turn the miter's inner corner sits r * tan(60) = 0.346 along the next
-    // segment, which is only 0.3 long: that edge would run backwards and fold the solid over
-    // itself, a fold the triangle-pair self-intersection test can miss.
-    let short_leg = [
-        xyz(0.0, 0.0, 0.0),
-        xyz(1.0, 0.0, 0.0),
-        xyz(0.85, 0.75f64.sqrt() * 0.3, 0.0),
-    ];
-    let err = make_tube(&short_leg, 0.2, 12, false, 1).unwrap_err();
-    assert!(
-        err.starts_with("tube:")
-            && err.contains("self-intersects")
-            && err.contains("from (1, 0, 0)"),
-        "{err}"
-    );
-    let err = make_sweep(&SQUARE_R02, &short_leg, false, 1).unwrap_err();
-    assert!(
-        err.starts_with("sweep:")
-            && err.contains("self-intersects")
-            && err.contains("from (1, 0, 0)"),
-        "{err}"
-    );
-    // A hairpin whose middle segment is shorter than the two 90-degree miters need (2r).
-    let hairpin = [
-        xyz(0.0, 0.0, 0.0),
-        xyz(2.0, 0.0, 0.0),
-        xyz(2.0, 0.15, 0.0),
-        xyz(0.0, 0.15, 0.0),
-    ];
-    let err = make_sweep_advanced(
-        &SQUARE_R02.map(|(x, y)| (x / 2.0, y / 2.0)),
-        &hairpin,
-        1.0,
-        0.0,
-        false,
-        1,
-    )
-    .unwrap_err();
-    assert!(
-        err.starts_with("sweep:") && err.contains("from (2, 0, 0) to (2, 0.15, 0)"),
-        "{err}"
-    );
-    // Just long enough: the same turns with room for the miters stay valid.
-    assert!(make_tube(
-        &[
-            xyz(0.0, 0.0, 0.0),
-            xyz(1.0, 0.0, 0.0),
-            xyz(0.8, 0.75f64.sqrt() * 0.4, 0.0)
-        ],
-        0.2,
-        12,
-        false,
-        1
-    )
-    .is_ok());
-    let roomy = [
-        xyz(0.0, 0.0, 0.0),
-        xyz(2.0, 0.0, 0.0),
-        xyz(2.0, 0.25, 0.0),
-        xyz(0.0, 0.25, 0.0),
-    ];
-    assert!(make_sweep(
-        &SQUARE_R02.map(|(x, y)| (x / 2.0, y / 2.0)),
-        &roomy,
-        false,
-        1
-    )
-    .is_ok());
+    // The outlines reach 0.2 from the path. At a turn the inner corner of the miter then lies
+    // 0.2 tan(turn / 2) along the next segment. If that segment is shorter, an edge runs backwards
+    // and the solid folds over itself, which the triangle-pair self-intersection test can miss.
+    const REACH: f64 = 0.2;
+    let build = |path: &[Vec3]| {
+        [
+            ("tube:", make_tube(path, REACH, 12, false, 1)),
+            ("sweep:", make_sweep(&SQUARE_R02, path, false, 1)),
+            ("sweep:", make_sweep_advanced(&SQUARE_R02, path, 1.0, 0.0, false, 1)),
+        ]
+    };
+    let turn_at = xyz(1.0, 2.0, 0.0);
+    let heading = |deg: f64| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        xyz(cos, sin, 0.0)
+    };
+    // After the corner comes either the free end, or a second turn to the same side. Such a segment
+    // has a miter at each end and needs twice the length.
+    for (turn, counts) in [(60.0, &[1.0, 2.0][..]), (90.0, &[1.0, 2.0]), (120.0, &[1.0])] {
+        for &miters in counts {
+            let needed = miters * REACH * f64::to_radians(turn / 2.0).tan();
+            let path = |length: f64| {
+                let next = turn_at + heading(turn) * length;
+                let mut path = vec![xyz(-2.0, 2.0, 0.0), turn_at, next];
+                if miters > 1.0 {
+                    path.push(next + heading(2.0 * turn) * 3.0);
+                }
+                path
+            };
+            for (name, built) in build(&path(1.05 * needed)) {
+                let solid = built.unwrap_or_else(|e| panic!("{turn} degrees, room for {miters} miters: {e}"));
+                assert!(MeshInvariants::compute(&solid).is_valid_solid(), "{name} {turn} degrees");
+            }
+            for (name, built) in build(&path(0.95 * needed)) {
+                let why = built.map(drop).expect_err("a segment without room for its miters");
+                let named = why.starts_with(name) && why.contains("self-intersects");
+                assert!(named && why.contains("the segment from (1, 2, 0) to ("), "{turn} degrees: {why}");
+            }
+        }
+    }
 }
 
 /// A cut or intersect whose true result is empty must return an empty mesh rather than a
@@ -821,162 +798,190 @@ fn a_segment_too_short_for_its_miter_is_a_named_error() {
 #[test]
 fn cut_or_intersect_with_empty_result_never_returns_a_skin() {
     use sculta_core::boolean::{boolean_op, BoolOp};
-    let a = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 1);
-    let same = boolean_op(&a, &a.clone(), BoolOp::Difference, None, 2).unwrap();
-    assert!(
-        same.faces.is_empty(),
-        "box minus itself is empty, got {} faces",
-        same.faces.len()
-    );
-    let bigger = sculta_core::primitives::make_box(3.0, 3.0, 3.0, 1);
-    assert!(boolean_op(&a, &bigger, BoolOp::Difference, None, 2)
-        .unwrap()
-        .faces
-        .is_empty());
-    let mut touching = a.clone();
-    touching.translate(Vec3::new(2.0, 0.0, 0.0));
-    let t = boolean_op(&a, &touching, BoolOp::Intersect, None, 2).unwrap();
-    assert!(
-        t.faces.is_empty(),
-        "face-touching boxes share no volume, got {} faces",
-        t.faces.len()
-    );
+    use sculta_core::primitives::{make_box, make_cylinder};
+    let moved = |mut solid: PolyMesh, by: Vec3| {
+        solid.translate(by);
+        solid
+    };
+    let brick = || make_box(3.0, 1.5, 1.0, 1);
+    let pillar = || make_cylinder(0.5, 2.0, 18, 1);
+    // First what lies wholly inside the second solid, then what only touches it or lies apart.
+    let covered = [
+        ("a brick and itself", brick(), brick()),
+        ("a pillar and itself", pillar(), pillar()),
+        ("flush at the bottom", brick(), moved(make_box(4.0, 2.0, 3.0, 1), Vec3::Z)),
+        ("a pillar in a block of its height", pillar(), make_box(1.5, 1.5, 2.0, 1)),
+    ];
+    let apart = [
+        ("side by side", brick(), moved(brick(), Vec3::X * 3.0)),
+        ("one on the other, offset", brick(), moved(brick(), Vec3::new(1.0, 0.5, -1.0))),
+        ("edge to edge", brick(), moved(brick(), Vec3::new(3.0, 1.5, 0.0))),
+        ("a pillar on a brick", pillar(), moved(brick(), Vec3::Z * 1.5)),
+        ("far away", brick(), moved(pillar(), Vec3::Y * 9.0)),
+    ];
+    let cuts = covered.iter().map(|case| (BoolOp::Difference, case));
+    for (op, (why, a, b)) in cuts.chain(apart.iter().map(|case| (BoolOp::Intersect, case))) {
+        let rest = boolean_op(a, b, op, None, 2).unwrap_or_else(|e| panic!("{op:?}, {why}: {e}"));
+        assert_eq!(rest.faces.len(), 0, "{op:?}, {why}: faces left");
 
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
-    s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
-    let err = s
-        .boolean_parts("a", "b", BoolOp::Difference, true)
-        .expect_err("empty cut")
-        .to_string();
-    assert!(err.contains("empty result"), "{err}");
+        // A strict scene says so instead of storing it, and keeps both parts.
+        let mut scene = Scene::new();
+        scene.strict_manifold = true;
+        scene.set_part("a", a.clone()).expect("a");
+        scene.set_part("b", b.clone()).expect("b");
+        let refusal = scene.boolean_parts("a", "b", op, true).map(drop).map_err(|e| e.to_string());
+        assert!(refusal.as_ref().is_err_and(|e| e.contains("empty result")), "{op:?}, {why}: {refusal:?}");
+        assert_eq!(scene.part_names().len(), 2, "{op:?}, {why}");
+    }
 }
-
-// ---------------------------------------------------------------------------------------------
 // Exact edge-offset inset geometry and bounds validation
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn inset_border_is_exactly_amount_wide_on_every_side() {
+    use sculta_core::ops::inset_faces;
+    use sculta_core::primitives::{make_box, make_cylinder};
     use sculta_core::selector::FaceSelector;
-    // 4 x 1 top face, border 0.3, floor 0.5 down: the floor is exactly 3.4 x 0.4 and the rim
-    // slopes from the face outline to it, so the pocket is a prismatoid.
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.add_box("p", 4.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 0.5))
-        .unwrap();
-    let inv = s.inset("p", &FaceSelector::Top, 0.3, -0.5).unwrap();
-    let expect_vol = 4.0 - 0.5 / 6.0 * (4.0 * 1.0 + 4.0 * (3.7 * 0.7) + 3.4 * 0.4);
-    assert!(
-        (inv.volume - expect_vol).abs() < 1e-9,
-        "vol {} expected {expect_vol}",
-        inv.volume
-    );
-    let sec = s.section_z("p", 0.75).unwrap();
-    // Halfway down the opening is 3.7 x 0.7 (wall area = 1.41).
-    assert!(
-        (sec.area - (4.0 - 3.7 * 0.7)).abs() < 1e-6,
-        "wall area {} expected {}",
-        sec.area,
-        4.0 - 3.7 * 0.7
-    );
+    // Moving every side of a convex outline inward by t leaves the area A - P t + C t^2, where P
+    // is the perimeter and C the sum of tan(turn / 2) over the corners.
+    let regular = |n: usize, r: f64| {
+        let corner = std::f64::consts::TAU / n as f64;
+        let area = 0.5 * n as f64 * r * r * corner.sin();
+        [area, 2.0 * n as f64 * r * (0.5 * corner).sin(), n as f64 * (0.5 * corner).tan()]
+    };
+    const HEIGHT: f64 = 1.0;
+    for (what, prism, [area, perimeter, corners]) in [
+        ("a long block", make_box(4.0, 1.0, HEIGHT, 1), [4.0, 10.0, 4.0]),
+        ("a triangle", make_cylinder(1.5, HEIGHT, 3, 1), regular(3, 1.5)),
+        ("a hexagon", make_cylinder(1.0, HEIGHT, 6, 1), regular(6, 1.0)),
+    ] {
+        let top = prism.faces.iter().find(|f| f.has_tag("top")).expect("a top");
+        let outline: Vec<Vec3> = top.verts.iter().map(|&v| prism.verts[v]).collect();
+        // A recess, a raised panel, and a flat border so narrow that clamping would show.
+        for (width, depth) in [(0.3, -0.5), (0.125, 0.25), (1e-4, 0.0)] {
+            let what = format!("{what}, {width} wide and {depth} deep");
+            let bordered = inset_faces(&prism, &FaceSelector::Top, width, depth, 2).expect(&what);
+            let mut inner = bordered.faces.iter().filter(|f| f.has_tag("inner"));
+            let panel = inner.next().unwrap_or_else(|| panic!("{what}: no inner face"));
+            assert!(inner.next().is_none() && panel.verts.len() == outline.len(), "{what}");
+            for &v in &panel.verts {
+                let p = bordered.verts[v];
+                assert!((p.z - 0.5 * HEIGHT - depth).abs() < 1e-12, "{what}: {p:?}");
+                let mut to_sides: Vec<f64> = (0..outline.len())
+                    .map(|i| {
+                        let (from, to) = (outline[i], outline[(i + 1) % outline.len()]);
+                        Vec3::Z.cross((to - from).normalized()).dot(p - from)
+                    })
+                    .collect();
+                to_sides.sort_by(f64::total_cmp);
+                // A corner of the panel is as far from both of its sides, and from no side nearer.
+                assert!(to_sides[..2].iter().all(|d| (d - width).abs() < 1e-12), "{what}: {to_sides:?}");
+            }
 
-    // The inner face corners sit exactly 0.3 from both adjacent edges.
-    let m = s.get_part("p").unwrap();
-    let inner: Vec<Vec3> = m
-        .faces
-        .iter()
-        .filter(|f| f.has_tag("inner"))
-        .flat_map(|f| f.verts.iter().map(|&v| m.verts[v]))
-        .collect();
-    assert_eq!(inner.len(), 4);
-    for p in inner {
-        assert!(
-            (p.x.abs() - 1.7).abs() < 1e-12 && (p.y.abs() - 0.2).abs() < 1e-12,
-            "{p:?}"
-        );
+            // The slanted walls make the area change evenly from the rim to the panel.
+            let step = depth * (area - perimeter * width / 2.0 + corners * width * width / 3.0);
+            let mut scene = Scene::new();
+            scene.strict_manifold = true;
+            scene.set_part("prism", prism.clone()).expect("a prism");
+            let solid = scene.inset("prism", &FaceSelector::Top, width, depth).expect(&what);
+            assert!((solid.volume - (area * HEIGHT + step)).abs() < 1e-9, "{what}: volume {}", solid.volume);
+            if depth != 0.0 {
+                let half = area - perimeter * width / 2.0 + corners * width * width / 4.0;
+                let cut = scene.section_z("prism", 0.5 * (HEIGHT + depth)).expect("a section");
+                let expected = if depth < 0.0 { area - half } else { half };
+                assert!((cut.area - expected).abs() < 1e-6, "{what}: section {} not {expected}", cut.area);
+            }
+        }
     }
-
-    // Small positive inset amounts are preserved verbatim without silent clamping.
-    let b = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 1);
-    let tiny = sculta_core::ops::inset_faces(&b, &FaceSelector::Top, 1e-4, 0.0, 2).unwrap();
-    let max_x = tiny
-        .faces
-        .iter()
-        .filter(|f| f.has_tag("inner"))
-        .flat_map(|f| f.verts.iter().map(|&v| tiny.verts[v].x))
-        .fold(0.0, f64::max);
-    assert!(
-        (max_x - (1.0 - 1e-4)).abs() < 1e-12,
-        "inner corner x {max_x}"
-    );
 }
 
 #[test]
 fn inset_that_cannot_fit_or_is_not_positive_is_an_error() {
-    use sculta_core::selector::FaceSelector;
-    let b = sculta_core::primitives::make_box(4.0, 1.0, 1.0, 1);
+    use sculta_core::{ops::inset_faces, primitives::make_box, selector::FaceSelector};
+    let bar = make_box(4.0, 1.0, 1.0, 1);
+    let inset = |amount: f64, depth: f64| inset_faces(&bar, &FaceSelector::Top, amount, depth, 2);
     // 0.5 collapses the 1-wide face completely and must return an error.
-    let err = sculta_core::ops::inset_faces(&b, &FaceSelector::Top, 0.5, 0.0, 2).unwrap_err();
+    let err = inset(0.5, 0.0).unwrap_err();
     assert!(
         err.starts_with("inset:") && err.contains("does not fit") && err.contains("0.5"),
         "{err}"
     );
-    assert!(sculta_core::ops::inset_faces(&b, &FaceSelector::Top, 0.49, 0.0, 2).is_ok());
-    for bad in [0.0, -0.1, f64::NAN, f64::INFINITY] {
-        let e = sculta_core::ops::inset_faces(&b, &FaceSelector::Top, bad, 0.0, 2).unwrap_err();
-        assert!(e.starts_with("inset: amount"), "{bad}: {e}");
+    assert!(inset(0.49, 0.0).is_ok());
+    for amount in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+        let err = inset(amount, 0.0).unwrap_err();
+        assert!(err.starts_with("inset: amount"), "{err}");
     }
-    assert!(sculta_core::ops::inset_faces(&b, &FaceSelector::Top, 0.1, f64::NAN, 2).is_err());
+    assert!(inset(0.1, f64::NAN).is_err());
 }
-
-// ---------------------------------------------------------------------------------------------
 // Input validation for text3d glyphs and revolve radii
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn text3d_names_unsupported_characters() {
     use sculta_core::primitives::make_text_3d;
-    assert!(make_text_3d("Acao 12-3.4_5:6", 0.5, 0.1, 1).is_ok());
-    let err = make_text_3d("A\u{e7}\u{e3}o \u{f1} \u{20ac}", 0.5, 0.1, 1).unwrap_err();
-    assert!(err.starts_with("text3d: unsupported character"), "{err}");
-    for c in ["\u{e7}", "\u{e3}", "\u{f1}", "\u{20ac}"] {
-        assert!(err.contains(c), "error must list {c}: {err}");
+    // Letters, digits, the punctuation of labels, and Latin-1 letters with accents (#760).
+    for label in ["Lid 12-3.4_5:6", "\u{dc}ber gro\u{df}", "\u{e7}\u{e3}o \u{f1}", "A!B"] {
+        let solid = make_text_3d(label, 0.5, 0.1, 1).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(!solid.faces.is_empty(), "{label}");
     }
-    assert!(make_text_3d("A!B", 0.5, 0.1, 1)
-        .unwrap_err()
-        .contains("'!'"));
-    assert!(make_text_3d("AB", f64::NAN, 0.1, 1).is_err());
-    assert!(make_text_3d("AB", 0.5, f64::INFINITY, 1).is_err());
+    // Currency, Cyrillic, Japanese and a pictogram, first one at a time and then all in one label.
+    let foreign = ['\u{20ac}', '\u{42f}', '\u{3042}', '\u{1f600}'];
+    let mut labels: Vec<(String, &[char])> =
+        foreign.iter().map(|c| (format!("OK {c} 7"), std::slice::from_ref(c))).collect();
+    labels.push((foreign.iter().collect(), &foreign));
+    for (label, unknown) in labels {
+        let why = make_text_3d(&label, 0.5, 0.1, 1).expect_err(&label);
+        assert!(why.starts_with("text3d: unsupported character"), "{why}");
+        for c in foreign {
+            assert_eq!(why.contains(c), unknown.contains(&c), "{c} in: {why}");
+        }
+    }
+    for bad in [f64::NAN, f64::INFINITY] {
+        assert!(make_text_3d("A", bad, 0.1, 1).is_err(), "height {bad}");
+        assert!(make_text_3d("A", 0.5, bad, 1).is_err(), "depth {bad}");
+    }
 }
 
 #[test]
-fn loft_rejects_duplicate_section_elevations() {
+fn a_loft_takes_each_elevation_once() {
     use sculta_core::primitives::make_loft;
-    let sq = || vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-    let err = make_loft(&[(0.0, sq()), (1.0, sq()), (1.0, sq())], 24, 1).unwrap_err();
-    assert!(
-        err.contains("loft requires distinct section elevations")
-            && err.contains("z=1 is repeated"),
-        "{err}"
-    );
-    let err = make_loft(&[(2.0, sq()), (0.0, sq()), (2.0, sq())], 24, 2).unwrap_err();
-    assert!(err.contains("z=2 is repeated"), "{err}");
-    assert!(make_loft(&[(0.0, sq()), (2.0, sq())], 24, 3).is_ok());
+    let loft = |elevations: &[f64]| {
+        let kite = [(0.0, -2.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+        let sections: Vec<_> = elevations.iter().map(|&z| (z, kite.to_vec())).collect();
+        make_loft(&sections, 24, 1)
+    };
+    // The same section at every elevation: a prism with the area 1/2 (3 x 2) of the kite.
+    for elevations in [&[0.0, 2.0][..], &[-1.0, 0.25, 1.0]] {
+        let prism = loft(elevations).unwrap_or_else(|e| panic!("{elevations:?}: {e}"));
+        assert!((prism.signed_volume() - 3.0 * 2.0).abs() < 1e-9, "{elevations:?}: {}", prism.signed_volume());
+    }
+    // Next to each other, with another one between, and at the end.
+    for (elevations, repeated) in [
+        (&[0.5, 0.5][..], "0.5"),
+        (&[3.0, -1.0, 3.0], "3"),
+        (&[0.0, 1.0, 2.0, 2.0], "2"),
+    ] {
+        let why = loft(elevations).expect_err("two sections at one elevation");
+        assert!(why.contains("loft requires distinct section elevations"), "{why}");
+        assert!(why.contains(&format!("z={repeated} is repeated")), "{elevations:?}: {why}");
+    }
 }
 
 #[test]
 fn revolve_rejects_negative_and_non_finite_radii() {
     use sculta_core::primitives::make_revolve;
-    let err = make_revolve(&[(0.0, 0.0), (1.0, 0.0), (-0.5, 1.0), (0.0, 1.0)], 32, 1).unwrap_err();
-    assert!(
-        err.starts_with("revolve:") && err.contains("negative radius") && err.contains("point 2"),
-        "{err}"
-    );
-    assert!(make_revolve(&[(0.0, 0.0), (f64::NAN, 0.0), (0.5, 1.0)], 32, 1).is_err());
-    assert!(make_revolve(&[(0.0, 0.0), (1.0, f64::INFINITY), (0.5, 1.0)], 32, 1).is_err());
-    assert!(make_revolve(&[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)], 32, 1).is_ok());
+    // Half the outline of a bottle, from the axis back to the axis.
+    let bottle = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.25, 2.5), (0.25, 3.0), (0.0, 3.0)];
+    assert!(make_revolve(&bottle, 24, 1).is_ok());
+    for i in 0..bottle.len() {
+        let with = |radius: Option<f64>, z: Option<f64>| {
+            let mut spoiled = bottle;
+            spoiled[i] = (radius.unwrap_or(bottle[i].0), z.unwrap_or(bottle[i].1));
+            make_revolve(&spoiled, 24, 1)
+        };
+        let why = with(Some(-0.125), None).expect_err("a point beyond the axis");
+        assert!(why.starts_with("revolve:") && why.contains("negative radius"), "{why}");
+        assert!(why.contains(&format!("point {i}")), "point {i} is not named: {why}");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(with(Some(bad), None).is_err() && with(None, Some(bad)).is_err(), "point {i}: {bad}");
+        }
+    }
 }
 
 #[test]
@@ -1191,59 +1196,51 @@ fn seeded_plates_with_many_holes_stay_watertight() {
 
 #[test]
 fn bisect_preserves_the_open_boundary_of_a_missing_face() {
-    use sculta_core::primitives::make_box;
     use sculta_core::remesh::bisect_mesh;
+    let cap_verts = |m: &PolyMesh| -> Vec<Vec3> {
+        let caps = m.faces.iter().filter(|f| f.has_tag("bisect_cap"));
+        caps.flat_map(|f| f.verts.iter().map(|&v| m.verts[v])).collect()
+    };
 
-    let mut solid = make_box(2.0, 2.0, 2.0, 1);
-    solid.add_certificates(false, true);
-    let mut open = solid.clone();
-    // Removing a face must invalidate any certificate on the original box.
-    open.faces.retain(|face| !face.has_tag("top"));
-    assert_eq!(MeshInvariants::compute(&open).boundary_edges, 4);
-    assert!(!open.manifold_certified());
+    // A 4 x 2 x 6 block, and the same block without its floor.
+    let mut block = sculta_core::primitives::make_box(4.0, 2.0, 6.0, 1);
+    block.add_certificates(false, true);
+    let mut bell = block.clone();
+    bell.faces.retain(|f| !f.has_tag("bottom"));
+    assert!(!bell.manifold_certified(), "the certificate belongs to the closed block");
+    assert_eq!(MeshInvariants::compute(&bell).boundary_edges, 4);
 
-    for clear_inner in [false, true] {
-        let clipped = bisect_mesh(&open, Vec3::X, 0.0, clear_inner, 2).expect("bisect cube");
-        let inv = MeshInvariants::compute(&clipped);
-        assert!(inv.boundary_edges > 0 && !inv.watertight, "{inv:?}");
-        assert_eq!(inv.non_manifold_edges, 0);
-        assert!(inv.consistent_winding);
-        assert!((inv.surface_area - 10.0).abs() < 1e-9, "{inv:?}");
-        assert!(clipped.faces.iter().all(|face| !face.has_tag("bisect_cap")));
-        if clear_inner {
-            assert_eq!(clipped.aabb().min.x, 0.0);
-        } else {
-            assert_eq!(clipped.aabb().max.x, 0.0);
-        }
+    // The plane x = 1 crosses the opening. Areas: roof + end wall + two side walls.
+    for (above, area, volume) in [(true, 2.0 + 12.0 + 12.0, 12.0), (false, 6.0 + 12.0 + 36.0, 36.0)] {
+        let piece = bisect_mesh(&bell, Vec3::X, 1.0, above, 2).expect("cut the bell");
+        let seen = MeshInvariants::compute(&piece);
+        assert!(!seen.watertight && seen.boundary_edges > 0, "above={above}: {seen:?}");
+        assert!(seen.consistent_winding && seen.non_manifold_edges == 0, "above={above}: {seen:?}");
+        assert!((seen.surface_area - area).abs() < 1e-9, "above={above}: area {}", seen.surface_area);
+        assert!(cap_verts(&piece).is_empty(), "above={above}: an open shell gets no cap");
+        let side = if above { seen.bbox_min } else { seen.bbox_max };
+        assert_eq!(side[0], 1.0, "above={above}: the piece ends at the plane");
 
-        let capped = bisect_mesh(&solid, Vec3::X, 0.0, clear_inner, 2).expect("bisect cube");
-        let inv = MeshInvariants::compute(&capped);
-        assert!(inv.watertight && inv.boundary_edges == 0, "{inv:?}");
-        assert!((inv.volume - 4.0).abs() < 1e-9, "{inv:?}");
-        let cap_faces: Vec<_> = capped
-            .faces
-            .iter()
-            .filter(|face| face.has_tag("bisect_cap"))
-            .collect();
-        assert!(!cap_faces.is_empty());
-        assert!(cap_faces
-            .iter()
-            .flat_map(|face| &face.verts)
-            .all(|&vi| capped.verts[vi].x == 0.0));
+        let piece = bisect_mesh(&block, Vec3::X, 1.0, above, 2).expect("cut the block");
+        let seen = MeshInvariants::compute(&piece);
+        assert!(seen.watertight && seen.non_manifold_edges == 0, "above={above}: {seen:?}");
+        assert!((seen.volume - volume).abs() < 1e-9, "above={above}: volume {}", seen.volume);
+        let cap = cap_verts(&piece);
+        assert!(!cap.is_empty() && cap.iter().all(|v| v.x == 1.0), "above={above}: {cap:?}");
     }
 
-    // The upper half keeps the entire rim. Neither end should be capped.
-    let upper = bisect_mesh(&open, Vec3::Z, 0.0, true, 2).expect("retain opening");
-    let inv = MeshInvariants::compute(&upper);
-    assert!(inv.boundary_edges > 0 && !inv.watertight);
-    assert!((inv.surface_area - 8.0).abs() < 1e-9);
-    assert!(upper.faces.iter().all(|f| !f.has_tag("bisect_cap")));
+    // Across z = 1, the lower piece is a sleeve with both ends open: four walls of height 4.
+    let sleeve = bisect_mesh(&bell, Vec3::Z, 1.0, false, 2).expect("lower piece");
+    let seen = MeshInvariants::compute(&sleeve);
+    assert!(!seen.watertight && seen.boundary_edges > 0, "{seen:?}");
+    assert!((seen.surface_area - 48.0).abs() < 1e-9, "area {}", seen.surface_area);
+    assert!(cap_verts(&sleeve).is_empty());
 
-    // The lower half removes the entire original opening and can still be capped.
-    let capped = bisect_mesh(&open, Vec3::Z, 0.0, false, 2).expect("bisect cube");
-    let inv = MeshInvariants::compute(&capped);
-    assert!(inv.watertight && inv.boundary_edges == 0, "{inv:?}");
-    assert!((inv.volume - 4.0).abs() < 1e-9, "{inv:?}");
+    // The upper piece has lost the opening altogether, so a cap makes it a solid of height 2.
+    let lid = bisect_mesh(&bell, Vec3::Z, 1.0, true, 2).expect("upper piece");
+    let seen = MeshInvariants::compute(&lid);
+    assert!(seen.watertight && (seen.volume - 16.0).abs() < 1e-9, "{seen:?}");
+    assert!(!cap_verts(&lid).is_empty());
 }
 
 /// Two unit cubes as two GLB primitives: the first has no material, the second is red.
@@ -1555,18 +1552,22 @@ fn issue_398_loft_preserves_profile_corners() {
     use sculta_core::primitives::{make_extrude_2d, make_loft};
     use sculta_core::selector::EdgeSelector;
 
-    let tray = vec![
+    // Nine uneven points: a 31 x 0.6 arm along the bottom that meets the body in a sharp inner
+    // corner, and a 0.3 long edge on the left. Fewer points than the 24 loft segments.
+    let outline = vec![
         (0.0, 0.0),
-        (40.0, 0.0),
-        (40.0, 47.6),
-        (38.2, 47.6),
-        (38.2, 15.0),
-        (2.0, 4.0),
-        (2.0, 8.0),
-        (0.0, 8.0),
+        (31.0, 0.0),
+        (31.0, 0.6),
+        (13.0, 0.6),
+        (17.5, 14.0),
+        (9.0, 22.3),
+        (2.5, 19.0),
+        (-4.0, 8.2),
+        (-4.0, 7.9),
     ];
-    let ref_ext = make_extrude_2d(&tray, 0.0, 10.0, 1).unwrap();
-    let lofted = make_loft(&[(0.0, tray.clone()), (10.0, tray)], 24, 2).unwrap();
+    let corners = outline.len();
+    let ref_ext = make_extrude_2d(&outline, 0.0, 6.5, 1).unwrap();
+    let lofted = make_loft(&[(0.0, outline.clone()), (6.5, outline)], 24, 2).unwrap();
 
     let inv_ref = MeshInvariants::compute(&ref_ext);
     let inv_loft = MeshInvariants::compute(&lofted);
@@ -1580,13 +1581,15 @@ fn issue_398_loft_preserves_profile_corners() {
         inv_ref.volume
     );
     assert!(
-        (inv_loft.bbox_max[0] - 40.0).abs() < 1e-9 && (inv_loft.bbox_max[1] - 47.6).abs() < 1e-9
+        (inv_loft.bbox_max[0] - 31.0).abs() < 1e-9 && (inv_loft.bbox_max[1] - 22.3).abs() < 1e-9
     );
-    assert_eq!(lofted.verts.len(), 16);
-    assert_eq!(lofted.faces.len(), 10);
+    assert!((inv_loft.bbox_min[0] + 4.0).abs() < 1e-9 && inv_loft.bbox_min[1].abs() < 1e-9);
+    // One ring of corners at each end, one wall per outline edge, two caps.
+    assert_eq!(lofted.verts.len(), 2 * corners);
+    assert_eq!(lofted.faces.len(), corners + 2);
 
     // Subsequent sharp multi-segment bevel must succeed without short corner resampling slivers.
-    let beveled = bevel_edges(&lofted, &EdgeSelector::Sharp { min_deg: 30.0 }, 0.22, 3, 3).unwrap();
+    let beveled = bevel_edges(&lofted, &EdgeSelector::Sharp { min_deg: 30.0 }, 0.12, 3, 3).unwrap();
     let binv = MeshInvariants::compute(&beveled);
     assert!(
         binv.watertight && binv.non_manifold_edges == 0 && binv.boundary_edges == 0,
@@ -1623,28 +1626,27 @@ fn obj_and_stl_weld_coincident_vertices_without_losing_small_triangles() {
 
     let obj = b"v 0 0 0\nv 0.000001 0 0\nv 0 1 0\nf 1 2 3\n";
     let stl = b"solid micro\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.000001 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid micro\n";
-    for mesh in [read_obj_bytes(obj).unwrap(), read_stl_bytes(stl).unwrap()] {
-        assert_eq!(mesh.verts.len(), 3);
-        assert_eq!(mesh.faces.len(), 1);
+    for mesh in [read_obj_bytes(obj), read_stl_bytes(stl)] {
+        let mesh = mesh.expect("one micro triangle");
+        assert_eq!((mesh.verts.len(), mesh.faces.len()), (3, 1));
     }
 
-    let mut binary = vec![0u8; 80];
-    binary.extend_from_slice(&2u32.to_le_bytes());
-    for triangle in [
+    // Two facets share an edge; one spells its x = 0 as -0. Their tips are 2e-6 apart.
+    let facets = [
         [[0.0f32, 0.0, 0.0], [1e-6, 0.0, 0.0], [0.0, 1.0, 0.0]],
         [[-0.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [-1e-6, 0.0, 0.0]],
-    ] {
-        binary.extend_from_slice(&[0; 12]);
-        for point in triangle {
-            for coord in point {
-                binary.extend_from_slice(&coord.to_le_bytes());
-            }
+    ];
+    let mut binary = vec![0u8; 80];
+    binary.extend_from_slice(&(facets.len() as u32).to_le_bytes());
+    for facet in facets {
+        binary.extend_from_slice(&[0; 12]); // normal, recomputed on import
+        for coord in facet.iter().flatten() {
+            binary.extend_from_slice(&coord.to_le_bytes());
         }
         binary.extend_from_slice(&[0; 2]);
     }
-    let mesh = read_stl_bytes(&binary).unwrap();
-    assert_eq!(mesh.verts.len(), 4);
-    assert_eq!(mesh.faces.len(), 2);
+    let mesh = read_stl_bytes(&binary).expect("two micro triangles");
+    assert_eq!((mesh.verts.len(), mesh.faces.len()), (4, 2));
 }
 
 #[test]
@@ -1674,191 +1676,194 @@ fn relief_band_keeps_both_cut_planes() {
     }
 }
 
+/// The smallest GLB writer that can hold one primitive: every accessor has a view of its own.
+#[derive(Default)]
+struct OnePrimitive {
+    bin: Vec<u8>,
+    views: Vec<serde_json::Value>,
+    accessors: Vec<serde_json::Value>,
+}
+
+impl OnePrimitive {
+    /// Store little-endian values of `width` components each and return the accessor's index.
+    fn add<const N: usize>(&mut self, component: u32, width: usize, values: impl Iterator<Item = [u8; N]>) -> usize {
+        let from = self.bin.len();
+        self.bin.extend(values.flatten());
+        let length = self.bin.len() - from;
+        self.bin.resize(self.bin.len().next_multiple_of(4), 0);
+        self.views.push(serde_json::json!({ "buffer": 0, "byteOffset": from, "byteLength": length }));
+        self.accessors.push(serde_json::json!({
+            "bufferView": self.accessors.len(),
+            "componentType": component,
+            "type": (["SCALAR", "VEC2", "VEC3"][width - 1]),
+            "count": length / (N * width),
+        }));
+        self.accessors.len() - 1
+    }
+
+    fn finish(self, primitive: &serde_json::Value) -> Vec<u8> {
+        let mut doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": self.bin.len() }],
+            "bufferViews": self.views,
+            "accessors": self.accessors,
+            "meshes": [{ "primitives": [primitive] }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+        })
+        .to_string();
+        while doc.len() % 4 != 0 {
+            doc.push(' ');
+        }
+        let le = |n: usize| u32::try_from(n).expect("a small file").to_le_bytes();
+        let total = 28 + doc.len() + self.bin.len();
+        let head = [*b"glTF", le(2), le(total), le(doc.len()), *b"JSON"].concat();
+        [head, doc.into_bytes(), le(self.bin.len()).to_vec(), b"BIN\0".to_vec(), self.bin].concat()
+    }
+}
+
 #[test]
 fn glb_import_accepts_indexed_and_nonindexed_triangle_strips() {
-    use sculta_core::import::read_glb_bytes_with_opts;
-    use serde_json::{json, Value};
+    const FLOAT: u32 = 5126;
+    const UNSIGNED_SHORT: u32 = 5123;
+    // The tips of an octahedron, and one strip over its eight faces. It starts with a repeated
+    // tip, and turns at two others: 13 entries make 11 triangles, three of them without area.
+    let tips = [[1.0f32, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+    let strip = [0u16, 0, 2, 5, 1, 3, 1, 4, 2, 4, 0, 3, 5];
+    // A colour and a place on the texture that follow from the position. Colours are linear in the
+    // file and sRGB in the mesh.
+    let color_at = |p: [f32; 3]| p.map(|c| 0.5 + 0.5 * c);
+    let to_srgb = |c: f32| if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let texture_at = |[x, y, z]: [f32; 3]| [0.5 + 0.25 * x + 0.125 * z, 0.5 + 0.25 * y];
 
-    for indexed in [true, false] {
-        let positions: [[f32; 3]; 4] = [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-        ];
-        // The repeated first vertex makes the first triangle degenerate.
-        let strip = [0u16, 0, 1, 2, 3, 0, 1];
-        let sequence = if indexed { &strip[1..5] } else { &strip[..] };
-        let mut bin = Vec::new();
-        for &index in sequence {
-            for coord in positions[usize::from(index)] {
-                bin.extend_from_slice(&coord.to_le_bytes());
-            }
+    let import = |points: &[[f32; 3]], order: Option<&[u16]>| {
+        let bytes = |c: f32| c.to_le_bytes();
+        let mut file = OnePrimitive::default();
+        let mut primitive = serde_json::json!({ "mode": 5 });
+        if let Some(order) = order {
+            primitive["indices"] = file.add(UNSIGNED_SHORT, 1, order.iter().map(|i| i.to_le_bytes())).into();
         }
-        let position_bytes = bin.len();
-        let mut views = vec![json!({"buffer":0, "byteLength":position_bytes})];
-        let mut accessors = vec![json!({"bufferView":0,"componentType":5126,
-            "count":sequence.len(),"type":"VEC3","min":[0,0,0],"max":[1,1,1]})];
-        // Positions double as RGB. UVs use the first two coordinates.
-        views[0]["byteStride"] = json!(12);
-        accessors.push(
-            json!({"bufferView":0,"componentType":5126,"count":sequence.len(),"type":"VEC2"}),
-        );
-        let mut primitive =
-            json!({"mode":5, "attributes":{"POSITION":0,"COLOR_0":0,"TEXCOORD_0":1}});
-        if indexed {
-            for index in strip {
-                bin.extend_from_slice(&index.to_le_bytes());
-            }
-            views.push(json!({"buffer":0,"byteOffset":position_bytes,"byteLength":strip.len()*2}));
-            accessors.push(
-                json!({"bufferView":1,"componentType":5123,"count":strip.len(),"type":"SCALAR"}),
-            );
-            primitive["indices"] = Value::from(2);
-        }
-        let gltf = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
-            "nodes":[{"mesh":0}],"meshes":[{"primitives":[primitive]}],
-            "buffers":[{"byteLength":bin.len()}],"bufferViews":views,"accessors":accessors});
-        bin.resize(bin.len().next_multiple_of(4), 0);
-        let mut metadata = gltf.to_string().into_bytes();
-        metadata.resize(metadata.len().next_multiple_of(4), b' ');
-        let mut glb = Vec::from(*b"glTF");
-        glb.extend_from_slice(&2u32.to_le_bytes());
-        glb.extend_from_slice(&((28 + metadata.len() + bin.len()) as u32).to_le_bytes());
-        glb.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-        glb.extend_from_slice(b"JSON");
-        glb.extend_from_slice(&metadata);
-        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        glb.extend_from_slice(b"BIN\0");
-        glb.extend_from_slice(&bin);
-
-        let mesh = read_glb_bytes_with_opts(&glb, Some(false)).expect("load triangle strip");
+        primitive["attributes"] = serde_json::json!({
+            "TEXCOORD_0": file.add(FLOAT, 2, points.iter().flat_map(|&p| texture_at(p)).map(bytes)),
+            "COLOR_0": file.add(FLOAT, 3, points.iter().flat_map(|&p| color_at(p)).map(bytes)),
+            "POSITION": file.add(FLOAT, 3, points.iter().flatten().copied().map(bytes)),
+        });
+        sculta_core::import::read_glb_bytes_with_opts(&file.finish(&primitive), Some(false)).expect("a triangle strip")
+    };
+    let spelled_out: Vec<[f32; 3]> = strip.iter().map(|&i| tips[usize::from(i)]).collect();
+    for (how, mesh) in [("by index", import(&tips, Some(&strip))), ("spelled out", import(&spelled_out, None))] {
+        let solid = MeshInvariants::compute(&mesh);
+        assert!(solid.watertight && solid.consistent_winding, "{how}: {solid:?}");
+        assert_eq!((solid.faces, mesh.verts.len()), (8, tips.len()), "{how}");
+        // Two pyramids over a square of area 2, with height 1.
+        assert!((solid.signed_volume - 4.0 / 3.0).abs() < 1e-9, "{how}: {}", solid.signed_volume);
         for face in &mesh.faces {
-            for (i, &vi) in face.verts.iter().enumerate() {
-                let p = mesh.verts[vi];
-                assert_eq!(face.uvs[i], [p.x as f32, 1.0 - p.y as f32]);
-                for (actual, expected) in face.colors[i].iter().zip([p.x, p.y, p.z]) {
-                    assert!((f64::from(*actual) - expected).abs() < 1e-6);
-                }
+            assert_eq!((face.uvs.len(), face.colors.len()), (3, 3), "{how}");
+            for ((&v, uv), color) in face.verts.iter().zip(&face.uvs).zip(&face.colors) {
+                let p = mesh.verts[v].to_array().map(|c| c as f32);
+                let [s, t] = texture_at(p);
+                assert_eq!(*uv, [s, 1.0 - t], "{how}: the image is upside down in glTF");
+                assert!(color.iter().zip(color_at(p).map(to_srgb)).all(|(got, want)| (got - want).abs() < 1e-6), "{how}: {color:?}");
             }
         }
-        let inv = MeshInvariants::compute(&mesh);
-        assert_eq!(inv.faces, 4);
-        assert!(inv.watertight && inv.consistent_winding, "{inv:?}");
-        assert!((inv.volume - 1.0 / 6.0).abs() < 1e-9);
     }
 }
 
-#[test]
-fn issue_474_unsupported_mesh_exports_name_the_supported_route() {
-    use sculta_core::export::{export_mesh_bytes, export_mesh_with_unit};
-    use sculta_core::primitives::make_box;
-    use sculta_core::Unit;
+/// From an extension to the bytes of a file.
+type Export = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 
-    let mesh = make_box(2.0, 2.0, 2.0, 1);
-
-    for ext in ["fbx", "FBX", ".fbx"] {
-        let err = export_mesh_bytes(&mesh, ext).unwrap_err();
-        assert!(
-            err.contains("unsupported export extension '.fbx'"),
-            "{ext}: {err}"
-        );
-        for supported in [".glb", ".obj", ".stl", ".3mf", ".step", ".stp"] {
-            assert!(err.contains(supported), "{ext}: missing {supported}: {err}");
-        }
-        assert!(
-            err.contains("Closest supported format is .glb"),
-            "{ext}: {err}"
-        );
-        assert!(
-            err.contains("Blender"),
-            "{ext}: an .fbx failure must name the .glb conversion route: {err}"
-        );
-    }
-
-    // Unsupported sibling formats still name their closest supported target.
-    let err = export_mesh_bytes(&mesh, "3ds").unwrap_err();
-    assert!(err.contains("Closest supported format is .glb"), "{err}");
-    let err = export_mesh_bytes(&mesh, "usd").unwrap_err();
-    assert!(err.contains("Closest supported format is .usda"), "{err}");
-    let err = export_mesh_bytes(&mesh, "vrml").unwrap_err();
-    assert!(err.contains("Closest supported format is .wrl"), "{err}");
-
-    // A single typo has a useful route. "stx" is equally close to STL and STP.
-    for (ext, target) in [("stepp", ".step"), ("glx", ".glb"), ("ob", ".obj")] {
-        let err = export_mesh_bytes(&mesh, ext).expect_err("unsupported typo");
-        assert!(
-            err.contains(&format!("Closest supported format is {target}.")),
-            "{err}"
-        );
-    }
-    for ext in ["stx", "unrelated", ""] {
-        let err = export_mesh_bytes(&mesh, ext).expect_err("unknown extension");
-        assert!(!err.contains("Closest supported"), "{err}");
-    }
-
-    // Every supported format still writes, and extensions stay case-insensitive.
-    for ext in [
-        "glb", "GLB", "gltf", "GLTF", "obj", "Obj", "stl", "3mf", "ply", "off", "usda", "usdz",
-        "dae", "amf", "x3d", "wrl", "vox", "dxf", "step", "stp",
-    ] {
-        let bytes = export_mesh_bytes(&mesh, ext).unwrap_or_else(|e| panic!("{ext}: {e}"));
-        assert!(!bytes.is_empty(), "{ext}");
-    }
-
-    let path = std::env::temp_dir().join(format!("sculta-474-mesh-{}.fbx", std::process::id()));
-    let err = export_mesh_with_unit(&mesh, &path, Unit::Meter).unwrap_err();
-    assert!(err.contains("Closest supported format is .glb"), "{err}");
-    assert!(err.contains("Blender"), "{err}");
-}
-
-#[test]
-fn issue_474_unsupported_scene_exports_name_the_supported_route() {
-    use sculta_core::primitives::make_box;
-
+/// Both ways to export bytes, by the word that their errors use for them.
+fn exporters() -> [(&'static str, Export); 2] {
+    let block = sculta_core::primitives::make_box(1.0, 2.0, 3.0, 1);
     let mut scene = Scene::new();
-    scene.set_part("cube", make_box(2.0, 2.0, 2.0, 1)).unwrap();
+    scene.set_part("block", block.clone()).expect("a box");
+    [
+        ("export", Box::new(move |ext| sculta_core::export::export_mesh_bytes(&block, ext))),
+        ("scene export", Box::new(move |ext| scene.export_scene_bytes(ext).map_err(|e| e.to_string()))),
+    ]
+}
 
-    for ext in ["fbx", "FBX", ".fbx"] {
-        let err = scene.export_scene_bytes(ext).unwrap_err().to_string();
-        assert!(
-            err.contains("unsupported scene export extension '.fbx'"),
-            "{ext}: {err}"
-        );
-        for supported in [
-            ".glb", ".obj", ".stl", ".3mf", ".step", ".stp", ".png", ".svg",
-        ] {
-            assert!(err.contains(supported), "{ext}: missing {supported}: {err}");
+/// The extensions between "(supported: " and ")" in an error, without their dots.
+fn supported_in(error: &str) -> Vec<String> {
+    let (_, list) = error.split_once("(supported: ").unwrap_or_else(|| panic!("no list in: {error}"));
+    let (list, _) = list.split_once(')').expect("the end of the list");
+    list.split(", ").map(|ext| ext.trim_start_matches('.').to_owned()).collect()
+}
+
+#[test]
+fn every_extension_that_an_export_error_lists_can_be_written() {
+    let common = [
+        "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf",
+        "step", "stp",
+    ];
+    for ((kind, export), pictures) in exporters().into_iter().zip([&[][..], &["png", "svg"]]) {
+        let listed = supported_in(&export("fbx").expect_err("no FBX writer"));
+        for ext in common.iter().chain(pictures) {
+            assert!(listed.iter().any(|l| l == ext), "{kind}: .{ext} is not in {listed:?}");
         }
-        assert!(
-            err.contains("Closest supported format is .glb"),
-            "{ext}: {err}"
-        );
-        assert!(err.contains("Blender"), "{ext}: {err}");
+        for ext in &listed {
+            // In lower case, in capitals, and as a word.
+            let word = format!("{}{}", ext[..1].to_uppercase(), &ext[1..]);
+            for spelling in [ext.clone(), ext.to_uppercase(), word] {
+                let file = export(&spelling).unwrap_or_else(|e| panic!("{kind} to {spelling}: {e}"));
+                assert!(!file.is_empty(), "{kind} to {spelling}");
+            }
+        }
     }
+}
 
-    let path = std::env::temp_dir().join(format!("sculta-474-scene-{}.fbx", std::process::id()));
-    let err = scene.export_scene_path(&path).unwrap_err().to_string();
-    assert!(err.contains("supported: .glb, .gltf, .blend"), "{err}");
-    assert!(err.contains("Closest supported format is .glb"), "{err}");
-    assert!(err.contains("Blender"), "{err}");
-
-    // Every supported scene format still writes, and extensions stay case-insensitive.
-    for ext in [
-        "glb", "GLB", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf",
-        "x3d", "wrl", "vox", "dxf", "step", "stp", "png", "svg",
-    ] {
-        let bytes = scene
-            .export_scene_bytes(ext)
-            .unwrap_or_else(|e| panic!("{ext}: {e}"));
-        assert!(!bytes.is_empty(), "{ext}");
+#[test]
+fn an_unsupported_extension_is_led_to_the_closest_supported_one() {
+    // Relatives of a format, slips of one key, and names that are near to none. "stx" is as close
+    // to STL as it is to STP.
+    let routes = [
+        ("fbx", Some("glb")),
+        ("FBX", Some("glb")),
+        (".fbx", Some("glb")),
+        ("3ds", Some("glb")),
+        ("usd", Some("usda")),
+        ("vrml", Some("wrl")),
+        ("stepp", Some("step")),
+        ("glx", Some("glb")),
+        ("ob", Some("obj")),
+        ("stx", None),
+        ("unrelated", None),
+        ("", None),
+    ];
+    for (kind, export) in exporters() {
+        for (ext, closest) in routes {
+            let why = export(ext).expect_err("an unsupported extension");
+            let plain = ext.trim_start_matches('.').to_lowercase();
+            assert!(why.contains(&format!("unsupported {kind} extension '.{plain}'")), "{kind} to {ext:?}: {why}");
+            let offered = why.split_once("Closest supported format is .").map(|(_, rest)| rest);
+            match closest {
+                Some(target) => assert!(offered.is_some_and(|o| o.starts_with(&format!("{target}."))), "{kind}: {why}"),
+                None => assert_eq!(offered, None, "{kind} to {ext:?}: {why}"),
+            }
+            assert_eq!(why.contains("Blender"), plain == "fbx", "only FBX has a detour: {why}");
+        }
     }
+}
+
+#[test]
+fn a_refused_export_to_a_path_names_the_route_and_leaves_no_file() {
+    let block = sculta_core::primitives::make_box(1.0, 2.0, 3.0, 1);
+    let path = std::env::temp_dir().join(format!("sculta_refused_{}.fbx", std::process::id()));
+    let by_mesh = sculta_core::export::export_mesh(&block, &path).expect_err("no FBX writer");
+    let mut scene = Scene::new();
+    scene.set_part("block", block).expect("a box");
+    let by_scene = scene.export_scene_path(&path).expect_err("no FBX writer").to_string();
+    for why in [&by_mesh, &by_scene] {
+        assert!(why.contains("Closest supported format is .glb."), "{why}");
+    }
+    // Only an export to a path can go through Blender itself.
+    assert_eq!(supported_in(&by_scene)[..3], ["glb", "gltf", "blend"]);
+    assert!(!path.exists(), "a refused export left {}", path.display());
 }
 
 #[test]
 fn issue_795_scale_invariant_selectors_and_uppercase_coord_axes() {
     use sculta_core::boolean::{boolean_op, BoolOp};
-    use sculta_core::math::Vec3;
     use sculta_core::primitives::make_box;
     use sculta_core::selector::{EdgeSelector, FaceSelector};
 
@@ -2077,41 +2082,82 @@ fn issue_799_inset_merges_coplanar_regions_on_boolean_and_bisected_faces() {
     assert_eq!(l_rims, 6);
 }
 
-#[test]
-fn issue_775_extrude2d_rejects_holes_outside_touching_or_overlapping() {
-    use sculta_core::curves::make_extrude_2d_with_holes;
-    let outer = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
-    let sq = |x0: f64, y0: f64, x1: f64, y1: f64| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-    for (holes, needle) in [
-        (vec![sq(5.0, 5.0, 6.0, 6.0)], "hole 0 must lie strictly inside"),
-        (vec![sq(0.0, 1.0, 1.0, 2.0)], "hole 0 must lie strictly inside"),
-        (vec![sq(3.0, 1.0, 5.0, 2.0)], "hole 0 must lie strictly inside"),
-        (
-            vec![sq(1.0, 1.0, 2.5, 2.0), sq(2.0, 1.0, 3.0, 2.0)],
-            "holes 0 and 1 overlap",
-        ),
-        (
-            vec![sq(1.0, 1.0, 2.0, 2.0), sq(2.0, 1.0, 3.0, 2.0)],
-            "holes 0 and 1 overlap",
-        ),
-        (
-            vec![sq(1.0, 1.0, 3.0, 3.0), sq(1.5, 1.5, 2.5, 2.5)],
-            "holes 0 and 1 overlap",
-        ),
-    ] {
-        let err = make_extrude_2d_with_holes(&outer, &holes, 0.0, 1.0, 1).unwrap_err();
-        assert!(err.contains(needle), "{holes:?}: {err}");
+/// Two triangles that share the edge from `(0, 0, 0)` to `(3, 1, 0)`, folded along it by `fold`
+/// radians, behind a third triangle that touches neither.
+fn hinge(fold: f64) -> PolyMesh {
+    let (pin, side) = (Vec3::new(3.0, 1.0, 0.0), Vec3::new(-1.0, 3.0, 0.0).normalized());
+    let mut m = PolyMesh::new();
+    m.verts = vec![
+        Vec3::new(9.0, 0.0, 0.0),
+        Vec3::new(9.0, 1.0, 0.0),
+        Vec3::new(8.0, 0.0, 0.0),
+        Vec3::ZERO,
+        pin,
+        pin * 0.5 - side,
+        pin * 0.5 + side * fold.cos() + Vec3::Z * fold.sin(),
+    ];
+    for corners in [[0, 1, 2], [5, 4, 3], [6, 3, 4]] {
+        m.add_face(corners.to_vec(), 1, None);
     }
-    let valid = make_extrude_2d_with_holes(
-        &outer,
-        &[sq(0.5, 0.5, 1.5, 1.5), sq(2.0, 2.0, 3.0, 3.0)],
-        0.0,
-        1.0,
-        1,
-    )
-    .expect("two disjoint interior holes");
-    let inv = MeshInvariants::compute(&valid);
-    assert!(inv.watertight && (inv.volume - 14.0).abs() < 1e-6, "{inv:?}");
+    m
+}
+
+#[test]
+fn planar_triangle_joins_pair_the_two_sides_of_a_flat_hinge() {
+    let flat = hinge(0.0);
+    let joins = flat.planar_triangle_joins(&[0, 1, 2], 0.01).expect("three triangles");
+    let [join] = joins[..] else { panic!("one pair expected: {joins:?}") };
+    assert_eq!(join.faces, [1, 2]);
+    // Each corner of the quad is named twice: as a vertex, and as a corner of one of the faces.
+    assert_eq!(join.corners.map(|(face, corner)| flat.faces[face].verts[corner]), join.verts);
+    let quad = join.verts.map(|v| flat.verts[v]);
+    for i in 0..4 {
+        let (at, next, after) = (quad[i], quad[(i + 1) % 4], quad[(i + 2) % 4]);
+        assert!((next - at).cross(after - next).z > 0.0, "not convex and counter-clockwise: {quad:?}");
+    }
+    // Half the product of the diagonals: the hinge, and the two tips at distance 1 from it.
+    let area = 0.5 * (quad[2] - quad[0]).cross(quad[3] - quad[1]).z;
+    assert!((area - 10f64.sqrt()).abs() < 1e-12, "area {area}");
+}
+
+#[test]
+fn planar_triangle_joins_need_a_fold_below_the_limit_and_equal_attributes() {
+    let joined = |m: &PolyMesh, limit: f64| match m.planar_triangle_joins(&[2, 1], limit) {
+        Ok(joins) => !joins.is_empty(),
+        Err(e) => panic!("limit {limit}: {e}"),
+    };
+    for fold in [0.0, 0.03, 0.4, 1.2] {
+        for m in [hinge(fold), hinge(-fold)] {
+            assert!(joined(&m, fold + 1e-3), "a fold of {fold} is below the limit");
+            assert!(!joined(&m, (fold - 1e-3).max(0.0)), "a fold of {fold} is not");
+        }
+    }
+
+    // UVs projected from above agree on the hinge. Then one thing at a time is spoiled on face 2,
+    // whose corners 1 and 2 lie on the hinge.
+    let mut mapped = hinge(0.0);
+    let from_above: Vec<[f32; 2]> = mapped.verts.iter().map(|p| [p.x as f32 / 9.0, p.y as f32 / 9.0]).collect();
+    for face in &mut mapped.faces {
+        face.uvs = face.verts.iter().map(|&v| from_above[v]).collect();
+    }
+    let spoiled = |change: &dyn Fn(&mut sculta_core::mesh::Face)| {
+        let mut m = mapped.clone();
+        change(&mut m.faces[2]);
+        joined(&m, 0.01)
+    };
+    assert!(spoiled(&|_| ()), "the UVs agree on the hinge");
+    assert!(spoiled(&|f| f.uvs[0][0] += 0.5), "the tip is not on the hinge");
+    for end in [1, 2] {
+        assert!(!spoiled(&|f| f.uvs[end][1] += 0.125), "a UV seam at corner {end}");
+    }
+    assert!(!spoiled(&|f| f.uvs.clear()), "UVs on one face only");
+    assert!(!spoiled(&|f| f.mat_id = 3), "two materials");
+
+    let flat = hinge(0.0);
+    for limit in [-1e-3, f64::NAN, f64::INFINITY] {
+        assert!(flat.planar_triangle_joins(&[1, 2], limit).is_err(), "limit {limit}");
+    }
+    assert!(flat.planar_triangle_joins(&[1, 3], 0.01).is_err(), "face 3 does not exist");
 }
 
 #[test]
@@ -2195,7 +2241,6 @@ fn issue_829_pinched_vertex_skips_bad_edge_diagnosis_with_identical_message() {
     assert!(!err.contains("bad edge"), "pinched vertex has no bad edges: {err}");
 
     let mut loose = Scene::new();
-    loose.strict_manifold = false;
     loose.set_part("p", pinched).unwrap();
     let obs = loose.observe(0.0, None);
     assert!(!obs.ok);
@@ -2345,34 +2390,32 @@ fn issue_820_indexed_triangles_export_and_glb_roundtrip() {
 }
 
 #[test]
-fn issue_767_gear_shell_survives_tooth_neck_pinch_band() {
-    for (z, m, h, band) in [
-        (20_usize, 0.1, 0.3, [0.074, 0.078, 0.082, 0.086, 0.088]),
-        (8, 0.1, 0.5, [0.089, 0.091, 0.093, 0.095, 0.097]),
-        (12, 0.1, 0.5, [0.095, 0.097, 0.099, 0.101, 0.103]),
-    ] {
-        let g = sculta_core::primitives::make_gear(z, m, h, 20.0, 0.0, 1).unwrap();
-        let g_vol = MeshInvariants::compute(&g).volume;
-        let mut prev_vol = 0.0;
-        for t in band {
-            for open in [true, false] {
-                let shelled = sculta_core::ops::shell_solid(&g, t, open, 2)
-                    .unwrap_or_else(|e| panic!("gear({z}, m={m})|shell({t}, open={open}): {e}"));
-                let inv = MeshInvariants::compute(&shelled);
-                assert!(
-                    inv.watertight
-                        && inv.consistent_winding
-                        && inv.non_manifold_edges == 0
-                        && inv.boundary_edges == 0,
-                    "gear({z})|shell({t}, open={open}): {inv:?}"
-                );
-                assert!(inv.volume > 0.0 && inv.volume < g_vol);
-                if open {
-                    assert!(inv.volume >= prev_vol, "wall volume must grow with thickness");
-                    prev_vol = inv.volume;
-                }
-            }
+fn shelling_gears_with_narrow_tooth_necks_keeps_a_solid() {
+    use sculta_core::ops::shell_solid;
+    // Gears, and walls for which the inward offset of a tooth pinches off at its neck.
+    let gears = [(20, 0.3, 0.074..=0.088), (8, 0.5, 0.089..=0.097), (12, 0.5, 0.095..=0.103)];
+    for (teeth, height, necks) in gears {
+        let gear = sculta_core::primitives::make_gear(teeth, 0.1, height, 20.0, 0.0, 1).expect("gear");
+        let solid_gear = MeshInvariants::compute(&gear).volume;
+        let (from, to) = necks.into_inner();
+        let material = |open_top: bool| -> Vec<f64> {
+            let walls = (0..=6).map(|i| from + (to - from) * f64::from(i) / 6.0);
+            walls
+                .map(|wall| {
+                    let what = format!("{teeth} teeth, wall {wall:.4}, open top: {open_top}");
+                    let hollow = shell_solid(&gear, wall, open_top, 2).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let seen = MeshInvariants::compute(&hollow);
+                    let defects = (seen.boundary_edges, seen.non_manifold_edges);
+                    assert!(seen.watertight && seen.consistent_winding && defects == (0, 0), "{what}: {seen:?}");
+                    seen.volume
+                })
+                .collect()
+        };
+        let (cup, closed) = (material(true), material(false));
+        for volume in cup.iter().chain(&closed) {
+            assert!(*volume > 0.0 && *volume < solid_gear, "{teeth} teeth: {volume} of {solid_gear}");
         }
+        assert!(cup.is_sorted(), "{teeth} teeth: a thicker wall has less material: {cup:?}");
     }
 }
 
@@ -2515,11 +2558,14 @@ fn issue_146_svg_blueprint_hlr_and_adaptive_vol() {
 fn issue_845_obj_import_handles_cr_only_records() {
     use sculta_core::import::{read_obj_bytes, read_obj_bytes_with_opts, read_obj_parts};
 
-    for eol in ["\r", "\n", "\r\n"] {
-        let obj = ["v 0 0 0", "v 1 0 0", "v 0 1 0", "f 1 2 3"].join(eol);
+    // One quad, with each of the three record endings that OBJ files use.
+    for eol in ["\n", "\r\n", "\r"] {
+        let mut obj = ["v 0 0 0.5", "v 2.5 0 0.5", "v 2.5 1.5 0.5", "v 0 1.5 0.5", "f 1 2 3 4"]
+            .join(eol);
+        obj.push_str(eol);
         let mesh = read_obj_bytes(obj.as_bytes()).unwrap_or_else(|e| panic!("eol={eol:?}: {e}"));
-        assert_eq!(mesh.verts.len(), 3);
-        assert_eq!(mesh.faces.len(), 1);
+        assert_eq!(mesh.verts.len(), 4, "eol={eol:?}");
+        assert_eq!(mesh.faces.len(), 1, "eol={eol:?}");
 
         let parts = read_obj_parts(obj.as_bytes()).unwrap_or_else(|e| panic!("parts eol={eol:?}: {e}"));
         assert_eq!(parts.len(), 1);
@@ -2538,9 +2584,13 @@ fn issue_838_839_bevel_all_skips_flat_diagonals_and_rim_warns_skipped_holes() {
     use sculta_core::ops::bevel_edges_with_warning;
     use sculta_core::selector::EdgeSelector;
 
-    let outer = vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)];
-    let hole = vec![(1.0, 1.0), (1.0, 2.0), (3.0, 2.0), (3.0, 1.0)];
-    let plate = make_extrude_2d_with_holes(&outer, &[hole], 0.0, 0.6, 1).expect("plate");
+    // A 3 x 1.25 plate, 0.2 thick, with one 0.75 x 0.5 hole wound against the outline.
+    let outline = [(0.0, 0.0), (3.0, 0.0), (3.0, 1.25), (0.0, 1.25)];
+    let hole = vec![(0.5, 0.375), (0.5, 0.875), (1.25, 0.875), (1.25, 0.375)];
+    let plate = make_extrude_2d_with_holes(&outline, &[hole], 0.0, 0.2, 1).expect("plate");
+    // Each rim edge loses a triangle of w^2 / 2 per unit length, on the top and on the bottom:
+    // w^2 * (outline perimeter + hole perimeter) = 0.02^2 * (8.5 + 2.5).
+    let removed = 0.02 * 0.02 * (8.5 + 2.5);
     let orig_vol = MeshInvariants::compute(&plate).volume;
 
     // #838: EdgeSelector::All and Horizontal skip coplanar (<2 deg) triangulation diagonals,
@@ -2555,13 +2605,13 @@ fn issue_838_839_bevel_all_skips_flat_diagonals_and_rim_warns_skipped_holes() {
     assert_eq!(inv_all.verts, inv_sharp.verts);
     assert_eq!(inv_all.faces, inv_sharp.faces);
     assert!((inv_all.volume - inv_sharp.volume).abs() < 1e-9);
-    assert!(((orig_vol - inv_all.volume) - 0.008).abs() < 1e-4);
+    assert!(((orig_vol - inv_all.volume) - removed).abs() < 1e-4);
 
     let (bev_h, _) =
         bevel_edges_with_warning(&plate, &EdgeSelector::Horizontal, 0.02, 1, 3).expect("horiz");
     let inv_h = MeshInvariants::compute(&bev_h);
     assert!(inv_h.watertight);
-    assert!(((orig_vol - inv_h.volume) - 0.008).abs() < 1e-4);
+    assert!(((orig_vol - inv_h.volume) - removed).abs() < 1e-4);
 
     // #839: top_rim / bottom_rim / outer_rim report a helpful warning when skipping hole rims.
     for (sel, expected_sel, expected_hint) in [
@@ -2580,110 +2630,92 @@ fn issue_838_839_bevel_all_skips_flat_diagonals_and_rim_warns_skipped_holes() {
 }
 
 #[test]
-fn issue_853_planar_triangle_joins_plans_corners_angle_uv_and_mat() {
-    use sculta_core::math::Vec3;
-    use sculta_core::mesh::PolyMesh;
+fn extrusion_holes_must_be_inside_and_apart() {
+    use sculta_core::curves::make_extrude_2d_with_holes;
 
-    let make_pair = |z3: f64| {
-        let mut m = PolyMesh::new();
-        for (x, y, z) in [
-            (0.0, 0.0, 0.0),
-            (2.0, 0.0, 0.0),
-            (2.0, 1.0, 0.0),
-            (0.0, 1.0, z3),
-        ] {
-            m.add_vert(Vec3::new(x, y, z));
-        }
-        m.add_face(vec![0, 1, 2], 0, None);
-        m.add_face(vec![0, 2, 3], 0, None);
-        m
+    let square = |x: f64, y: f64, side: f64| {
+        vec![(x, y), (x + side, y), (x + side, y + side), (x, y + side)]
     };
+    let outline = square(0.0, 0.0, 4.0);
+    for (case, holes, phrase) in [
+        ("outside", vec![square(5.0, 1.0, 1.0)], "hole 0 must lie strictly inside"),
+        ("touching", vec![square(3.0, 1.0, 1.0)], "hole 0 must lie strictly inside"),
+        ("crossing", vec![square(3.5, 1.0, 1.0)], "hole 0 must lie strictly inside"),
+        (
+            "overlapping",
+            vec![square(1.0, 1.0, 1.0), square(1.5, 1.5, 1.0)],
+            "holes 0 and 1 overlap",
+        ),
+        (
+            "side by side",
+            vec![square(1.0, 1.0, 1.0), square(2.0, 1.0, 1.0)],
+            "holes 0 and 1 overlap",
+        ),
+        ("nested", vec![square(1.0, 1.0, 2.0), square(1.5, 1.5, 0.5)], "holes 0 and 1 overlap"),
+    ] {
+        let err = make_extrude_2d_with_holes(&outline, &holes, 0.0, 1.0, 1).expect_err(case);
+        assert!(err.contains(phrase), "{case}: {err}");
+    }
 
-    let m = make_pair(0.0);
-    let plans = m.planar_triangle_joins(&[0, 1], 0.05).unwrap();
-    assert_eq!(plans.len(), 1);
-    let q = plans[0];
-    assert_eq!(q.faces, [0, 1]);
-    assert_eq!(q.verts, [2, 3, 0, 1]);
-    assert_eq!(q.corners, [(0, 2), (1, 2), (0, 0), (0, 1)]);
-
-    // Exclusive angle limit: 0.0 admits no pair.
-    assert!(m.planar_triangle_joins(&[0, 1], 0.0).unwrap().is_empty());
-
-    // Raising vertex 3 by 0.2 along Z produces ~0.22 rad dihedral angle.
-    let bent = make_pair(0.2);
-    assert!(bent.planar_triangle_joins(&[0, 1], 0.05).unwrap().is_empty());
-    assert_eq!(bent.planar_triangle_joins(&[0, 1], 0.4).unwrap().len(), 1);
-
-    // Different materials block the join.
-    let mut diff_mat = make_pair(0.0);
-    diff_mat.faces[1].mat_id = 1;
-    assert!(diff_mat.planar_triangle_joins(&[0, 1], 0.05).unwrap().is_empty());
-
-    // Continuous UVs allow the join; a seam discontinuity across the shared diagonal blocks it.
-    let mut uv_ok = make_pair(0.0);
-    uv_ok.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
-    uv_ok.faces[1].uvs = vec![[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    assert_eq!(uv_ok.planar_triangle_joins(&[0, 1], 0.05).unwrap().len(), 1);
-
-    let mut uv_seam = uv_ok;
-    uv_seam.faces[1].uvs[1] = [2.0, 1.0];
-    assert!(uv_seam.planar_triangle_joins(&[0, 1], 0.05).unwrap().is_empty());
-
-    // Invalid inputs return errors.
-    assert!(m.planar_triangle_joins(&[0, 1], -0.1).is_err());
-    assert!(m.planar_triangle_joins(&[0, 1], f64::NAN).is_err());
-    assert!(m.planar_triangle_joins(&[0, 99], 0.1).is_err());
+    let holes = [square(0.5, 0.5, 1.0), square(2.5, 2.0, 1.0)];
+    let plate = make_extrude_2d_with_holes(&outline, &holes, 0.0, 1.0, 1).expect("two holes");
+    let inv = MeshInvariants::compute(&plate);
+    assert!(inv.watertight, "{inv:?}");
+    assert!((inv.volume - (16.0 - 2.0)).abs() < 1e-6, "{}", inv.volume);
 }
 
 #[test]
 fn issue_850_facets_mitred_roof_winding_check_and_tags() {
     use sculta_core::invariants::MeshInvariants;
-    use sculta_core::math::Vec3;
     use sculta_core::primitives::make_facets;
 
+    // Two roof planes over x = -2.4..2.4 that meet in a level ridge at x = 0, 0.7 above the eaves.
+    const RUN: f64 = 2.4;
+    const RISE: f64 = 0.7;
+    const THICKNESS: f64 = 0.18;
+    let ridge_height = 2.0 + RISE;
     let pts = vec![
-        Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(4.0, 0.0, 1.0),
-        Vec3::new(8.0, 0.0, 0.0),
-        Vec3::new(0.0, 3.0, 0.0),
-        Vec3::new(4.0, 3.0, 1.0),
-        Vec3::new(8.0, 3.0, 0.0),
+        Vec3::new(-RUN, 0.0, 2.0),
+        Vec3::new(-RUN, 5.5, 2.0),
+        Vec3::new(0.0, 0.0, ridge_height),
+        Vec3::new(0.0, 5.5, ridge_height),
+        Vec3::new(RUN, 0.0, 2.0),
+        Vec3::new(RUN, 5.5, 2.0),
     ];
-    let faces = vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]];
-    let tags = vec!["south".to_string(), "north".to_string()];
+    let faces = vec![vec![0, 2, 3, 1], vec![2, 4, 5, 3]];
+    let tags = vec!["west".to_string(), "east".to_string()];
 
-    let roof = make_facets(&pts, &faces, Some(0.2), 0.0, Some(&tags), 1).expect("roof");
+    let roof = make_facets(&pts, &faces, Some(THICKNESS), 0.0, Some(&tags), 1).expect("roof");
     let inv = MeshInvariants::compute(&roof);
     assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
     assert_eq!(inv.genus, 0);
 
-    // Check exact mitre height at the ridge (x=4): vertical half-offset = 0.1 * sqrt(153) / 12.
-    let expected_dz = 0.1 * (153.0_f64).sqrt() / 12.0;
+    // On the mitre, half the thickness measured along the vertical is t/2 / cos(slope).
+    let expected_dz = THICKNESS / 2.0 * RUN.hypot(RISE) / RUN;
     let ridge_z: Vec<f64> = roof
         .verts
         .iter()
-        .filter(|v| (v.x - 4.0).abs() < 1e-6 && v.y.abs() < 1e-6)
+        .filter(|v| v.x.abs() < 1e-6 && v.y.abs() < 1e-6)
         .map(|v| v.z)
         .collect();
     assert_eq!(ridge_z.len(), 2, "ridge_z={ridge_z:?}");
     let z_lo = ridge_z[0].min(ridge_z[1]);
     let z_hi = ridge_z[0].max(ridge_z[1]);
-    assert!((z_hi - (1.0 + expected_dz)).abs() < 1e-9, "z_hi={z_hi}");
-    assert!((z_lo - (1.0 - expected_dz)).abs() < 1e-9, "z_lo={z_lo}");
+    assert!((z_hi - (ridge_height + expected_dz)).abs() < 1e-9, "z_hi={z_hi}");
+    assert!((z_lo - (ridge_height - expected_dz)).abs() < 1e-9, "z_lo={z_lo}");
 
     assert_eq!(
-        roof.faces.iter().filter(|f| f.has_tag("south")).count(),
+        roof.faces.iter().filter(|f| f.has_tag("west")).count(),
         2
     );
     assert_eq!(
-        roof.faces.iter().filter(|f| f.has_tag("north")).count(),
+        roof.faces.iter().filter(|f| f.has_tag("east")).count(),
         2
     );
 
     // Reversed winding on face 1 must error naming both faces.
-    let bad_faces = vec![vec![0, 1, 4, 3], vec![1, 4, 5, 2]];
-    let err = make_facets(&pts, &bad_faces, Some(0.2), 0.0, None, 2).unwrap_err();
+    let bad_faces = vec![vec![0, 2, 3, 1], vec![3, 5, 4, 2]];
+    let err = make_facets(&pts, &bad_faces, Some(THICKNESS), 0.0, None, 2).unwrap_err();
     assert!(
         err.contains("face 1") && err.contains("face 0"),
         "expected winding error naming faces, got: {err}"
@@ -2698,8 +2730,6 @@ fn issue_850_facets_mitred_roof_winding_check_and_tags() {
 #[test]
 fn issue_852_grid_on_faces_clips_leaning_tapered_and_holed_faces() {
     use sculta_core::curves::make_extrude_2d_with_holes;
-    use sculta_core::invariants::MeshInvariants;
-    use sculta_core::math::Vec3;
     use sculta_core::ops::{grid_on_faces, FaceGridOptions};
     use sculta_core::primitives::make_facets;
     use sculta_core::selector::FaceSelector;

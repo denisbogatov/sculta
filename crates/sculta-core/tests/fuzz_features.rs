@@ -348,21 +348,21 @@ fn fuzz_negative_shapes_no_false_cylinders() {
         assert!(f.cylinders.is_empty(), "cone_{i} (r0={r0:.2}, r1={r1:.2}, h={h:.2}) false cyl: {:?}", f.cylinders);
     }
 
-    // 2. Beveled boxes (90deg fillets & 45deg rim chamfers must NOT trigger false cylinders)
+    // 2. Bevelled boxes: chamfers and quarter-round fillets are not cylinders
     for segs in 1..=4 {
         let b = make_box(3.0, 2.0, 1.5, 1);
-        for selector in [
-            EdgeSelector::Vertical,
-            EdgeSelector::TopRim,
-            EdgeSelector::BottomRim,
-            EdgeSelector::All,
+        for (name, sel) in [
+            ("vertical", EdgeSelector::Vertical),
+            ("top_rim", EdgeSelector::TopRim),
+            ("bottom_rim", EdgeSelector::BottomRim),
+            ("all", EdgeSelector::All),
         ] {
-            let bev = bevel_edges(&b, &selector, 0.25, segs, 2).unwrap();
+            let bev = bevel_edges(&b, &sel, 0.25, segs, 2).unwrap();
             let f = extract_features(&bev);
-            assert_features_sane(&format!("bevel_{selector:?}_{segs}"), &f);
+            assert_features_sane(&format!("box_bevel_{name}_{segs}"), &f);
             assert!(
                 f.cylinders.is_empty(),
-                "bevel {selector:?} segs={segs} false cyl: {:?}",
+                "{name} bevel with {segs} segment(s) false cyl: {:?}",
                 f.cylinders
             );
         }

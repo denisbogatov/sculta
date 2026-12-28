@@ -1,111 +1,91 @@
-//! `icosphere(r, subdiv=)` in Sculta-Pipe: levels, placement, determinism and validation.
-
-use sculta_core::{MeshInvariants, Observation, Scene};
+//! `icosphere` in both dialects: levels, placement and refused arguments.
+use sculta_core::{math::Vec3, MeshInvariants, PolyMesh, Scene};
 use sculta_lang::{eval_script, Dialect};
 
-fn eval_strict(script: &str) -> (Scene, Observation) {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    let obs = eval_script(&mut s, Dialect::Pipe, script)
-        .unwrap_or_else(|e| panic!("script failed:\n{script}\nerr: {e}"));
-    assert!(obs.ok, "expected ok observation, got: {}", obs.text);
-    (s, obs)
-}
-
-fn eval_err(script: &str) -> String {
-    let mut s = Scene::new();
-    eval_script(&mut s, Dialect::Pipe, script).expect_err("invalid icosphere arguments")
-}
-
-#[test]
-fn icosphere_levels_and_invariants() {
-    let (s, obs) = eval_strict("ico = icosphere(1)");
-    assert!(
-        obs.warnings.is_empty(),
-        "unexpected warnings: {:?}",
-        obs.warnings
-    );
-    let m = s.get_part("ico").expect("ico part");
-    assert_eq!((m.verts.len(), m.faces.len()), (42, 80), "default subdiv=1");
-    let inv = MeshInvariants::compute(m);
-    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
-    assert_eq!(inv.genus, 0);
-
-    let (s, _) = eval_strict("ico = icosphere(2, subdiv=0)");
-    assert_eq!(s.get_part("ico").expect("ico part").faces.len(), 20);
-    let (s, _) = eval_strict("ico = icosphere(2, level=2)");
-    assert_eq!(s.get_part("ico").expect("ico part").faces.len(), 320);
-    let (s, _) = eval_strict("ico = icosphere(2, subdiv=5)");
-    assert_eq!(s.get_part("ico").expect("ico part").faces.len(), 20480);
-
-    assert!(sculta_lang::SPEC_PIPE.contains("icosphere(r,subdiv=1)"));
-}
-
-#[test]
-fn icosphere_placement_and_determinism() {
-    let (s, _) = eval_strict("ico = icosphere(1, z0=2)");
-    let bb = s.get_part("ico").expect("ico part").aabb();
-    assert!(
-        (bb.min.z - 2.0).abs() < 1e-12,
-        "z0 rests the bottom at 2: {bb:?}"
-    );
-
-    let (s, _) = eval_strict("ico = icosphere(1, at=(1, 2, 3))");
-    let c = s.get_part("ico").expect("ico part").aabb().center();
-    assert!(
-        (c.x - 1.0).abs() < 1e-12 && (c.y - 2.0).abs() < 1e-12 && (c.z - 3.0).abs() < 1e-12,
-        "at= centers the icosphere: {c:?}"
-    );
-
-    let (a, _) = eval_strict("ico = icosphere(1.5, subdiv=2)");
-    let (b, _) = eval_strict("ico = icosphere(1.5, subdiv=2)");
-    assert_eq!(
-        a.get_part("ico").expect("ico part").verts,
-        b.get_part("ico").expect("ico part").verts
-    );
-    assert_eq!(
-        a.get_part("ico").expect("ico part").faces.len(),
-        b.get_part("ico").expect("ico part").faces.len()
-    );
-}
-
-#[test]
-fn icosphere_rejects_invalid_arguments() {
-    let e = eval_err("ico = icosphere(1, subdiv=6)");
-    assert!(e.contains("81920 faces"), "{e}");
-    assert!(e.contains("exceeds max subdiv 5"), "{e}");
-
-    let e = eval_err("ico = icosphere(1, subdiv=2.5)");
-    assert!(e.contains("whole numbers"), "{e}");
-
-    let e = eval_err("ico = icosphere(0)");
-    assert!(e.contains("positive radius"), "{e}");
-
-    let e = eval_err("ico = icosphere(1, 2, 3)");
-    assert!(e.contains("at most 2 positional"), "{e}");
-}
-
-#[test]
-fn compact_ico_matches_pipe_and_rejects_invalid_levels() {
-    let (pipe, _) = eval_strict("p = icosphere(2, 2, z0=3)");
+/// Run a one-line script and return the part that it defines. It is an error if there is a warning
+/// or any other part.
+fn ball(dialect: Dialect, line: &str) -> Result<PolyMesh, String> {
     let mut scene = Scene::new();
-    eval_script(&mut scene, Dialect::Compact, "new p ico 2 2 z0 3").expect("compact ico");
-    assert_eq!(
-        scene.get_part("p").expect("p part").verts,
-        pipe.get_part("p").expect("p part").verts
-    );
-    for level in ["-1", "1.5", "6"] {
-        let code = format!("new p icosphere 2 {level}");
-        let err = eval_script(&mut scene, Dialect::Compact, &code)
-            .expect_err("invalid icosphere arguments");
-        assert!(
-            err.contains(if level == "6" {
-                "81920 faces"
-            } else {
-                "whole numbers"
-            }),
-            "{err}"
-        );
-        assert_eq!(scene.get_part("p").expect("p part").faces.len(), 320);
+    scene.strict_manifold = true;
+    let report = eval_script(&mut scene, dialect, line)?;
+    match &scene.part_names()[..] {
+        [name] if report.warnings.is_empty() => {
+            scene.get_part(name).map(|mesh| PolyMesh::clone(mesh)).map_err(|e| e.to_string())
+        }
+        names => Err(format!("parts {names:?} with warnings {:?}", report.warnings)),
+    }
+}
+
+fn pipe(arguments: &str) -> PolyMesh {
+    let line = format!("marble = icosphere({arguments})");
+    ball(Dialect::Pipe, &line).unwrap_or_else(|e| panic!("{line}: {e}"))
+}
+
+#[test]
+fn each_level_splits_every_face_in_four_and_stays_on_the_sphere() {
+    let radius: f64 = 1.5;
+    let mut inside = 0.0;
+    // Every way to name the level, from the plain icosahedron to the finest.
+    for (level, arguments) in ["1.5, 0", "1.5", "radius=1.5, level=2", "1.5, subdiv=3", "1.5, 4", "1.5, levels=5"].iter().enumerate() {
+        let marble = pipe(arguments);
+        let faces = 20 << (2 * level);
+        // Three edges to two triangles, so on a sphere the vertices are half the faces and two.
+        assert_eq!((marble.faces.len(), marble.verts.len()), (faces, faces / 2 + 2), "icosphere({arguments})");
+        let furthest_off = marble.verts.iter().map(|v| (v.len() - radius).abs()).fold(0.0, f64::max);
+        assert!(furthest_off < 1e-12, "icosphere({arguments}): {furthest_off} off the sphere");
+        let solid = MeshInvariants::compute(&marble);
+        assert!(solid.is_valid_solid() && (solid.components, solid.genus) == (1, 0), "{solid:?}");
+        // Each level fills more of the sphere, and none sticks out of it.
+        let sphere = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+        assert!(solid.volume > inside && solid.volume < sphere, "icosphere({arguments}): {}", solid.volume);
+        inside = solid.volume;
+    }
+}
+
+#[test]
+fn placement_only_moves_the_ball_and_reruns_agree() {
+    let plain = pipe("1.25, 3");
+    assert_eq!(plain.geometry_fingerprint(), pipe("1.25, 3").geometry_fingerprint(), "two runs differ");
+    // `at` places the centre, `z0` the lowest point.
+    for (placement, by) in [
+        ("at=(3, -2, 5)", Vec3::new(3.0, -2.0, 5.0)),
+        ("z0=2", Vec3::Z * (2.0 - plain.aabb().min.z)),
+    ] {
+        let placed = pipe(&format!("1.25, 3, {placement}"));
+        let strays = placed.verts.iter().zip(&plain.verts).filter(|(p, q)| (**p - **q - by).len() > 1e-12);
+        assert_eq!((placed.verts.len(), strays.count()), (plain.verts.len(), 0), "{placement}");
+    }
+}
+
+#[test]
+fn bad_arguments_say_what_is_accepted() {
+    for (arguments, reason) in [
+        ("1, 2, 3", "at most 2 positional"),
+        ("0", "positive radius"),
+        ("-1", "positive radius"),
+        ("1, -1", "whole numbers"),
+        ("1, 1.5", "whole numbers"),
+        ("1, 6", "81920 faces"),
+        ("1, levels=6", "exceeds max subdiv 5"),
+    ] {
+        let refusal = ball(Dialect::Pipe, &format!("marble = icosphere({arguments})"));
+        let why = refusal.map(drop).expect_err(arguments);
+        assert!(why.contains(reason), "icosphere({arguments}): {why}");
+    }
+}
+
+#[test]
+fn compact_makes_the_same_ball_and_keeps_it_when_a_later_one_is_refused() {
+    for word in ["ico", "icosphere"] {
+        let compact = ball(Dialect::Compact, &format!("new marble {word} 2 2 z0 3")).expect(word);
+        assert_eq!(compact.geometry_fingerprint(), pipe("2, 2, z0=3").geometry_fingerprint(), "{word}");
+    }
+    let mut scene = Scene::new();
+    eval_script(&mut scene, Dialect::Compact, "new marble ico 2 2").expect("a ball");
+    let before = scene.get_part("marble").expect("marble").geometry_fingerprint();
+    for (level, reason) in [("-1", "whole numbers"), ("1.5", "whole numbers"), ("6", "81920 faces")] {
+        let refusal = eval_script(&mut scene, Dialect::Compact, &format!("new marble icosphere 2 {level}"));
+        assert!(refusal.as_ref().is_err_and(|e| e.contains(reason)), "level {level}: {:?}", refusal.err());
+        assert_eq!(scene.get_part("marble").expect("marble").geometry_fingerprint(), before, "level {level}");
     }
 }

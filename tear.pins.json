@@ -328,24 +328,6 @@
       "token": "tpbt1_VFBCVAEBTngcynnD7pkBAAQGAAAAACOigEo"
     },
     {
-      "id": "bevel-argument",
-      "kind": "bug",
-      "file": "tests/operation-arguments.tear.ts",
-      "token": "tpbt1_VFBCVAEBRgwJutMaEAEBAAALAAAAAFLk1eQ"
-    },
-    {
-      "id": "decimate-argument",
-      "kind": "bug",
-      "file": "tests/operation-arguments.tear.ts",
-      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAoLAAAAAFX6uZQ"
-    },
-    {
-      "id": "remesh-argument",
-      "kind": "bug",
-      "file": "tests/operation-arguments.tear.ts",
-      "token": "tpbt1_VFBCVAEBc5J4RuamU74BAAMLAAAAAPmQGGY"
-    },
-    {
       "id": "step-allow-partial",
       "kind": "bug",
       "file": "crates/sculta-cad/tests/step-import.tear.ts",
@@ -442,45 +424,9 @@
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIDAAAAAOAf9E8"
     },
     {
-      "id": "script-bom-compact",
-      "kind": "bug",
-      "file": "tests/script-bom.tear.ts",
-      "token": "tpbt1_VFBCVAEB4gU53tq262QBAAIEAAAAABcKAkw"
-    },
-    {
-      "id": "script-bom-pipe",
-      "kind": "bug",
-      "file": "tests/script-bom.tear.ts",
-      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAEAAAAAINhBJ0"
-    },
-    {
       "id": "point-coordinate-type",
       "kind": "bug",
       "file": "tests/point-coordinate.tear.ts",
-      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
-    },
-    {
-      "id": "len-single-input",
-      "kind": "bug",
-      "file": "tests/list-helpers.tear.ts",
-      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAMKAAAAAH9rj1o"
-    },
-    {
-      "id": "sum-single-input",
-      "kind": "bug",
-      "file": "tests/list-helpers.tear.ts",
-      "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAgKAAAAAKuhkSY"
-    },
-    {
-      "id": "box-dimensions-compact",
-      "kind": "bug",
-      "file": "tests/box-dimensions.tear.ts",
-      "token": "tpbt1_VFBCVAEBTngcynnD7pkBAAMGAAAAAKXrfOc"
-    },
-    {
-      "id": "box-dimensions-pipe",
-      "kind": "bug",
-      "file": "tests/box-dimensions.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
     },
     {

@@ -94,7 +94,9 @@ fn parse_prim(
             let sz = parse_f(tokens[idx + 2], line)?;
             idx += 3;
             if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
-                return Err(format!("line {line}: box requires finite dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"));
+                return Err(format!(
+                    "line {line}: box requires finite dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
+                ));
             }
             sculta_core::primitives::make_box(sx, sy, sz, op_id)
         }
@@ -356,6 +358,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
     crate::eval_script(scene, crate::Dialect::Compact, src).map(|_| ())
 }
 
+/// Run a script as is. Transactions and the policy for shifted Booleans are the caller's.
 pub(crate) fn eval_compact_inner(scene: &mut Scene, src: &str) -> Result<(), String> {
     let mut stmts = 0usize;
     for (li, raw_line) in src.lines().enumerate() {
@@ -379,44 +382,52 @@ pub(crate) fn eval_compact_inner(scene: &mut Scene, src: &str) -> Result<(), Str
         }
         let cmd = tokens[0];
         // Enforce exact arity on fixed-argument commands so stray trailing tokens error explicitly.
-        let fixed_arity: Option<(usize, &str)> = match cmd {
-            "bev" => Some((5, "bev ID edge_sel w [segs]")),
-            "shl" => Some((4, "shl ID t [open|closed]")),
-            "ext" => Some((4, "ext ID face_sel d")),
-            "ins" => Some((5, "ins ID face_sel a [d]")),
-            "subdiv" => Some((3, "subdiv ID n")),
-            "mov" => Some((5, "mov ID dx dy dz")),
-            "rot" => Some((5, "rot ID rx ry rz")),
-            "scl" => Some((5, "scl ID sx sy sz")),
-            "z0" => Some((3, "z0 ID z")),
-            "mir" => Some((3, "mir ID x|y|z")),
+        let fixed_arity = match cmd {
+            "undo" => Some((1, "undo")),
             "del" => Some((2, "del ID")),
             "ckpt" => Some((2, "ckpt ID")),
             "rb" => Some((2, "rb ID")),
-            "undo" => Some((1, "undo")),
             "units" => Some((2, "units m|cm|mm|um|in|ft")),
+            "subdiv" => Some((3, "subdiv ID n")),
+            "z0" => Some((3, "z0 ID z")),
+            "mir" => Some((3, "mir ID x|y|z")),
+            "shl" => Some((4, "shl ID t [open|closed]")),
+            "ext" => Some((4, "ext ID face_sel d")),
+            "bev" => Some((5, "bev ID edge_sel w [segs]")),
+            "ins" => Some((5, "ins ID face_sel a [d]")),
+            "mov" => Some((5, "mov ID dx dy dz")),
+            "rot" => Some((5, "rot ID rx ry rz")),
+            "scl" => Some((5, "scl ID sx sy sz")),
             _ => None,
         };
-        if let Some((max_tokens, usage)) = fixed_arity {
-            if tokens.len() > max_tokens {
+        if let Some((max, usage)) = fixed_arity {
+            if let Some(extra) = tokens.get(max) {
                 return Err(format!(
-                    "line {line}: {cmd}: unexpected trailing token '{}' (usage: {usage})",
-                    tokens[max_tokens]
+                    "line {line}: {cmd}: unexpected trailing token '{extra}' (usage: {usage})"
                 ));
             }
-        }
-        if cmd == "shl" && tokens.len() > 3 && tokens[3] != "open" && tokens[3] != "closed" {
-            return Err(format!("line {line}: shl: expected open or closed, got '{}' (usage: shl ID t [open|closed])", tokens[3]));
-        }
-        if cmd == "mir" && tokens.len() > 2 && !matches!(tokens[2], "x" | "y" | "z") {
-            return Err(format!("line {line}: mir: invalid axis '{}' (usage: mir ID x|y|z)", tokens[2]));
+            match (cmd, tokens.get(max - 1)) {
+                ("shl", Some(&mode)) if !matches!(mode, "open" | "closed") => {
+                    return Err(format!(
+                        "line {line}: shl: expected open or closed, got '{mode}' (usage: {usage})"
+                    ));
+                }
+                ("mir", Some(&axis)) if !matches!(axis, "x" | "y" | "z") => {
+                    return Err(format!(
+                        "line {line}: mir: invalid axis '{axis}' (usage: {usage})"
+                    ));
+                }
+                _ => {}
+            }
         }
         if matches!(cmd, "bev" | "subdiv") {
-            let (idx, what) = if cmd == "subdiv" { (2, "n") } else { (4, "segs") };
-            if let Some(tok) = tokens.get(idx) {
-                let v = parse_f(tok, line)?;
+            let (at, what) = if cmd == "bev" { (4, "segs") } else { (2, "n") };
+            if let Some(&count) = tokens.get(at) {
+                let v = parse_f(count, line)?;
                 if !((0.0..=1024.0).contains(&v) && v.fract() == 0.0) {
-                    return Err(format!("line {line}: {cmd}: {what} must be a whole number >= 0 (got {tok})"));
+                    return Err(format!(
+                        "line {line}: {cmd}: {what} must be a whole number >= 0 and <= 1024, got '{count}'"
+                    ));
                 }
             }
         }
@@ -565,10 +576,13 @@ pub(crate) fn eval_compact_inner(scene: &mut Scene, src: &str) -> Result<(), Str
                 })?;
             }
             "units" => {
-                if tokens.len() < 2 {
-                    return Err(format!("line {line}: units requires NAME (m, cm, mm, um, in, ft)"));
-                }
-                scene.unit = sculta_core::Unit::parse(tokens[1]).map_err(|e| format!("line {line}: {e}"))?;
+                let Some(name) = tokens.get(1) else {
+                    return Err(format!(
+                        "line {line}: units requires NAME (m, cm, mm, um, in, ft)"
+                    ));
+                };
+                scene.unit =
+                    sculta_core::Unit::parse(name).map_err(|e| format!("line {line}: {e}"))?;
             }
             // Allow omitting 'new' shorthand: `box ID sx sy sz`
             other if is_prim_kw(other) => {
@@ -587,7 +601,7 @@ pub(crate) fn eval_compact_inner(scene: &mut Scene, src: &str) -> Result<(), Str
             other => {
                 return Err(format!(
                     "line {line}: unknown command '{other}' (accepted: new, add, sub, int, bev, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo, units)"
-                ))
+                ));
             }
         }
     }

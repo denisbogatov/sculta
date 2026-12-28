@@ -1,16 +1,16 @@
 //! Pure-Rust OpenUSD ASCII (`.usda`) and Apple USDZ (`.usdz`) importer & exporter.
 
 use super::{
-    ensure_outward_winding_if_closed, exact_position_key, fmt_coord, mat4_apply, mat4_det3,
-    mat4_from_axis_angle, mat4_identity, mat4_mul, push_unique_name, representative_color,
-    unit_from_meters, MAX_IMPORT_BYTES, MAX_IMPORT_FACES, MAX_IMPORT_VERTS,
+    ensure_outward_winding_if_closed, fmt_coord, mat4_apply, mat4_det3, mat4_from_axis_angle,
+    mat4_identity, mat4_mul, push_unique_name, representative_color, unit_from_meters,
+    PositionWelder, MAX_IMPORT_BYTES, MAX_IMPORT_FACES, MAX_IMPORT_VERTS,
 };
 use crate::codecs::{read_zip_entries, write_zip_aligned_stored};
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use crate::units::Unit;
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 fn usd_ident(raw: &str, used: &mut HashSet<String>) -> String {
@@ -584,7 +584,7 @@ fn parse_usda_block(
                         });
                     }
                 }
-                let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+                let mut welder = PositionWelder::default();
                 let imported_tag = [crate::mesh::Tag::from("imported")];
                 let mut cursor = 0usize;
                 for &cf in &cnums {
@@ -608,9 +608,7 @@ fn parse_usda_block(
                         let Some(&p) = raw_pts.get(raw_vi) else {
                             return Err("USDA face vertex index out of bounds".into());
                         };
-                        let vi = *weld
-                            .entry(exact_position_key(p))
-                            .or_insert_with(|| mesh.add_vert(p));
+                        let vi = welder.vertex(&mut mesh, p);
                         if ring.last() != Some(&vi) {
                             ring.push(vi);
                         }

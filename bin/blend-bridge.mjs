@@ -42,6 +42,7 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
     let lastErr = null;
     for (const bin of candidates) {
       try {
+        // Blender reads its flags in order, so the exit code must be set before the script runs.
         await execFileAsync(bin, ["--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", py], {
           timeout: timeoutMs,
         });

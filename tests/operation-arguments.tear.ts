@@ -1,35 +1,37 @@
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
 import { loadSculta, type ScultaSession } from "../lib/index.mjs";
 
-type Action = { op: "bevel" | "remesh" | "decimate"; value: number };
-const modifier = host<ScultaSession, Action, string>({
+const operations = {
+  bevel: { values: [-0.1, 0, 0.1], valid: (v: number) => v > 0, call: (v: number) => `bevel(all, ${v})`, refusal: "bevel: width" },
+  remesh: { values: [-1, 0, 0.25], valid: (v: number) => v >= 0, call: (v: number) => `remesh(${v})`, refusal: "remesh: voxel_size" },
+  decimate: { values: [-1, 0, 0.5, 1, 2], valid: (v: number) => v > 0 && v <= 1, call: (v: number) => `decimate(${v})`, refusal: "decimate: ratio" },
+};
+type Op = keyof typeof operations;
+type Action = { op: Op; value: number };
+
+const kernel = host<ScultaSession, Action, string>({
   async open() { return (await loadSculta()).createSession(); },
   act(s, { op, value }) {
-    const args = op === "bevel" ? "all, " + value : String(value);
+    const { call, refusal } = operations[op];
     try {
-      const { parts: { p } } = s.eval(`p = box(1,1,1) | ${op}(${args})`, { strict: true });
-      return p.watertight && p.volume > 0 ? "solid" : "invalid mesh";
-    } catch (error) {
-      const field = { bevel: "width", remesh: "voxel_size", decimate: "ratio" }[op];
-      if (String(error).includes(op + ": " + field)) return "rejected";
-      throw error;
+      const p = s.eval(`p = box(1,1,1) | ${call(value)}`, { strict: true }).parts.p;
+      return p.watertight && p.volume > 0 ? "solid" : "not a solid";
+    } catch (e) {
+      const message = String(e);
+      return message.includes(refusal) ? "refused" : message;
     }
   },
   close: s => s.free(),
 });
 
-export default test<Action, undefined, { modifier: typeof modifier }>({
+export default test<Action, undefined, { kernel: typeof kernel }>({
   id: "operation-arguments",
-  hosts: { modifier },
+  hosts: { kernel },
   maxSteps: 1,
-  choices: () => [
-    ...[-0.1, 0, 0.1].map(value => choice<Action>({ op: "bevel", value })),
-    ...[-1, 0, 0.25].map(value => choice<Action>({ op: "remesh", value })),
-    ...[-1, 0, 0.5, 1, 2].map(value => choice<Action>({ op: "decimate", value })),
-  ],
-  act(w, a) { w.hosts.modifier.send(a); },
+  choices: () => (Object.keys(operations) as Op[]).flatMap(op =>
+    operations[op].values.map(value => choice<Action>({ op, value }))),
+  act(w, a) { w.hosts.kernel.send(a); },
   reply(_w, { action: { op, value } }, result) {
-    const valid = op === "remesh" ? value >= 0 : value > 0 && (op !== "decimate" || value <= 1);
-    expect(result, op + "-argument").toEqual(valid ? "solid" : "rejected");
+    expect(result, op + "-range").toEqual(operations[op].valid(value) ? "solid" : "refused");
   },
 });

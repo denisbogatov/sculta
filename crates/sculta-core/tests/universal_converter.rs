@@ -10,9 +10,9 @@ use sculta_core::export::{
     write_scene_obj_bytes,
 };
 use sculta_core::import::{
-    import_mesh_bytes, read_3mf_parts, read_fbx_parts, read_glb_parts_with_groups,
+    import_mesh_bytes, read_3mf_parts, read_amf_parts, read_fbx_parts, read_glb_parts_with_groups,
     read_gltf_parts_with_groups, read_obj_parts, read_off_bytes, read_ply_bytes, read_usda_parts,
-    read_usdz_parts,
+    read_usdz_parts, read_x3d_parts,
 };
 use sculta_core::invariants::MeshInvariants;
 use sculta_core::math::Vec3;
@@ -1162,4 +1162,61 @@ Connections:  {
         "FBX PreRotation size {:?} != [2, 1, 4]",
         fbx_inv.size
     );
+}
+
+#[test]
+fn importers_weld_equal_positions_in_first_seen_order() {
+    // Two triangles with six separate corners. Corners 2 and 5 differ only in the sign of zero;
+    // corner 4 is one bit away from corner 3 and must stay separate.
+    let just_over_two = f64::from_bits(2.0_f64.to_bits() + 1);
+    let corners = [
+        [2.0, 5.0, 0.0],
+        [-0.0, 0.0, -0.0],
+        [2.0, 0.0, 0.0],
+        [just_over_two, 0.0, 0.0],
+        [0.0, -0.0, 0.0],
+        [2.0, -5.0, 0.0],
+    ];
+    let rows = |open: &str, close: &str| -> String {
+        corners
+            .iter()
+            .map(|[x, y, z]| format!("{open}{x:?} {y:?} {z:?}{close}"))
+            .collect()
+    };
+
+    let obj = format!("{}f 1 2 3\nf 4 5 6\n", rows("v ", "\n"));
+    let amf_vertices: String = corners
+        .iter()
+        .map(|[x, y, z]| {
+            format!(
+                "<vertex><coordinates><x>{x:?}</x><y>{y:?}</y><z>{z:?}</z></coordinates></vertex>"
+            )
+        })
+        .collect();
+    let amf = format!(
+        "<amf unit=\"meter\"><object id=\"0\"><mesh><vertices>{amf_vertices}</vertices><volume>\
+         <triangle><v1>0</v1><v2>1</v2><v3>2</v3></triangle>\
+         <triangle><v1>3</v1><v2>4</v2><v3>5</v3></triangle></volume></mesh></object></amf>"
+    );
+    let x3d = format!(
+        "<X3D><Scene><Shape><IndexedFaceSet coordIndex=\"0 1 2 -1 3 4 5 -1\">\
+         <Coordinate point=\"{}\"/></IndexedFaceSet></Shape></Scene></X3D>",
+        rows("", ", ")
+    );
+
+    for (format, parts) in [
+        ("OBJ", read_obj_parts(obj.as_bytes()).unwrap()),
+        ("AMF", read_amf_parts(amf.as_bytes()).unwrap().1),
+        ("X3D", read_x3d_parts(x3d.as_bytes(), false).unwrap()),
+    ] {
+        let mesh = &parts[0].1;
+        assert_eq!(mesh.verts.len(), 5, "{format}");
+        assert_eq!(
+            mesh.verts[3].x.to_bits(),
+            just_over_two.to_bits(),
+            "{format}"
+        );
+        assert_eq!(mesh.faces[0].verts.as_slice(), [0, 1, 2], "{format}");
+        assert_eq!(mesh.faces[1].verts.as_slice(), [3, 1, 4], "{format}");
+    }
 }

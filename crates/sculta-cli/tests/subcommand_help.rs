@@ -1,64 +1,76 @@
-use std::process::{Command, Output};
+//! Help is reachable in three ways, is always harmless, and unknown names are usage errors.
+use std::process::{Command, Stdio};
 
-fn sculta(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sculta"))
+/// Exit code, stdout and stderr of `sculta` with `args` and nothing on stdin.
+fn sculta(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_sculta"))
         .args(args)
+        .stdin(Stdio::null())
         .output()
-        .expect("run sculta")
+        .expect("run sculta");
+    let text = |bytes| String::from_utf8(bytes).expect("UTF-8 output");
+    (out.status.code(), text(out.stdout), text(out.stderr))
 }
 
 #[test]
-fn help_is_focused_and_precedes_input_validation() {
-    let main_help = sculta(&["help"]);
-    assert!(main_help.status.success());
-    assert_eq!(main_help.stdout, sculta(&["--help"]).stdout);
+fn the_full_help_is_the_same_however_it_is_asked_for() {
+    let full = sculta(&["help"]);
+    assert_eq!((full.0, &*full.2), (Some(0), ""));
+    assert!(full.1.contains("USAGE:\n  sculta eval "), "{}", full.1);
+    for args in [&["--help"][..], &["-h"], &["help", "help"], &["help", "--help"], &[]] {
+        assert_eq!(sculta(args), full, "{args:?}");
+    }
+}
 
-    let help_help = sculta(&["help", "help"]);
-    assert!(help_help.status.success());
-    assert_eq!(help_help.stdout, main_help.stdout);
+/// `words`, separated by spaces, must print the help of `command`, which must mention `options`.
+fn assert_help_of(command: &str, words: &str, options: &[&str]) {
+    let args: Vec<&str> = words.split(' ').collect();
+    let (code, help, errors) = sculta(&args);
+    assert_eq!(code, Some(0), "`{words}` failed: {errors}");
+    assert_eq!(errors, "", "`{words}` complains");
+    let usage = format!("USAGE:\n  sculta {command} ");
+    assert_eq!(help.find(&usage), Some(0), "`{words}` is not about {command}: {help}");
+    let missing: Vec<_> = options.iter().filter(|o| !help.contains(**o)).collect();
+    assert!(missing.is_empty(), "`{words}` leaves out {missing:?}: {help}");
+    // Only `render` takes a camera, and that option has one spelling.
+    let cameras = if command == "render" { 1 } else { 0 };
+    assert_eq!(help.matches("--camera").count(), cameras, "`{words}`: {help}");
+    assert!(!help.contains("--camera-path"), "`{words}`: {help}");
+}
 
-    for (args, command, expected) in [
-        (&["eval", "--help"][..], "eval", "--no-fs"),
-        (&["lint", "-h"], "lint", "--contact-tolerance"),
-        (&["render", "--help"], "render", "--camera FILE"),
-        (&["draw", "--help"], "draw", "--out"),
-        (&["inspect", "missing.glb", "--help"], "inspect", "--no-yup"),
-        (&["spec", "--help"], "spec", "--gbnf"),
-        (&["version", "--help"], "version", "-V"),
-        (&["help", "eval"], "eval", "--no-fs"),
-    ] {
-        let output = sculta(args);
-        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
-        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
-        let help = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            help.starts_with(&format!("USAGE:\n  sculta {command} ")),
-            "{help}"
-        );
-        assert!(help.contains(expected), "{help}");
-        assert!(!help.contains("--camera-path"), "{help}");
-        assert_eq!(help.contains("--camera "), command == "render", "{help}");
+#[test]
+fn each_command_explains_its_own_options() {
+    assert_help_of("version", "version --help", &["--version", "-V"]);
+    assert_help_of("spec", "spec --help", &["--topic", "--gbnf"]);
+    // Help comes before the file is looked for.
+    assert_help_of("inspect", "inspect no-such-model.stl --help", &["--unit", "--no-yup"]);
+    assert_help_of("draw", "draw --help", &["--out", "--callouts"]);
+    assert_help_of("render", "render --help", &["--camera FILE", "--mode"]);
+    assert_help_of("lint", "lint -h", &["--contact-tolerance", "--raw-box"]);
+    for words in ["help eval", "eval --help"] {
+        assert_help_of("eval", words, &["--no-fs", "--critique"]);
     }
 }
 
 #[test]
-fn unknown_help_topic_and_docs_are_usage_errors() {
-    let unknown = sculta(&["help", "bogus"]);
-    assert_eq!(unknown.status.code(), Some(2));
-    assert!(unknown.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&unknown.stderr),
-        "ERR: unknown subcommand 'bogus'. Run `sculta --help`.\n"
-    );
+fn version_flags_print_the_version_even_next_to_help() {
+    let version = sculta(&["--version"]);
+    assert!(version.1.starts_with("sculta "), "{}", version.1);
+    assert_eq!(sculta(&["-V", "--help"]), version);
+}
 
-    for docs_args in [&["docs"][..], &["help", "docs"]] {
-        let docs = sculta(docs_args);
-        assert_eq!(docs.status.code(), Some(2), "{docs_args:?}");
-        assert!(docs.stdout.is_empty(), "{docs_args:?}");
-        let hint = String::from_utf8_lossy(&docs.stderr);
-        assert!(
-            hint.contains("sculta spec") && hint.contains("sculta --help"),
-            "{docs_args:?}: {hint}"
-        );
+#[test]
+fn unknown_commands_and_topics_are_usage_errors() {
+    let unknown = "ERR: unknown subcommand 'bogus'. Run `sculta --help`.\n";
+    for args in [&["bogus"][..], &["help", "bogus"], &["bogus", "--help"]] {
+        assert_eq!(sculta(args), (Some(2), String::new(), unknown.into()), "{args:?}");
+    }
+    for args in [&["docs"][..], &["help", "docs"]] {
+        let (code, stdout, stderr) = sculta(args);
+        assert_eq!((code, &*stdout), (Some(2), ""), "{args:?}");
+        for part in ["unknown", "sculta spec", "sculta --help"] {
+            assert!(stderr.contains(part), "{args:?} lacks {part}: {stderr}");
+        }
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
     }
 }

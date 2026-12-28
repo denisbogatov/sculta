@@ -2,7 +2,8 @@ use sculta_core::import::read_stl_bytes;
 
 #[test]
 fn ascii_stl_does_not_join_vertices_across_facets() {
-    let input = b"solid demo\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendfacet\nfacet normal 0 0 1\nouter loop\nvertex 0 1 0\nendloop\nendfacet\nendsolid demo";
+    // Three vertices in total, but no facet that has three.
+    let input = b"solid split\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendfacet\nfacet normal 0 0 1\nouter loop\nvertex 0 1 0\nendloop\nendfacet\nendsolid split";
     assert_eq!(
         read_stl_bytes(input).unwrap_err(),
         "ASCII STL facet must contain three vertices"
@@ -11,7 +12,7 @@ fn ascii_stl_does_not_join_vertices_across_facets() {
 
 #[test]
 fn ascii_stl_ignores_triangles_with_repeated_vertices_like_binary_stl() {
-    let input = b"solid demo\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendfacet\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid demo";
+    let input = b"solid pinched\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0 0 0\nvertex 0 1 0\nendloop\nendfacet\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid pinched";
     assert_eq!(read_stl_bytes(input).unwrap().faces.len(), 1);
 }
 

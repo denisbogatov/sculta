@@ -16,7 +16,7 @@ for (const exports of [{}, { sculta_boolean_nudge_policy_version: () => 1 }]) {
 const session = engine.createSession();
 try {
   assert.throws(() => session.eval(shifted), marker);
-  assert.deepEqual(Object.keys(session.inspect().parts), []);
+  assert.deepEqual(session.inspect().parts, {}, "a refused script must leave the scene empty");
   const obs = session.eval(shifted, { strict: false });
   assert.equal(obs.ok, true);
   assert.equal(obs.boolean_approximate, true);
@@ -24,7 +24,7 @@ try {
   assert.ok(session.exportBytes("stl").length > 84);
 
   // Switching to strict mode protects both part and scene exports.
-  assert.throws(() => session.eval(exact, { strict: true }), marker);
+  assert.throws(() => session.eval("q=box(1,1,1)", { strict: true }), marker);
   assert.throws(() => session.exportBytes("stl"), marker);
   assert.throws(() => session.exportSceneBytes("glb"), marker);
   assert.equal(session.inspect().boolean_approximate, true);

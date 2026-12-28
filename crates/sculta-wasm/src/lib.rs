@@ -2,13 +2,13 @@
 //! Build with:
 //!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/sculta-wasm/Cargo.toml
 
-use sculta_core::{MeshInvariants, Scene};
+use sculta_core::Scene;
 use sculta_lang::{eval_script_with_unit, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-/// ABI capability for the explicit Boolean approximation reporting policy.
+/// Lets the JavaScript side recognise a module that refuses or reports shifted Booleans.
 #[no_mangle]
 pub extern "C" fn sculta_boolean_nudge_policy_version() -> u32 {
     2
@@ -401,15 +401,30 @@ pub extern "C" fn sculta_session_sync_status(id: u32) -> u32 {
 /// Run deterministic Layer A craftsmanship lint + pairwise contact graph; returns JSON report with `text`.
 #[no_mangle]
 pub extern "C" fn sculta_session_lint(id: u32, include_raw_box: u32) -> u32 {
+    sculta_session_lint_profile(id, include_raw_box, 0)
+}
+
+/// Like [`sculta_session_lint`], with lint profile code (`0` = general, `1` = mechanical, `2` = print, `3` = visual) (#859).
+#[no_mangle]
+pub extern "C" fn sculta_session_lint_profile(id: u32, include_raw_box: u32, profile: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let opts = sculta_core::LintOptions {
-            include_raw_box: include_raw_box != 0,
-            ..Default::default()
+        let lint_profile = match profile {
+            0 => sculta_core::LintProfile::General,
+            1 => sculta_core::LintProfile::Mechanical,
+            2 => sculta_core::LintProfile::Print,
+            3 => sculta_core::LintProfile::Visual,
+            other => {
+                return s.set_err(format!(
+                    "unknown lint profile code {other} (expected 0=general, 1=mechanical, 2=print, 3=visual)"
+                ));
+            }
         };
+        let mut opts = sculta_core::LintOptions::for_profile(lint_profile);
+        opts.include_raw_box = include_raw_box != 0;
         let rep = scene.lint(opts);
         let payload = json!({
             "clean": rep.clean,
@@ -539,7 +554,7 @@ pub unsafe extern "C" fn sculta_session_export(
                 Err(e) => s.set_err(e.to_string()),
             };
         }
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+        let mesh = match scene.mesh_view(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),
         };
@@ -554,7 +569,7 @@ pub unsafe extern "C" fn sculta_session_export(
                 sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
                     .map(|svg| svg.into_bytes())
             }
-            other => scene.export_mesh_bytes(&mesh, other),
+            fmt => scene.export_mesh_bytes(&mesh, fmt),
         };
         match bytes_res {
             Ok(bytes) => {
@@ -656,7 +671,7 @@ pub unsafe extern "C" fn sculta_session_export_png_view(
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+        let mesh = match scene.mesh_view(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),
         };
@@ -703,7 +718,7 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
     view_len: usize,
     is_scene: u32,
 ) -> u32 {
-    // SAFETY: The pointers and lengths are forwarded unchanged.
+    // SAFETY: The caller's guarantees are the ones that the callee asks for.
     unsafe {
         sculta_session_export_view_png_opts(
             id, part_ptr, part_len, size, view_ptr, view_len, is_scene, 0, 0, 1,
@@ -711,13 +726,27 @@ pub unsafe extern "C" fn sculta_session_export_view_png(
     }
 }
 
-/// Render a named PNG with optional transparent background and view annotations.
-///
+/// Shaded preview in the unit of `scene`. The flags ask for a transparent background and for no
+/// labels; as in the whole C interface, any value but zero means yes.
+fn preview_options(
+    scene: &sculta_core::Scene,
+    flags: [u32; 2],
+) -> sculta_core::render::PreviewOptions {
+    let [transparent, hide_labels] = flags.map(|flag| flag != 0);
+    sculta_core::render::PreviewOptions {
+        transparent,
+        hide_labels,
+        unit_label: Some(scene.unit.symbol()),
+        ..Default::default()
+    }
+}
+
 /// Render a named view with explicit background, label, and diagnostic mode (`shaded|section|wire|scale`).
+/// `transparent`, `hide_labels` and `mark_rendered` are flags: any value but zero means yes.
 ///
 /// # Safety
 ///
-/// The pointer and length pairs must be readable as in `sculta_session_export_view_png`.
+/// Each pointer whose length is not zero must be valid for reads of that many bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sculta_session_export_view_png_mode(
     id: u32,
@@ -768,19 +797,16 @@ pub unsafe extern "C" fn sculta_session_export_view_png_mode(
         };
         let sz = if size == 0 { 512 } else { size as usize };
         let mesh = if is_scene != 0 {
-            scene.merged_scene_mesh()
+            scene.scene_mesh_view()
         } else {
-            scene.merged_mesh(part_opt.as_deref())
+            scene.mesh_view(part_opt.as_deref())
         };
         let options = sculta_core::render::PreviewOptions {
-            transparent: transparent != 0,
-            hide_labels: hide_labels != 0,
             mode,
-            unit_label: Some(scene.unit.symbol()),
-            ..Default::default()
+            ..preview_options(scene, [transparent, hide_labels])
         };
-        let res = mesh.and_then(|m| {
-            sculta_core::render::render_view_png_with_options(&m, sz, &view, options)
+        let res = mesh.and_then(|mesh| {
+            sculta_core::render::render_view_png_with_options(&mesh, sz, &view, options)
                 .map_err(sculta_core::SceneError::OpFailed)
         });
         match res {
@@ -795,9 +821,11 @@ pub unsafe extern "C" fn sculta_session_export_view_png_mode(
     })
 }
 
+/// Render a named view with explicit background and labels. The flags work as in the `_mode` form.
+///
 /// # Safety
 ///
-/// The pointer and length pairs must be readable as in `sculta_session_export_view_png`.
+/// Each pointer whose length is not zero must be valid for reads of that many bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sculta_session_export_view_png_opts(
     id: u32,
@@ -835,21 +863,15 @@ pub unsafe extern "C" fn sculta_session_export_view_png_opts(
             return s.set_err(format!("invalid session id {id}"));
         };
         let sz = if size == 0 { 512 } else { size as usize };
-        let mesh = if is_scene != 0 {
-            scene.merged_scene_mesh()
+        let options = preview_options(scene, [transparent, hide_labels]);
+        let res = if is_scene != 0 {
+            scene.render_scene_preview(sz, &view, options, sculta_core::render::PreviewFormat::Png)
         } else {
-            scene.merged_mesh(part_opt.as_deref())
+            scene.mesh_view(part_opt.as_deref()).and_then(|mesh| {
+                sculta_core::render::render_view_png_with_options(&mesh, sz, &view, options)
+                    .map_err(sculta_core::SceneError::OpFailed)
+            })
         };
-        let options = sculta_core::render::PreviewOptions {
-            transparent: transparent != 0,
-            hide_labels: hide_labels != 0,
-            unit_label: Some(scene.unit.symbol()),
-            ..Default::default()
-        };
-        let res = mesh.and_then(|m| {
-            sculta_core::render::render_view_png_with_options(&m, sz, &view, options)
-                .map_err(sculta_core::SceneError::OpFailed)
-        });
         match res {
             Ok(bytes) => {
                 if mark_rendered != 0 {
@@ -946,12 +968,11 @@ pub unsafe extern "C" fn sculta_session_invariants(
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-            Ok(m) => m,
+        let (_, inv) = match scene.mesh_view_with_invariants(part_opt.as_deref()) {
+            Ok(view) => view,
             Err(e) => return s.set_err(e.to_string()),
         };
-        let inv = MeshInvariants::compute(&mesh);
-        let payload = serde_json::to_string(&inv)
+        let payload = serde_json::to_string(inv.as_ref())
             .unwrap_or_else(|e| json!({ "error": e.to_string() }).to_string());
         s.set_ok_str(payload)
     })

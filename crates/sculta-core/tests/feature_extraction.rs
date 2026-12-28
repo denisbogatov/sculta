@@ -4,30 +4,37 @@ use sculta_core::features::extract_features;
 use sculta_core::import::import_mesh_bytes;
 use sculta_core::math::Vec3;
 use sculta_core::ops::bevel_edges;
-use sculta_core::primitives::{make_box, make_cylinder, make_extrude_2d, make_pipe, make_sphere, make_torus};
+use sculta_core::primitives::{
+    make_box, make_cylinder, make_extrude_2d, make_pipe, make_sphere, make_torus,
+};
 use sculta_core::selector::EdgeSelector;
 use sculta_core::{Scene, Unit};
 
 #[test]
-fn concave_extrusion_detects_only_actual_symmetry() {
-    let mut outline = [(0., 0.), (6., 0.), (6., 4.), (5., 4.), (5., 1.), (1., 1.), (1., 4.), (0., 4.)];
-    for _ in 0..outline.len() {
-        let mesh = make_extrude_2d(&outline, 0., 0.5, 1).unwrap();
-        assert_eq!(extract_features(&mesh).symmetry, [true, false, true]);
-        outline.rotate_left(1);
+fn concave_faces_are_sampled_on_their_surface() {
+    // The centroid of a U lies in its opening, so the caps must be sampled somewhere else.
+    let u = |inner_x: f64| {
+        [
+            (0.0, 0.0),
+            (6.0, 0.0),
+            (6.0, 4.0),
+            (inner_x, 4.0),
+            (inner_x, 1.0),
+            (1.0, 1.0),
+            (1.0, 4.0),
+            (0.0, 4.0),
+        ]
+    };
+    for first in 0..8 {
+        let mut outline = u(5.0);
+        outline.rotate_left(first);
+        let f = extract_features(&make_extrude_2d(&outline, 0.0, 0.5, 1).unwrap());
+        assert_eq!(f.symmetry, [true, false, true], "first vertex {first}");
+        let wall = f.wall_thickness.expect("wall thickness");
+        assert!((wall.min - 0.5).abs() < 1e-3, "first vertex {first}: {}", wall.min);
     }
-    let asymmetric = [(0., 0.), (6., 0.), (6., 4.), (5.5, 4.), (5.5, 1.), (1., 1.), (1., 4.), (0., 4.)];
-    let mesh = make_extrude_2d(&asymmetric, 0., 0.5, 1).unwrap();
-    assert_eq!(extract_features(&mesh).symmetry, [false, false, true]);
-}
-
-#[test]
-fn concave_extrusion_measures_thickness_on_its_surface() {
-    let outline = [(0., 0.), (6., 0.), (6., 4.), (5., 4.), (5., 1.), (1., 1.), (1., 4.), (0., 4.)];
-    let mesh = make_extrude_2d(&outline, 0., 0.5, 1).unwrap();
-    let features = extract_features(&mesh);
-    let thickness = features.wall_thickness.expect("expected wall thickness");
-    assert!((thickness.min - 0.5).abs() < 1e-3, "wall_min={}", thickness.min);
+    let f = extract_features(&make_extrude_2d(&u(5.5), 0.0, 0.5, 1).unwrap());
+    assert_eq!(f.symmetry, [false, false, true]);
 }
 
 #[test]
@@ -207,48 +214,30 @@ fn analytic_surfaces_give_machine_exact_bore_radius_even_at_low_segs() {
 }
 
 #[test]
-fn rim_chamfer_bevel_reports_all_planes_and_no_phantom_cylinder() {
-    let cases = [
-        ((60.0, 40.0, 6.0), 1.5),
-        ((6.0, 4.0, 0.6), 0.15),
-        ((3.0, 2.0, 1.5), 0.05),
-        ((3.0, 2.0, 1.5), 0.5),
-    ];
-    for ((w, d, h), width) in cases {
-        let base = make_box(w, d, h, 1);
-        for selector in [EdgeSelector::TopRim, EdgeSelector::BottomRim] {
-            let beveled = bevel_edges(&base, &selector, width, 1, 2).unwrap();
-            let f = extract_features(&beveled);
-            assert!(
-                f.cylinders.is_empty(),
-                "box({w},{d},{h}) bevel({selector:?}, w={width}, segs=1) phantom cyl: {:?}",
-                f.cylinders
-            );
-            assert_eq!(
-                f.planes.len(),
-                10,
-                "box({w},{d},{h}) bevel({selector:?}, w={width}, segs=1) expected 10 planes, got {:?}",
-                f.planes
-            );
+fn flat_rim_chamfers_are_planes_not_cylinders() {
+    // A bevel in one segment gives four flat strips next to the six faces of the block.
+    let assert_flat = |m: &sculta_core::PolyMesh, what: String| {
+        let found = extract_features(m);
+        assert_eq!((found.planes.len(), found.cylinders.len()), (10, 0), "{what}: {:?}", found.cylinders);
+    };
+    let chamfered = |[x, y, z]: [f64; 3], rim: &EdgeSelector, width: f64| {
+        bevel_edges(&make_box(x, y, z, 1), rim, width, 1, 2).expect("chamfer")
+    };
+    for rim in [EdgeSelector::BottomRim, EdgeSelector::TopRim] {
+        // Narrow and wide strips on a thick block, then a thin plate in two sizes.
+        for (size, width) in [
+            ([5.0, 3.0, 2.0], 0.06),
+            ([5.0, 3.0, 2.0], 0.7),
+            ([0.9, 0.5, 0.08], 0.02),
+            ([90.0, 50.0, 8.0], 2.0),
+        ] {
+            assert_flat(&chamfered(size, &rim, width), format!("{rim:?} {width} of {size:?}"));
         }
+        // The rounded coordinates and loose triangles of an STL file make no difference.
+        let plate = chamfered([90.0, 50.0, 8.0], &rim, 2.0);
+        let stl = export_mesh_bytes_with_unit(&plate, "stl", Unit::Millimeter).expect("STL");
+        assert_flat(&import_mesh_bytes(&stl, "stl").expect("read STL"), format!("{rim:?} from STL"));
     }
-
-    // Imported STL (no AnalyticSurface metadata) must also reject the phantom cylinder.
-    let beveled = bevel_edges(&make_box(60.0, 40.0, 6.0, 1), &EdgeSelector::TopRim, 1.5, 1, 2).unwrap();
-    let stl_bytes = export_mesh_bytes_with_unit(&beveled, "stl", Unit::Millimeter).unwrap();
-    let imported = import_mesh_bytes(&stl_bytes, "stl").unwrap();
-    let imported_f = extract_features(&imported);
-    assert!(
-        imported_f.cylinders.is_empty(),
-        "STL rim chamfer phantom cyl: {:?}",
-        imported_f.cylinders
-    );
-    assert_eq!(
-        imported_f.planes.len(),
-        10,
-        "STL rim chamfer expected 10 planes, got {:?}",
-        imported_f.planes
-    );
 }
 
 #[test]

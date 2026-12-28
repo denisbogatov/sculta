@@ -1,15 +1,18 @@
+// Load the engine from a copy of lib/, so that its bundled wasm file can be missing at first.
 import assert from "node:assert/strict";
-import { copyFile, cp, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const root = await mkdtemp(join(tmpdir(), "sculta-loader-retry-"));
+const repo = fileURLToPath(new URL("..", import.meta.url));
+const bundledWasm = join(repo, "wasm", "sculta.wasm");
+const root = mkdtempSync(join(tmpdir(), "sculta-loader-"));
 try {
-  await cp(new URL("../lib/", import.meta.url), join(root, "lib"), { recursive: true });
+  cpSync(join(repo, "lib"), join(root, "lib"), { recursive: true });
   const { loadSculta, ScultaEngine } = await import(pathToFileURL(join(root, "lib", "index.mjs")));
   // The policy check still runs first on unrelated modules.
-  const emptyModule = await WebAssembly.compile(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+  const emptyModule = new WebAssembly.Module(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0));
   for (const source of [emptyModule, new WebAssembly.Instance(emptyModule)]) {
     await assert.rejects(loadSculta(source), /SCULTA_WASM_POLICY_MISMATCH/);
   }
@@ -18,20 +21,25 @@ try {
   assert.throws(() => new ScultaEngine({ exports }), /export 'memory'/);
   exports.memory = new WebAssembly.Memory({ initial: 1 });
   assert.throws(() => new ScultaEngine({ exports }), /export 'sculta_session_new'/);
-  await assert.rejects(loadSculta(), { code: "ENOENT" });
-  await mkdir(join(root, "wasm"));
-  await copyFile(new URL("../wasm/sculta.wasm", import.meta.url), join(root, "wasm", "sculta.wasm"));
-  const [first, second] = await Promise.all([loadSculta(), loadSculta()]);
-  assert.equal(first, second);
-  assert.match(first.spec(), /Sculta-Pipe/);
+  // Without the bundled file the default load fails, but it can be tried again.
+  const premature = await loadSculta().then(() => undefined, (reason) => reason);
+  assert.equal(premature?.code, "ENOENT", "the bundled wasm is still missing");
+  mkdirSync(join(root, "wasm"));
+  copyFileSync(bundledWasm, join(root, "wasm", "sculta.wasm"));
+  // Loads that overlap in time all resolve to one engine.
+  const engines = await Promise.all(Array.from({ length: 4 }, () => loadSculta()));
+  assert.equal(new Set(engines).size, 1, "overlapping loads made more than one engine");
+  const pipeSpec = engines[0].spec();
+  assert.ok(pipeSpec.includes("Sculta-Pipe"), "the engine works");
 
-  const path = join(root, "engine #1.wasm");
-  await copyFile(join(root, "wasm", "sculta.wasm"), path);
-  const url = pathToFileURL(path);
-  for (const source of [path, url, url.href]) {
+  // A local file loads from its path, its URL object and its percent-encoded href alike.
+  const oddPath = join(root, "engine copy #2.wasm");
+  copyFileSync(bundledWasm, oddPath);
+  const oddUrl = pathToFileURL(oddPath);
+  for (const source of [oddPath, oddUrl, oddUrl.href]) {
     const engine = await loadSculta(source);
-    assert.equal(engine.spec(), first.spec());
+    assert.equal(engine.spec(), pipeSpec, String(source));
   }
 } finally {
-  await rm(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
 }

@@ -129,7 +129,7 @@ Representative rows from `REPORT.md` demonstrate the high token, cost, and wall-
 | **MCP Token Budget** | Full `tools.json` suite + `MCP_MAX_CHARS = 149000` + `read_guide` (`doctrine.md`) | Core `sculta-mcp`: **`788` `o200k` tokens** (`0` extra tokens added); opt-in `sculta-print --mcp` (4 tools): target **`~380` `o200k` tokens** |
 | **3MF & STEP Readiness** | `nurb` exports multi-color `.3mf`, `.stl`, `.step` via OCCT/`builder.write_3mf` and invokes local slicers via `slicing.py` | **Current core gap (`crates/sculta-core/src/export.rs:483-746`)**: core `write_3mf_bytes` uses Stored (`method=0`) ZIP, `unit="meter"`, 1 `<object>` without `<basematerials>`/`<m:colorgroup>`, and 3 files missing all `Metadata/*`; core `write_step_bytes` emits `SI_UNIT($,.METRE.)`. `crates/sculta-print/src/export_3mf.rs` fills this cleanly with pure-Rust RFC-1951 Deflate, `unit="millimeter"` / `SI_UNIT(.MILLI.,.METRE.)`, material/color groups, Bambu/Orca/Prusa `Metadata/*`, and `256×256` thumbnail. |
 | **Print Technologies Covered** | 27 FDM profiles (`printers.toml`: Bambu, Prusa, Creality, Anycubic, Voron) | 18 verified profiles across **FDM, MSLA resin, and SLS PA12** (`profiles.rs`), plus 9 material profiles and CNC Kitchen M2–M5 heat-set inserts |
-| **License** | `FSL-1.1-MIT` (converts to MIT after 2 years) + LGPL-2.1 OCCT | `GPL-3.0-or-later` (`Cargo.toml:22`) |
+| **License** | `FSL-1.1-MIT` (converts to MIT after 2 years) + LGPL-2.1 OCCT | `MIT` (`Cargo.toml:26`) |
 
 ---
 
@@ -147,4 +147,4 @@ Representative rows from `REPORT.md` demonstrate the high token, cost, and wall-
 1. **No Python, OCCT, `build123d`, or `trimesh` Dependencies**: Importing OCCT/Python breaks Sculta's `~1.7–1.8 MB` native / `~0.8 MB` WASM footprint, `0` new external crates rule, and `< 25 ms` cold execution budget with a `~45 s` cold boot.
 2. **No Persistent Daemon, SQLite DB, Tauri Shell, or WebSocket Three.js Workbench**: `sculta-print` is a stateless CLI/library + opt-in stdio MCP binary, not an interactive desktop CAD IDE.
 3. **No Tier 1 External Slicer Execution or Full Slicer Replacement**: Equivalent functionality to `nurb/slicing.py` (invoking `orca-slicer`/`BambuStudio`/`prusa-slicer` subprocesses) remains strictly deferred to opt-in Tier 3 (`slicer-cli`), and `sculta-print` never attempts to replace G-code toolpath generation.
-4. **No `FSL-1.1-MIT` Code Copying**: Because `sculta` is `GPL-3.0-or-later` (`Cargo.toml:22`) and `nurb` is `FSL-1.1-MIT` (non-competing use restriction until 2-year MIT conversion), only clean-room architectural patterns and publicly documented format contracts are adopted.
+4. **No `FSL-1.1-MIT` Code Copying**: Because `sculta` is `MIT` (`Cargo.toml:26`) and `nurb` is `FSL-1.1-MIT` (non-competing use restriction until 2-year MIT conversion), only clean-room architectural patterns and publicly documented format contracts are adopted.

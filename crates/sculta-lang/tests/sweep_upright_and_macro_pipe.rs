@@ -28,14 +28,14 @@ fn cap_wide_edge_tilt_deg(mesh: &sculta_core::PolyMesh, tag: &str) -> f64 {
 
 #[test]
 fn sweep_up_keeps_stair_handrail_upright_while_default_stays_parallel_transport() {
-    // Issue #831 exact repro: 0.6 x 0.1 rail climbing a square stair.
+    // #831: a 0.9 x 0.12 plank up a hexagonal spiral: six level-headed left turns, 0.9 up per side.
     let default_src = r#"
-rail = sweep([(-0.3,-0.05),(0.3,-0.05),(0.3,0.05),(-0.3,0.05)],
-             [(0,0,0),(4,0,4),(4,4,8),(0,4,12),(0,0,16),(4,0,20)])
+steps = [(4 * cos(rad(60 * k)), 4 * sin(rad(60 * k)), 0.9 * k) for k in range(7)]
+plank = sweep([(-0.45, -0.06), (0.45, -0.06), (0.45, 0.06), (-0.45, 0.06)], steps)
 "#;
     let mut scene_default = Scene::new();
     eval_script(&mut scene_default, Dialect::Pipe, default_src).expect("default sweep");
-    let default_mesh = scene_default.get_part("rail").unwrap();
+    let default_mesh = scene_default.get_part("plank").unwrap();
     assert!(MeshInvariants::compute(default_mesh).is_valid_solid());
     let default_start = cap_wide_edge_tilt_deg(default_mesh, "cap_start");
     let default_end = cap_wide_edge_tilt_deg(default_mesh, "cap_end");
@@ -46,13 +46,12 @@ rail = sweep([(-0.3,-0.05),(0.3,-0.05),(0.3,0.05),(-0.3,0.05)],
     );
 
     let upright_src = r#"
-rail = sweep([(-0.3,-0.05),(0.3,-0.05),(0.3,0.05),(-0.3,0.05)],
-             [(0,0,0),(4,0,4),(4,4,8),(0,4,12),(0,0,16),(4,0,20)],
-             up=(0,0,1))
+steps = [(4 * cos(rad(60 * k)), 4 * sin(rad(60 * k)), 0.9 * k) for k in range(7)]
+plank = sweep([(-0.45, -0.06), (0.45, -0.06), (0.45, 0.06), (-0.45, 0.06)], steps, up=(0, 0, 1))
 "#;
     let mut scene_up = Scene::new();
     eval_script(&mut scene_up, Dialect::Pipe, upright_src).expect("upright sweep");
-    let up_mesh = scene_up.get_part("rail").unwrap();
+    let up_mesh = scene_up.get_part("plank").unwrap();
     let inv = MeshInvariants::compute(up_mesh);
     assert!(inv.is_valid_solid(), "upright sweep not watertight: {inv:?}");
     assert!(up_mesh.signed_volume() > 0.0);
@@ -62,8 +61,8 @@ rail = sweep([(-0.3,-0.05),(0.3,-0.05),(0.3,0.05),(-0.3,0.05)],
     assert!(up_start < 1e-6, "upright start tilt={up_start}");
     assert!(up_end < 1e-6, "upright end tilt={up_end}");
 
-    // Every ring (4 vertices per ring, 6 rings) must keep its wide edges horizontal (dz = 0).
-    for r in 0..6 {
+    // Every ring (4 vertices per ring, 7 rings) must keep its wide edges horizontal (dz = 0).
+    for r in 0..7 {
         let base = r * 4;
         let dz_bot = (up_mesh.verts[base + 1].z - up_mesh.verts[base].z).abs();
         let dz_top = (up_mesh.verts[base + 2].z - up_mesh.verts[base + 3].z).abs();
@@ -140,16 +139,16 @@ fn sweep_up_rejects_parallel_segment_and_zero_vector() {
 
 #[test]
 fn user_macros_work_as_pipeline_ops() {
-    // Issue #810 exact repro + chained calls + extra args/defaults + mesh list + 2D sketch.
+    // #810: a macro piped and called + chained calls + extra args/defaults + mesh list + 2D sketch.
     let src = r#"
-def paint(m) = m | mat("ink", color=(1, 0, 0))
+def varnish(m) = m | mat("amber", color=(0.75, 0.5, 0.125))
 def finish(m, r=0.3, col=(0.2, 0.4, 0.8)) = m | mat("coat", color=col, roughness=r)
 def round_sketch(p, r=1.0) = p | fillet2d(r)
 
-a = box(1, 1, 1) | paint()
-b = paint(box(1, 1, 1))
+a = cyl(1.5, 0.8) | varnish()
+b = varnish(cone(1, 0.4, 2) | move(0, 5, 0))
 c = box(2, 2, 2) | finish(0.45, col=(0.1, 0.8, 0.2)) | move(3, 0, 0)
-d = [box(1, 1, 1), box(1, 1, 1) | move(0.5, 0, 0)] | paint()
+d = [box(1, 1, 1), box(1, 1, 1) | move(0.5, 0, 0)] | varnish()
 e = rect2d(10, 8) | round_sketch(2.0) | extrude2d(0, 3)
 "#;
     let mut scene = Scene::new();
@@ -159,8 +158,8 @@ e = rect2d(10, 8) | round_sketch(2.0) | extrude2d(0, 3)
     let b = scene.get_part("b").unwrap();
     assert!(MeshInvariants::compute(a).is_valid_solid());
     assert_eq!(a.materials.len(), b.materials.len());
-    assert_eq!(a.materials.last().unwrap().name, "ink");
-    assert_eq!(a.materials.last().unwrap().color, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(a.materials.last().unwrap().name, "amber");
+    assert_eq!(a.materials.last().unwrap().color, [0.75, 0.5, 0.125, 1.0]);
 
     let c = scene.get_part("c").unwrap();
     assert!(MeshInvariants::compute(c).is_valid_solid());
@@ -171,7 +170,7 @@ e = rect2d(10, 8) | round_sketch(2.0) | extrude2d(0, 3)
 
     let d = scene.get_part("d").unwrap();
     assert!(MeshInvariants::compute(d).is_valid_solid());
-    assert_eq!(d.materials.last().unwrap().name, "ink");
+    assert_eq!(d.materials.last().unwrap().name, "amber");
 
     let e = scene.get_part("e").unwrap();
     assert!(MeshInvariants::compute(e).is_valid_solid());

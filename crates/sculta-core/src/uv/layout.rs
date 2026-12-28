@@ -3397,7 +3397,7 @@ impl Atlas {
             }
         } else {
             let faces: Vec<_> = (0..indices.len()).collect();
-            let result = super::solve_chart_lscm(&domain, &faces);
+            let result = super::solve_chart_lscm(&domain, &super::UvMeshPrep::new(&domain), &faces);
             if result.bad_tris != 0 {
                 return Err(format!(
                     "unfold produced {} inverted or collapsed triangles for pins {:?}",

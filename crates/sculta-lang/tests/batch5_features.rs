@@ -92,15 +92,16 @@ pin = peg(h=12) | mat("red", color=accent)
 fn issue_782_nested_comprehensions_and_list_indexing() {
     let mut s = Scene::new();
     s.strict_manifold = true;
-    // Exact user script from #782 comment + chained indexing, negative indexing, dependent inner loop.
+    // Studs at thirds of every side of a pentagon: each corner is paired with the next one, and a
+    // second comprehension unpacks the pairs. Then chained, negative and dependent indexing.
     eval_script(
         &mut s,
         Dialect::Pipe,
         r#"
-P = [(0, 0), (2, 0), (2, 1), (0, 1)]
-E = [(P[i], P[(i + 1) % 4]) for i in range(4)]
-pts = [(a[0] + (b[0] - a[0]) * j / 4, a[1] + (b[1] - a[1]) * j / 4, 0) for (a, b) in E for j in range(4)]
-r = box(0.05, 0.05, 0.05, at=pts)
+P = [(0, 0), (4, 0.5), (5, 3), (2, 4.5), (-1.5, 2.5)]
+sides = [(P[i], P[(i + 1) % len(P)]) for i in range(len(P))]
+spots = [(a[0] + (b[0] - a[0]) * k / 3, a[1] + (b[1] - a[1]) * k / 3, 0) for (a, b) in sides for k in range(3)]
+studs = box(0.25, 0.25, 0.4, at=spots)
 last_x = P[-1][0]
 last_y = P[-1][-1]
 tri_count = len([(i, j) for i in range(4) for j in range(i + 1)])
@@ -110,14 +111,15 @@ third = pair(7)[2]
     )
     .expect("nested comp + indexing");
 
-    assert_eq!(s.scalars().get("last_x").copied(), Some(0.0));
-    assert_eq!(s.scalars().get("last_y").copied(), Some(1.0));
+    assert_eq!(s.scalars().get("last_x").copied(), Some(-1.5));
+    assert_eq!(s.scalars().get("last_y").copied(), Some(2.5));
     assert_eq!(s.scalars().get("tri_count").copied(), Some(10.0));
     assert_eq!(s.scalars().get("third").copied(), Some(21.0));
-    let r = s.get_part("r").expect("r");
-    let inv = MeshInvariants::compute(r);
+    let studs = s.get_part("studs").expect("studs");
+    let inv = MeshInvariants::compute(studs);
     assert!(inv.is_valid_solid());
-    assert_eq!(inv.components, 16);
+    // 5 corners * 3 steps, none closer than 0.89.
+    assert_eq!(inv.components, 15);
 
     // Out-of-range index reports line number cleanly.
     let mut s_err = Scene::new();

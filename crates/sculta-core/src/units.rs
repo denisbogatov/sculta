@@ -1,13 +1,8 @@
-//! Model length units.
-//!
-//! Sculta geometry is unitless internally: a coordinate of `1.0` means "one model unit".
-//! The model unit defaults to the metre and can be set to anything
-//! the export formats can describe (e.g. millimetres for a 3D-printed case). Exporters that
-//! carry a unit (3MF, STEP) declare it; glTF (always metres by spec) is scaled from it;
-//! OBJ/STL have no unit field and are written in model units.
+//! Model length units: what one unit of a script's coordinates means in the real world.
 
 use std::fmt;
 
+/// Length unit of a model's coordinates. Scenes default to metres.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Unit {
     Micrometer,
@@ -20,24 +15,27 @@ pub enum Unit {
 }
 
 impl Unit {
-    /// Parse a unit name (`m`, `mm`, `cm`, `um`, `in`, `ft` and common long forms), case-insensitive.
+    /// Parse a symbol or an English unit name, ignoring case and surrounding whitespace.
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s.trim().to_lowercase().as_str() {
-            "m" | "meter" | "meters" | "metre" | "metres" => Ok(Self::Meter),
-            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Ok(Self::Millimeter),
-            "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Ok(Self::Centimeter),
-            "um" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre" | "micrometres" => {
-                Ok(Self::Micrometer)
+        let name = s.trim().to_lowercase();
+        Ok(match name.as_str() {
+            "um" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre"
+            | "micrometres" => Self::Micrometer,
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Self::Millimeter,
+            "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Self::Centimeter,
+            "m" | "meter" | "meters" | "metre" | "metres" => Self::Meter,
+            "in" | "inch" | "inches" => Self::Inch,
+            "ft" | "foot" | "feet" => Self::Foot,
+            _ => {
+                return Err(format!(
+                    "unknown unit '{name}' (valid: m, cm, mm, um, in, ft)"
+                ))
             }
-            "in" | "inch" | "inches" => Ok(Self::Inch),
-            "ft" | "foot" | "feet" => Ok(Self::Foot),
-            other => Err(format!(
-                "unknown unit '{other}' (valid: m, cm, mm, um, in, ft)"
-            )),
-        }
+        })
     }
 
-    /// Length of one model unit in metres.
+    /// Length of one unit in metres.
+    #[must_use]
     pub fn meters_per_unit(self) -> f64 {
         match self {
             Self::Micrometer => 1e-6,
@@ -49,7 +47,8 @@ impl Unit {
         }
     }
 
-    /// Short symbol (`mm`, `m`, ...).
+    /// Short symbol, as accepted by [`Unit::parse`].
+    #[must_use]
     pub fn symbol(self) -> &'static str {
         match self {
             Self::Micrometer => "um",
@@ -61,7 +60,8 @@ impl Unit {
         }
     }
 
-    /// Value of the 3MF core-spec `model/@unit` attribute.
+    /// Value of the `unit` attribute of a 3MF `<model>`.
+    #[must_use]
     pub fn threemf_name(self) -> &'static str {
         match self {
             Self::Micrometer => "micron",
@@ -82,20 +82,38 @@ impl fmt::Display for Unit {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Unit;
 
     #[test]
-    fn parse_aliases() {
-        assert_eq!(Unit::parse("MM").unwrap(), Unit::Millimeter);
-        assert_eq!(Unit::parse("metres").unwrap(), Unit::Meter);
-        assert_eq!(Unit::parse("inches").unwrap(), Unit::Inch);
-        assert_eq!(Unit::parse("micron").unwrap(), Unit::Micrometer);
-        assert!(Unit::parse("parsec").is_err());
+    fn names_parse_in_any_case_and_default_is_the_metre() {
+        for (text, unit) in [
+            ("MM", Unit::Millimeter),
+            ("metres", Unit::Meter),
+            (" inches ", Unit::Inch),
+            ("micron", Unit::Micrometer),
+        ] {
+            assert_eq!(Unit::parse(text), Ok(unit), "{text}");
+        }
+        assert_eq!(
+            Unit::parse("Parsec").unwrap_err(),
+            "unknown unit 'parsec' (valid: m, cm, mm, um, in, ft)"
+        );
+        assert_eq!(Unit::default(), Unit::Meter);
+        assert_eq!(Unit::default().meters_per_unit(), 1.0);
     }
 
     #[test]
-    fn default_is_meter() {
-        assert_eq!(Unit::default(), Unit::Meter);
-        assert_eq!(Unit::Meter.meters_per_unit(), 1.0);
+    fn symbols_and_3mf_names_parse_back() {
+        for unit in [
+            Unit::Micrometer,
+            Unit::Millimeter,
+            Unit::Centimeter,
+            Unit::Meter,
+            Unit::Inch,
+            Unit::Foot,
+        ] {
+            assert_eq!(Unit::parse(&unit.to_string()), Ok(unit));
+            assert_eq!(Unit::parse(unit.threemf_name()), Ok(unit));
+        }
     }
 }

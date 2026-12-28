@@ -70,16 +70,23 @@ fn replace_entity_and_append(step: &str, replace_id: usize, new_line: &str, extr
 #[test]
 fn issue_768_complex_rational_bspline_surface_imports_watertight() {
     let (step, top_plane_id) = box_10mm_step_and_top_plane();
+    // The top square as a flat rational patch: quadratic along y, linear along x. Its middle control
+    // row is in the plane, off centre, and all weights are 0.7, so the surface stays flat.
     let extra = "\
-#9001=CARTESIAN_POINT('',(-5.0,-5.0,5.0));\n\
-#9002=CARTESIAN_POINT('',(5.0,-5.0,5.0));\n\
-#9003=CARTESIAN_POINT('',(-5.0,5.0,5.0));\n\
-#9004=CARTESIAN_POINT('',(5.0,5.0,5.0));\n";
+#9101=CARTESIAN_POINT('',(5.,-5.,5.));
+#9102=CARTESIAN_POINT('',(-5.,-5.,5.));
+#9103=CARTESIAN_POINT('',(5.,1.5,5.));
+#9104=CARTESIAN_POINT('',(-5.,1.5,5.));
+#9105=CARTESIAN_POINT('',(5.,5.,5.));
+#9106=CARTESIAN_POINT('',(-5.,5.,5.));
+";
     let complex_surf = format!(
-        "#{top_plane_id}=( BOUNDED_SURFACE() B_SPLINE_SURFACE(1,1,((#9001,#9003),(#9002,#9004)),.PLANE_SURF.,.F.,.F.,.F.) \
-         B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) \
-         RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.))) SURFACE() \
-         GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('') );"
+        "#{top_plane_id}=(BOUNDED_SURFACE()\
+         B_SPLINE_SURFACE(2,1,((#9101,#9102),(#9103,#9104),(#9105,#9106)),.UNSPECIFIED.,.F.,.F.,.F.)\
+         B_SPLINE_SURFACE_WITH_KNOTS((3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)\
+         GEOMETRIC_REPRESENTATION_ITEM()\
+         RATIONAL_B_SPLINE_SURFACE(((0.7,0.7),(0.7,0.7),(0.7,0.7)))\
+         REPRESENTATION_ITEM('')SURFACE());"
     );
     let patched = replace_entity_and_append(&step, top_plane_id, &complex_surf, extra);
 
@@ -106,27 +113,32 @@ fn issue_768_complex_rational_bspline_surface_imports_watertight() {
 #[test]
 fn issue_769_trimmed_quadratic_bspline_patch_welds_watertight_with_exact_volume() {
     let (step, top_plane_id) = box_10mm_step_and_top_plane();
-    // Exact 3x3 quadratic patch from #769: flat border at z=5, center control point lifted to z=7.
-    // OpenCASCADE exact volume: 1000 + 2 * (1/3) * (1/3) * 100 = 1022.2222 mm^3.
+    // A biquadratic Bezier patch over the top square. Its border is in the plane z = 5 and its centre
+    // control point is 3.6 below. The middle Bernstein function integrates to 1/3 in u and in v, so
+    // the box loses 10 * 10 * 3.6 / 9 = 40 mm^3.
     let extra = "\
-#9161=CARTESIAN_POINT('',(-5.00,-5.00,5.00));\n\
-#9162=CARTESIAN_POINT('',(0.00,-5.00,5.00));\n\
-#9163=CARTESIAN_POINT('',(5.00,-5.00,5.00));\n\
-#9164=CARTESIAN_POINT('',(-5.00,0.00,5.00));\n\
-#9165=CARTESIAN_POINT('',(0.00,0.00,7.00));\n\
-#9166=CARTESIAN_POINT('',(5.00,0.00,5.00));\n\
-#9167=CARTESIAN_POINT('',(-5.00,5.00,5.00));\n\
-#9168=CARTESIAN_POINT('',(0.00,5.00,5.00));\n\
-#9169=CARTESIAN_POINT('',(5.00,5.00,5.00));\n";
+#9201=CARTESIAN_POINT('',(-5.,-5.,5.));
+#9202=CARTESIAN_POINT('',(-5.,0.,5.));
+#9203=CARTESIAN_POINT('',(-5.,5.,5.));
+#9204=CARTESIAN_POINT('',(0.,-5.,5.));
+#9205=CARTESIAN_POINT('',(0.,0.,1.4));
+#9206=CARTESIAN_POINT('',(0.,5.,5.));
+#9207=CARTESIAN_POINT('',(5.,-5.,5.));
+#9208=CARTESIAN_POINT('',(5.,0.,5.));
+#9209=CARTESIAN_POINT('',(5.,5.,5.));
+";
     let patch_surf = format!(
-        "#{top_plane_id}=B_SPLINE_SURFACE_WITH_KNOTS('',2,2,((#9161,#9162,#9163),(#9164,#9165,#9166),(#9167,#9168,#9169)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);"
+        "#{top_plane_id}=B_SPLINE_SURFACE_WITH_KNOTS('',2,2,\
+         ((#9201,#9202,#9203),(#9204,#9205,#9206),(#9207,#9208,#9209)),\
+         .UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);"
     );
+    let expected = 1000.0 - 100.0 * 3.6 / 9.0;
     let patched = replace_entity_and_append(&step, top_plane_id, &patch_surf, extra);
 
-    let imported = import_step_bytes(patched.as_bytes()).expect("import #769 domed box STEP");
+    let imported = import_step_bytes(patched.as_bytes()).expect("import #769 dished box STEP");
     assert!(
         imported.is_watertight(),
-        "trimmed B-spline domed box must be watertight (0 boundary edges), defect: {:?}",
+        "trimmed B-spline dished box must be watertight (0 boundary edges), defect: {:?}",
         imported.defect_summary()
     );
     let name = imported.scene.part_names().into_iter().next().expect("part name");
@@ -137,8 +149,8 @@ fn issue_769_trimmed_quadratic_bspline_patch_welds_watertight_with_exact_volume(
     assert_eq!(inv.non_manifold_edges, 0);
     let vol = mesh.signed_volume();
     assert!(
-        (vol - 1022.22).abs() < 2.0,
-        "expected domed box volume near 1022.22 mm^3, got {vol}"
+        (vol - expected).abs() < 4.0,
+        "expected dished box volume near {expected} mm^3, got {vol}"
     );
 }
 
@@ -239,11 +251,11 @@ END-ISO-10303-21;
 fn issue_789_step_export_preserves_nested_group_hierarchy_and_multishell_names() {
     let src = r#"
 units("mm")
-body = box(100, 100, 100) | group("asm/main")
-lid = box(100, 100, 20) | on(body) | group("asm/main")
-_pin = cyl(5, 15, segs=16)
-inst(_pin, at=[(-30, -30, 120), (30, 30, 120)], group="asm/fasteners", name="pin")
-bolts = box(4, 4, 10) | array(2, (20, 0, 0)) | move(0, 80, 0) | group("asm/fasteners")
+base = box(50, 30, 6) | group("rig/frame")
+cap = box(30, 20, 4) | on(base) | group("rig/frame")
+_dowel = cyl(2, 12)
+inst(_dowel, at=[(40, 0, 0), (40, 12, 0)], group="rig/hardware", name="dowel")
+feet = box(5, 3, 8) | array(2, (14, 0, 0)) | move(-60, 9, 0) | group("rig/hardware")
 "#;
     let mut scene = Scene::new();
     eval_script(&mut scene, Dialect::Pipe, src).expect("eval grouped scene");
@@ -256,19 +268,19 @@ bolts = box(4, 4, 10) | array(2, (20, 0, 0)) | move(0, 80, 0) | group("asm/faste
             .iter()
             .any(|n| n.parent == parent && n.child == child)
     };
-    assert!(has_edge("sculta_scene", "asm"), "missing sculta_scene -> asm: {:?}", summary.assembly);
-    assert!(has_edge("asm", "main"), "missing asm -> main: {:?}", summary.assembly);
-    assert!(has_edge("main", "body"), "missing main -> body: {:?}", summary.assembly);
-    assert!(has_edge("main", "lid"), "missing main -> lid: {:?}", summary.assembly);
-    assert!(has_edge("asm", "fasteners"), "missing asm -> fasteners: {:?}", summary.assembly);
-    assert!(has_edge("fasteners", "pin_0"), "missing fasteners -> pin_0: {:?}", summary.assembly);
-    assert!(has_edge("fasteners", "pin_1"), "missing fasteners -> pin_1: {:?}", summary.assembly);
-    assert!(has_edge("fasteners", "bolts"), "missing fasteners -> bolts: {:?}", summary.assembly);
+    assert!(has_edge("sculta_scene", "rig"), "missing sculta_scene -> rig: {:?}", summary.assembly);
+    assert!(has_edge("rig", "frame"), "missing rig -> frame: {:?}", summary.assembly);
+    assert!(has_edge("frame", "base"), "missing frame -> base: {:?}", summary.assembly);
+    assert!(has_edge("frame", "cap"), "missing frame -> cap: {:?}", summary.assembly);
+    assert!(has_edge("rig", "hardware"), "missing rig -> hardware: {:?}", summary.assembly);
+    assert!(has_edge("hardware", "dowel_0"), "missing hardware -> dowel_0: {:?}", summary.assembly);
+    assert!(has_edge("hardware", "dowel_1"), "missing hardware -> dowel_1: {:?}", summary.assembly);
+    assert!(has_edge("hardware", "feet"), "missing hardware -> feet: {:?}", summary.assembly);
 
-    // Multi-shell `bolts` part must emit distinct `bolts_0` and `bolts_1` solid names.
+    // Multi-shell `feet` part must emit distinct `feet_0` and `feet_1` solid names.
     let solid_names: Vec<&str> = summary.solids.iter().map(|s| s.name.as_str()).collect();
-    assert!(solid_names.contains(&"bolts_0"), "expected bolts_0 in {solid_names:?}");
-    assert!(solid_names.contains(&"bolts_1"), "expected bolts_1 in {solid_names:?}");
+    assert!(solid_names.contains(&"feet_0"), "expected feet_0 in {solid_names:?}");
+    assert!(solid_names.contains(&"feet_1"), "expected feet_1 in {solid_names:?}");
 
     let imported = import_step_bytes(&step_bytes).expect("reimport grouped STEP");
     assert!(

@@ -41,7 +41,7 @@ pub(crate) fn synonym(name: &str) -> Option<Synonym> {
         "colour" => Rename("color"),
         "linear_pattern" => Rename("array"),
         "polar_pattern" | "circular_pattern" | "polar_array" => Rename("radial"),
-        "hole" | "cbore_hole" | "csk_hole" | "cboreHole" | "cskHole" => {
+        "hole" | "cbore_hole" | "csk_hole" | "cborehole" | "cskhole" => {
             Hint("no hole op: | cut(cyl(r, h)) with h taller than the part")
         }
         "linear_extrude" | "polygon" | "polyline" => Hint("use extrude2d([(x,y),...], z0, z1)"),
@@ -271,9 +271,20 @@ fn drop_import_line(line: &str, _err: &str) -> Option<Rewrite> {
     is_import.then(|| (String::new(), None))
 }
 
-/// `// comment` → `# comment`.
-fn slash_comment(line: &str, _err: &str) -> Option<Rewrite> {
+/// Trailing `// comment` → `# comment` (skip floor-division syntax/arithmetic errors and
+/// lines where the parser already explained `//` vs `#`).
+fn slash_comment(line: &str, err: &str) -> Option<Rewrite> {
+    if err.contains("arithmetic:")
+        || err.contains("start comments with '#'")
+        || err.contains("unexpected '//'")
+        || err.contains("unexpected end of input")
+    {
+        return None;
+    }
     let i = find_outside_strings(line, "//")?;
+    if line[i + 2..].trim().is_empty() {
+        return None;
+    }
     Some((format!("{}#{}", &line[..i], &line[i + 2..]), None))
 }
 

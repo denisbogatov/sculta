@@ -30,8 +30,8 @@ sculta-cad inspect-step assembly.step --json
 # Import a STEP file into Sculta (preserving analytic surfaces & colors) and render/convert
 sculta-cad import-step assembly.step --out preview.png --view quad
 # Exits 3 and writes nothing when faces could not be tessellated or a solid is not watertight.
-# --no-strict exports anyway and prints the skipped surface kinds as a warning
-sculta-cad import-step assembly.step --out preview.png --no-strict
+# Export what could be read anyway; stderr then warns with the kinds of the skipped faces.
+sculta-cad import-step assembly.step --no-strict --out preview.glb
 
 # Run subtractive CNC machinability DFM checks
 sculta-cad cnc-check bracket.sculta --machine 3axis --material alu6061

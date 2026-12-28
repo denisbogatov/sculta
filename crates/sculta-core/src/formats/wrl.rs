@@ -1,14 +1,14 @@
 //! Pure-Rust VRML 2.0 / VRML97 (`.wrl`) importer & exporter.
 
 use super::{
-    ensure_outward_winding_if_closed, exact_position_key, fmt_coord, mat4_apply, mat4_det3,
-    mat4_from_axis_angle, mat4_identity, mat4_mul, push_unique_name, representative_color,
+    ensure_outward_winding_if_closed, fmt_coord, mat4_apply, mat4_det3, mat4_from_axis_angle,
+    mat4_identity, mat4_mul, push_unique_name, representative_color, PositionWelder,
     MAX_IMPORT_BYTES, MAX_IMPORT_FACES, MAX_IMPORT_VERTS,
 };
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// Export a multi-part scene to VRML 2.0 (`.wrl`) bytes.
@@ -540,7 +540,7 @@ impl WrlParser {
                 ..Default::default()
             });
         }
-        let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        let mut welder = PositionWelder::default();
         let imported_tag = [crate::mesh::Tag::from("imported")];
         let mut ring: SmallVec<[usize; 4]> = SmallVec::new();
         for idx in coord_idx.into_iter().chain(std::iter::once(-1)) {
@@ -571,9 +571,7 @@ impl WrlParser {
                 } else {
                     wp
                 };
-                let vi = *weld
-                    .entry(exact_position_key(zp))
-                    .or_insert_with(|| mesh.add_vert(zp));
+                let vi = welder.vertex(&mut mesh, zp);
                 if ring.last() != Some(&vi) {
                     ring.push(vi);
                 }

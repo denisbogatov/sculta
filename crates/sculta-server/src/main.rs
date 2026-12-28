@@ -117,7 +117,7 @@ fn parse_args() -> Config {
                      USAGE: sculta-server [--bind 127.0.0.1:8080] [--workers 4]\n\
                      ENDPOINTS:\n\
                        GET  /health\n\
-                       GET  /spec[?dialect=compact|gbnf=1|topic=deform|curves|uv|remesh|scene]\n\
+                       GET  /spec[?dialect=compact|gbnf=1|topic=patterns|deform|curves|uv|remesh|scene|stdlib|limits]\n\
                        POST /v1/eval\n\
                        POST /v1/process"
                 );
@@ -245,8 +245,8 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
 
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
-    if let Some(u) = req.get("unit").and_then(|v| v.as_str()) {
-        match sculta_core::Unit::parse(u) {
+    if let Some(name) = req.get("unit").and_then(Value::as_str) {
+        match sculta_core::Unit::parse(name) {
             Ok(unit) => scene.unit = unit,
             Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
         }
@@ -312,16 +312,15 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
             }),
         );
     }
-    let mesh = match scene.merged_mesh(part) {
+    let (mesh, inv) = match scene.mesh_view_with_invariants(part) {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e.to_string() })),
     };
-    let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match format.as_str() {
         "png" => sculta_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, part.unwrap_or("SCULTA PART"), scene.unit)
             .map(|s| s.into_bytes()),
-        other => scene.export_mesh_bytes(&mesh, other),
+        fmt => scene.export_mesh_bytes(&mesh, fmt),
     };
     match out_bytes {
         Ok(bytes) => HttpResponse {
@@ -368,8 +367,8 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };
-    let out_unit = match req.get("unit").and_then(|v| v.as_str()) {
-        Some(u) => match sculta_core::Unit::parse(u) {
+    let out_unit = match req.get("unit").and_then(Value::as_str) {
+        Some(name) => match sculta_core::Unit::parse(name) {
             Ok(unit) => unit,
             Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
         },
@@ -430,7 +429,7 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         "png" => sculta_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, "PROCESSED ITEM", out_unit)
             .map(|s| s.into_bytes()),
-        other => sculta_core::export::export_mesh_bytes_with_unit(&mesh, other, out_unit),
+        fmt => sculta_core::export::export_mesh_bytes_with_unit(&mesh, fmt, out_unit),
     };
     match out_bytes {
         Ok(bytes) => HttpResponse {
@@ -706,7 +705,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn issue_490_http_reports_perturbed_boolean() {
+    fn shifted_booleans_are_never_exported() {
         let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))";
         for (strict, format, expected) in [
             (true, "json", 422),
@@ -715,10 +714,10 @@ mod tests {
             (false, "stl", 422),
             (false, "glb", 422),
         ] {
-            let request = json!({"code":code, "strict":strict, "format":format});
+            let request = json!({ "code": code, "strict": strict, "format": format });
             let response = handle_eval(request.to_string().as_bytes());
-            assert_eq!(response.status, expected);
-            let payload: Value = serde_json::from_slice(&response.body).expect("JSON");
+            assert_eq!(response.status, expected, "strict={strict} format={format}");
+            let payload: Value = serde_json::from_slice(&response.body).expect("JSON body");
             assert!(payload.to_string().contains("SCULTA_BOOLEAN_APPROXIMATE"), "{payload}");
             if expected == 200 {
                 assert_eq!(payload["boolean_approximate"], true);
@@ -726,9 +725,26 @@ mod tests {
                 assert_eq!(payload["ok"], false);
             }
         }
-        let exact = json!({"code":"p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))","strict":true,"format":"json"});
-        let payload: Value = serde_json::from_slice(&handle_eval(exact.to_string().as_bytes()).body).expect("JSON");
-        assert_eq!(payload["boolean_approximate"], json!(false));
+    }
+
+    #[test]
+    fn exact_booleans_are_not_marked() {
+        let request = json!({ "code": "p=box(2,2,2)|add(box(2,2,2),at=(1,0,0))" });
+        let response = handle_eval(request.to_string().as_bytes());
+        assert_eq!(response.status, 200);
+        let payload: Value = serde_json::from_slice(&response.body).expect("JSON body");
+        assert_eq!(payload["boolean_approximate"], false);
+    }
+
+    #[test]
+    fn unit_field_sets_the_scene_unit_and_bad_names_are_client_errors() {
+        let good = json!({ "code": "p = box(1,1,1)", "unit": "mm", "format": "3mf" });
+        assert_eq!(handle_eval(good.to_string().as_bytes()).status, 200);
+        let bad = json!({ "code": "p = box(1,1,1)", "unit": "parsec" });
+        let response = handle_eval(bad.to_string().as_bytes());
+        assert_eq!((response.status, response.reason), (400, "Bad Request"));
+        let payload: Value = serde_json::from_slice(&response.body).expect("JSON body");
+        assert_eq!(payload["ok"], false);
     }
 
     use std::io::Cursor;

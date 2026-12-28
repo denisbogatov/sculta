@@ -18885,7 +18885,7 @@ impl ReductionCharts {
             for axis in 0..3 {
                 let stations = keys
                     .keys()
-                    .map(|&(x, y, z)| [x, y, z][axis])
+                    .map(|key| key[axis])
                     .collect::<HashSet<_>>();
                 if stations.len() != n {
                     return Err("incomplete lattice".into());
@@ -25946,4 +25946,296 @@ pub fn scale_unit_normals(normals: &[[f64; 3]], scale: [f64; 3]) -> Result<Vec<[
             Ok(transformed.to_array())
         })
         .collect()
+}
+
+fn pt_aabb_dist_sq(p: Vec3, bb: &Aabb) -> f64 {
+    let dx = (bb.min.x - p.x).max(p.x - bb.max.x).max(0.0);
+    let dy = (bb.min.y - p.y).max(p.y - bb.max.y).max(0.0);
+    let dz = (bb.min.z - p.z).max(p.z - bb.max.z).max(0.0);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn tri_tri_closest_bounded(
+    t1: &[Vec3; 3],
+    bb1: &Aabb,
+    t2: &[Vec3; 3],
+    bb2: &Aabb,
+    limit_d2: f64,
+) -> (f64, Vec3, Vec3) {
+    let mut best_d2 = limit_d2;
+    let mut best_a = t1[0];
+    let mut best_b = t2[0];
+    let mut improved = false;
+
+    // Vertex-to-triangle checks (6) with point-AABB lower-bound prune
+    for &p in t1 {
+        if pt_aabb_dist_sq(p, bb2) >= best_d2 {
+            continue;
+        }
+        let q = closest_pt_on_tri(p, t2[0], t2[1], t2[2]);
+        let d2 = (p - q).len_sq();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+            improved = true;
+            if best_d2 == 0.0 {
+                return (0.0, best_a, best_b);
+            }
+        }
+    }
+    for &q in t2 {
+        if pt_aabb_dist_sq(q, bb1) >= best_d2 {
+            continue;
+        }
+        let p = closest_pt_on_tri(q, t1[0], t1[1], t1[2]);
+        let d2 = (p - q).len_sq();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+            improved = true;
+            if best_d2 == 0.0 {
+                return (0.0, best_a, best_b);
+            }
+        }
+    }
+    // Edge-to-edge checks (9) with precomputed edge AABBs and per-edge coarse prune against `bb2`
+    let e2_bb = [
+        Aabb { min: t2[0].min(t2[1]), max: t2[0].max(t2[1]) },
+        Aabb { min: t2[1].min(t2[2]), max: t2[1].max(t2[2]) },
+        Aabb { min: t2[2].min(t2[0]), max: t2[2].max(t2[0]) },
+    ];
+    for i in 0..3 {
+        let a0 = t1[i];
+        let a1 = t1[if i + 1 < 3 { i + 1 } else { 0 }];
+        let e1_bb = Aabb { min: a0.min(a1), max: a0.max(a1) };
+        if aabb_dist_sq(&e1_bb, bb2) >= best_d2 {
+            continue;
+        }
+        for (j, eb2) in e2_bb.iter().enumerate() {
+            if aabb_dist_sq(&e1_bb, eb2) >= best_d2 {
+                continue;
+            }
+            let b0 = t2[j];
+            let b1 = t2[if j + 1 < 3 { j + 1 } else { 0 }];
+            let (p, q) = closest_pts_seg_seg(a0, a1, b0, b1);
+            let d2 = (p - q).len_sq();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_a = p;
+                best_b = q;
+                improved = true;
+                if best_d2 == 0.0 {
+                    return (0.0, best_a, best_b);
+                }
+            }
+        }
+    }
+    if improved {
+        (best_d2, best_a, best_b)
+    } else {
+        (limit_d2, best_a, best_b)
+    }
+}
+
+fn compute_component_reps(mesh: &PolyMesh) -> Vec<Vec3> {
+    use crate::invariants::{dsu_find, dsu_union};
+    let mut parents: Vec<u32> = (0..mesh.verts.len() as u32).collect();
+    for face in &mesh.faces {
+        for pair in face.verts.windows(2) {
+            dsu_union(&mut parents, pair[0] as u32, pair[1] as u32);
+        }
+    }
+    let mut checked = vec![false; parents.len()];
+    let mut reps = Vec::new();
+    for face in &mesh.faces {
+        let Some(&vertex) = face.verts.first() else { continue };
+        let id = dsu_find(&mut parents, vertex as u32) as usize;
+        if !std::mem::replace(&mut checked[id], true) {
+            reps.push(mesh.verts[vertex]);
+        }
+    }
+    reps
+}
+
+fn has_contained_component_reps(reps: &[Vec3], other: &[FastTri], bounds: &Aabb) -> bool {
+    for &p in reps {
+        if bounds.overlaps(&Aabb { min: p, max: p }, 0.0) && point_inside_tris(other, p) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) struct ContactAccel {
+    aabb: Aabb,
+    tris: Vec<FastTri>,
+    bvh: std::sync::OnceLock<SpatialBvh>,
+    component_reps: std::sync::OnceLock<Vec<Vec3>>,
+}
+
+impl ContactAccel {
+    pub(crate) fn build(mesh: &PolyMesh, aabb: Aabb) -> Self {
+        Self {
+            aabb,
+            tris: mesh_tris(mesh),
+            bvh: std::sync::OnceLock::new(),
+            component_reps: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn bvh(&self) -> &SpatialBvh {
+        self.bvh.get_or_init(|| SpatialBvh::build(&self.tris))
+    }
+
+    #[inline]
+    fn component_reps(&self, mesh: &PolyMesh) -> &[Vec3] {
+        self.component_reps
+            .get_or_init(|| compute_component_reps(mesh))
+    }
+}
+
+/// Fast exact squared minimum distance between `tris_a` and `tris_b` using dual-BVH traversal
+/// when both meshes are large enough to warrant BVHs. Prunes pairs at or above `max_d2` and
+/// stops early when `d2 < stop_eps2`.
+fn closest_dist_sq_accel(
+    acc_a: &ContactAccel,
+    bba: &Aabb,
+    acc_b: &ContactAccel,
+    bbb: &Aabb,
+    stop_eps2: f64,
+    max_d2: f64,
+) -> f64 {
+    let tris_a = &acc_a.tris;
+    let tris_b = &acc_b.tris;
+    if tris_a.is_empty() || tris_b.is_empty() {
+        return f64::INFINITY;
+    }
+    if tris_a.len() > 24 && tris_b.len() > 24 {
+        let bvh_a = acc_a.bvh();
+        let bvh_b = acc_b.bvh();
+        let mut best_d2 = max_d2;
+        bvh_a.0.traverse_closest_pair(&bvh_b.0, &mut best_d2, |la, lb, cur_best_d2| {
+            for &ai in la {
+                let ta = &tris_a[ai as usize];
+                for &bi in lb {
+                    let tb = &tris_b[bi as usize];
+                    let lower = aabb_dist_sq(&ta.aabb, &tb.aabb);
+                    if lower >= *cur_best_d2 {
+                        continue;
+                    }
+                    if lower == 0.0
+                        && (piercing_point(&ta.v, &tb.v).is_some()
+                            || piercing_point(&tb.v, &ta.v).is_some())
+                    {
+                        *cur_best_d2 = 0.0;
+                        return true;
+                    }
+                    let cand = tri_tri_closest_bounded(&ta.v, &ta.aabb, &tb.v, &tb.aabb, *cur_best_d2);
+                    if cand.0 < *cur_best_d2 {
+                        *cur_best_d2 = cand.0;
+                        if *cur_best_d2 < stop_eps2 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        });
+        return best_d2;
+    }
+    let bvh_b = if tris_b.len() > 24 && tris_a.len() > 8 {
+        Some(acc_b.bvh())
+    } else {
+        None
+    };
+    let _ = bba;
+    closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb).0
+}
+
+/// Distance below which two separate parts count as a near gap: the absolute tolerance when given,
+/// otherwise a fraction of the diagonal of their combined bounds.
+fn near_gap_window(grazing_ratio: f64, abs_tolerance: Option<f64>, pair_diag: f64) -> f64 {
+    abs_tolerance.map_or(grazing_ratio * pair_diag, |t| t.max(1e-12))
+}
+
+/// Like [`classify_contact`], taking pre-built per-part [`ContactAccel`] handles.
+/// When `need_disjoint_dist` is `false`, prunes the dual-BVH search above `grazing_max^2`
+/// (preserving bit-exact `min_distance` for all `NearGap` / `FlushContact` / `Intersecting` pairs).
+pub(crate) fn classify_contact_with_accel(
+    a: &PolyMesh,
+    acc_a: &ContactAccel,
+    b: &PolyMesh,
+    acc_b: &ContactAccel,
+    grazing_ratio: f64,
+    abs_tolerance: Option<f64>,
+    need_disjoint_dist: bool,
+) -> (ContactKind, f64) {
+    let bba = acc_a.aabb;
+    let bbb = acc_b.aabb;
+    if !bba.is_valid() || !bbb.is_valid() {
+        return (ContactKind::Disjoint, f64::INFINITY);
+    }
+    let mut union_bb = bba;
+    union_bb.include(bbb.min);
+    union_bb.include(bbb.max);
+    let scale = union_bb.size().len().max(1e-9);
+    let grazing_max = near_gap_window(grazing_ratio, abs_tolerance, scale);
+
+    let bb_d2 = aabb_dist_sq(&bba, &bbb);
+    if bb_d2 > grazing_max * grazing_max {
+        return (ContactKind::Disjoint, bb_d2.sqrt());
+    }
+
+    let cscale = bba.size().len().max(bbb.size().len()).max(1e-12);
+    let contact_eps = (1e-5 * cscale).min(1e-5);
+    let contact_eps2 = contact_eps * contact_eps;
+    let max_d2 = if need_disjoint_dist {
+        f64::INFINITY
+    } else {
+        let bound_d2 = (grazing_max * grazing_max).max(contact_eps2);
+        if bound_d2.is_finite() {
+            f64::from_bits(bound_d2.to_bits().saturating_add(2))
+        } else {
+            f64::INFINITY
+        }
+    };
+    let d2 = closest_dist_sq_accel(acc_a, &bba, acc_b, &bbb, contact_eps2, max_d2);
+    let intersecting = d2 < contact_eps2
+        || (d2.is_finite()
+            && bba.overlaps(&bbb, 0.0)
+            && (has_contained_component_reps(acc_a.component_reps(a), &acc_b.tris, &bbb)
+                || has_contained_component_reps(acc_b.component_reps(b), &acc_a.tris, &bba)));
+
+    if !intersecting {
+        let min_dist = d2.sqrt();
+        if min_dist > 0.0 && min_dist < grazing_max {
+            return (ContactKind::NearGap, min_dist);
+        }
+        return (ContactKind::Disjoint, min_dist);
+    }
+
+    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
+    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
+    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
+    let flush_eps = 1e-4 * scale;
+    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
+        return (ContactKind::FlushContact, 0.0);
+    }
+
+    if has_deep_penetration(
+        &acc_a.tris,
+        &acc_b.tris,
+        acc_a.bvh(),
+        acc_b.bvh(),
+        &bba,
+        &bbb,
+        scale,
+    ) {
+        (ContactKind::Intersecting, 0.0)
+    } else {
+        (ContactKind::FlushContact, 0.0)
+    }
 }

@@ -10,69 +10,70 @@ use sculta_lang::{eval_script, Dialect};
 
 #[test]
 fn issue_875_analytic_clearance_catches_blind_bore_penetration_and_contact() {
-    // 1. Shaft extends 1 mm into blind bore floor -> INTERSECTING (not CLEAR).
+    // A cup with a floor at z = 4, and a plunger with 0.25 mm of play around it.
+    // 1. The plunger goes 1.5 mm into the floor -> INTERSECTING (not CLEAR).
     let mut s_pen = Scene::new();
     eval_script(
         &mut s_pen,
         Dialect::Pipe,
         r#"
 units("mm")
-socket = cyl(16, 10, z0=0) | cut(cyl(10, 9, z0=3))
-shaft = cyl(9.8, 10, z0=2)
+cup = cyl(9, 14, z0=0) | cut(cyl(5, 12, z0=4))
+plunger = cyl(4.75, 15, z0=2.5)
 "#,
     )
     .expect("eval blind bore pen");
     let rep_pen = s_pen
-        .clearance_analytic("socket", "shaft")
+        .clearance_analytic("cup", "plunger")
         .expect("clearance_analytic pen");
     assert_eq!(rep_pen.source, ClearanceSource::Analytic);
     assert!(
         rep_pen.intersecting,
-        "shaft penetrating blind bore floor must report intersecting: {rep_pen:?}"
+        "plunger penetrating the cup floor must report intersecting: {rep_pen:?}"
     );
-    assert!((rep_pen.radius_diff.expect("radius_diff") - 0.2).abs() < 1e-6);
+    assert!((rep_pen.radius_diff.expect("radius_diff") - 0.25).abs() < 1e-6);
 
-    // 2. Shaft seated at z0=3 -> bottom CONTACT.
+    // 2. The plunger stands on the floor -> bottom CONTACT.
     let mut s_cnt = Scene::new();
     eval_script(
         &mut s_cnt,
         Dialect::Pipe,
         r#"
 units("mm")
-socket = cyl(16, 10, z0=0) | cut(cyl(10, 9, z0=3))
-shaft = cyl(9.8, 10, z0=3)
+cup = cyl(9, 14, z0=0) | cut(cyl(5, 12, z0=4))
+plunger = cyl(4.75, 15, z0=4)
 "#,
     )
     .expect("eval blind bore contact");
     let rep_cnt = s_cnt
-        .clearance_analytic("socket", "shaft")
+        .clearance_analytic("cup", "plunger")
         .expect("clearance_analytic contact");
     assert!(!rep_cnt.intersecting);
     assert!(
         rep_cnt.flush_contact,
-        "shaft touching floor at z=3 must report contact: {rep_cnt:?}"
+        "plunger touching the floor at z=4 must report contact: {rep_cnt:?}"
     );
     assert_eq!(rep_cnt.min_distance, 0.0);
 
-    // 3. Shaft lifted to z0=3.1 -> CLEAR min_dist=0.1 mm (axial < 0.2 mm radial).
+    // 3. The plunger lifted by 0.125 mm -> CLEAR, and the lift is less than the radial play.
     let mut s_clr = Scene::new();
     eval_script(
         &mut s_clr,
         Dialect::Pipe,
         r#"
 units("mm")
-socket = cyl(16, 10, z0=0) | cut(cyl(10, 9, z0=3))
-shaft = cyl(9.8, 10, z0=3.1)
+cup = cyl(9, 14, z0=0) | cut(cyl(5, 12, z0=4))
+plunger = cyl(4.75, 15, z0=4.125)
 "#,
     )
     .expect("eval blind bore clear");
     let rep_clr = s_clr
-        .clearance_analytic("socket", "shaft")
+        .clearance_analytic("cup", "plunger")
         .expect("clearance_analytic clear");
     assert!(!rep_clr.intersecting && !rep_clr.flush_contact);
     assert!(
-        (rep_clr.min_distance - 0.1).abs() < 1e-4,
-        "expected axial clearance 0.1 mm, got {}",
+        (rep_clr.min_distance - 0.125).abs() < 1e-4,
+        "expected axial clearance 0.125 mm, got {}",
         rep_clr.min_distance
     );
 
@@ -103,7 +104,9 @@ shaft = cyl(9.9965, 14, segs=32) | rot(0, 0, 5.625)
 
 #[test]
 fn issue_877_rotated_cylinder_shallow_flat_survives_in_mesh_and_step() {
-    for angle in [0.0_f64, 2.8125, 5.625, 8.4375] {
+    // Radius 8 with 40 sides: facets of 9 degrees with a sagitta of 8 (1 - cos 4.5 deg) = 0.0247. The
+    // flat is only 0.015 deep. The angles are 0, 1/4, 1/2 and 3/4 of a facet.
+    for angle in [0.0_f64, 2.25, 4.5, 6.75] {
         let mut scene = Scene::new();
         eval_script(
             &mut scene,
@@ -111,7 +114,7 @@ fn issue_877_rotated_cylinder_shallow_flat_survives_in_mesh_and_step() {
             &format!(
                 r#"
 units("mm")
-part = cyl(10, 8, segs=32) | rot(0, 0, {angle}) | cut(box(2, 8, 12, at=(10.97, 0, 0)))
+part = cyl(8, 6, segs=40) | rot(0, 0, {angle}) | cut(box(4, 20, 8, at=(9.985, 0, 0)))
 "#
             ),
         )
@@ -120,8 +123,8 @@ part = cyl(10, 8, segs=32) | rot(0, 0, {angle}) | cut(box(2, 8, 12, at=(10.97, 0
         assert!(MeshInvariants::compute(part).is_valid_solid());
         let max_x = part.aabb().max.x;
         assert!(
-            (max_x - 9.97).abs() < 1e-4,
-            "angle={angle}: expected max_x=9.97, got {max_x}"
+            (max_x - 7.985).abs() < 1e-4,
+            "angle={angle}: expected max_x=7.985, got {max_x}"
         );
         let step = String::from_utf8(write_step_bytes(part).expect("STEP")).expect("utf8");
         let cyl_count = step.matches("=CYLINDRICAL_SURFACE(").count();
@@ -141,15 +144,16 @@ fn issue_896_deform_curve_cuts_at_path_stations_and_honors_subdivs() {
         &mut scene,
         Dialect::Pipe,
         r#"
-_path = [(0, -0.4, 0)] + [(0, 0.15*sin(i*pi/32), 0.15 - 0.15*cos(i*pi/32)) for i in range(0, 17)] + [(0, 0.15, 0.5)]
-_out = [(0.2*cos(i*pi/48), 0.4*sin(i*pi/48)) for i in range(96)]
-plain = extrude2d(_out, 0, 0.018) | deform("curve", axis=y, path=_path)
-sub = extrude2d(_out, 0, 0.018) | deform("curve", axis=y, path=_path, subdivs=3)
+# Level for 0.35, up an arc of radius 0.24 through 110 degrees in 40 steps, straight on for 0.25.
+_track = [(-0.35, 0, 0)] + [(0.24 * sin(rad(2.75 * k)), 0, 0.24 - 0.24 * cos(rad(2.75 * k))) for k in range(41)] + [(0.24 * sin(rad(110)) + 0.25 * cos(rad(110)), 0, 0.24 - 0.24 * cos(rad(110)) + 0.25 * sin(rad(110)))]
+_leaf = extrude2d([(0.53 * cos(2 * pi * k / 52), 0.18 * sin(2 * pi * k / 52)) for k in range(52)], 0, 0.014)
+plain = _leaf | deform("curve", path=_track, axis=x)
+fine = _leaf | deform("curve", path=_track, axis=x, subdivs=3)
 "#,
     )
     .expect("eval deform curve");
     let plain = scene.get_part("plain").expect("plain");
-    let sub = scene.get_part("sub").expect("sub");
+    let sub = scene.get_part("fine").expect("fine");
     assert!(MeshInvariants::compute(plain).is_valid_solid());
     assert!(MeshInvariants::compute(sub).is_valid_solid());
     assert!(
@@ -159,26 +163,29 @@ sub = extrude2d(_out, 0, 0.018) | deform("curve", axis=y, path=_path, subdivs=3)
         plain.faces.len()
     );
 
-    // Verify no edge midpoint in `plain` deviates by more than 0.3 mm from the ideal bent sheet.
+    // In the bend, every edge midpoint of `plain` lies within half the thickness of the arc.
+    const ARC_RADIUS: f64 = 0.24;
+    const HALF_THICKNESS: f64 = 0.007;
     let mut max_err = 0.0_f64;
+    let mut checked = 0;
     for f in &plain.faces {
         for i in 0..f.verts.len() {
             let a = plain.verts[f.verts[i]];
             let b = plain.verts[f.verts[(i + 1) % f.verts.len()]];
             let m = (a + b) * 0.5;
-            // In the bend quadrant (y >= 0, z <= 0.15), radial distance from (y=0, z=0.15) should stay in [0.15 - 0.009, 0.15 + 0.009].
-            if m.y > 0.01 && m.z < 0.14 {
-                let r = m.y.hypot(0.15 - m.z);
-                let err = (r - 0.15).abs() - 0.009;
-                if err > max_err {
-                    max_err = err;
-                }
+            // Angle travelled around the arc centre (x = 0, z = 0.24); the bend ends at 110 degrees.
+            let travelled = m.x.atan2(ARC_RADIUS - m.z).to_degrees();
+            if (2.0..108.0).contains(&travelled) {
+                let r = m.x.hypot(ARC_RADIUS - m.z);
+                max_err = max_err.max((r - ARC_RADIUS).abs() - HALF_THICKNESS);
+                checked += 1;
             }
         }
     }
+    assert!(checked > 200, "only {checked} edges in the bend");
     assert!(
-        max_err < 0.0003,
-        "deform_curve bend chord error {max_err:.6} m >= 0.3 mm"
+        max_err < 0.002 * ARC_RADIUS,
+        "deform_curve bend chord error {max_err:.6} m is over 0.2% of the radius"
     );
 }
 
@@ -263,14 +270,14 @@ a = cyl(0.5, 1.0, segs=12)
 
 #[test]
 fn issue_879_extrude2d_preserves_circular_arcs_in_analytic_step() {
-    // 1. rect2d(40,30) | cut2d(circle2d(3,at=(5,4))) | extrude2d(0,6) -> 6 planes + 1 cylinder (Ø6 at (5,4)) + 2 circles.
+    // 1. A plate with one round hole off its centre: a true cylinder, and the 6 sides of the plate.
     let mut s1 = Scene::new();
     eval_script(
         &mut s1,
         Dialect::Pipe,
         r#"
 units("mm")
-part = rect2d(40, 30) | cut2d(circle2d(3, at=(5, 4))) | extrude2d(0, 6)
+part = rect2d(36, 22) | cut2d(circle2d(4.5, at=(-8, 3))) | extrude2d(0, 5)
 "#,
     )
     .expect("eval cut2d circle2d");

@@ -4,12 +4,16 @@ use sculta_core::import::read_glb_bytes;
 use sculta_core::math::Vec3;
 use sculta_core::mesh::{Material, PolyMesh, Texture};
 use sculta_core::primitives::{make_box, make_cylinder};
-use sculta_core::render::{render_blueprint_svg_string, render_quad_png_bytes, render_view_png_bytes};
+use sculta_core::render::{
+    render_blueprint_svg_string, render_quad_png_bytes, render_view_png_bytes,
+};
 use sculta_core::uv::unwrap_lscm;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Split a GLB into its JSON document and the payload of its binary chunk.
 fn parse_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
+    assert_eq!(&bytes[..4], b"glTF", "GLB magic");
     let json_len = u32::from_le_bytes(bytes[12..16].try_into().expect("4-byte json len")) as usize;
     let json: serde_json::Value =
         serde_json::from_slice(&bytes[20..20 + json_len]).expect("valid glb json");
@@ -17,376 +21,564 @@ fn parse_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
     let bin_len =
         u32::from_le_bytes(bytes[bin_hdr..bin_hdr + 4].try_into().expect("4-byte bin len"))
             as usize;
-    let bin = &bytes[bin_hdr + 8..bin_hdr + 8 + bin_len];
-    (json, bin)
+    (json, &bytes[bin_hdr + 8..bin_hdr + 8 + bin_len])
 }
 
 #[test]
-fn test_zero_length_normals_repaired_and_shifted_newell_accurate() {
-    // Box far from origin with an intentional collinear stitch triangle attached
+fn flat_normals_follow_mixed_face_offsets_and_repair_late_degeneracy() {
+    let mut mesh = PolyMesh::new();
+    mesh.smooth_angle_deg = None;
+    mesh.verts = vec![
+        Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::X + Vec3::Z,
+        Vec3::new(2.0, 0.0, 0.5), Vec3::new(0.5, 0.0, 0.0),
+    ];
+    mesh.add_face(vec![0, 1, 2], 1, None);
+    mesh.add_face(vec![0, 3, 4, 1], 2, None);
+    mesh.add_face(vec![0, 1, 5, 4, 3], 3, None);
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    assert_eq!(offsets, [0, 3, 7, 12]);
+    assert_eq!(&normals[..3], &[Vec3::Z; 3]);
+    assert_eq!(&normals[3..7], &[Vec3::Y; 4]);
+    assert_eq!(&normals[7..], &[-Vec3::Y; 5]);
+
+    // The final face has no normal, even though every preceding face was valid.
+    mesh.add_face(vec![1, 6, 0], 4, None);
+    let (repaired, offsets) = mesh.compute_corner_normals_flat();
+    assert_eq!(offsets, [0, 3, 7, 12, 15]);
+    assert_eq!(&repaired[..12], normals.as_slice());
+    assert!(repaired[12..].iter().all(|n| n.z > 0.0 && (n.len() - 1.0).abs() < 1e-12));
+}
+
+#[test]
+fn corner_normals_stay_in_face_order_across_group_cache_evictions() {
+    let mut mesh = PolyMesh::new();
+    mesh.smooth_angle_deg = Some(1.0);
+    mesh.weighted_normals = true;
+    mesh.verts = vec![Vec3::ZERO, Vec3::X];
+    for i in 0..6 {
+        let angle = std::f64::consts::TAU * i as f64 / 6.0;
+        mesh.verts.push(Vec3::new(0.0, angle.cos(), angle.sin()));
+    }
+    // The first group recurs after one other group and again after five.
+    // Its shared corners also move within the triangle.
+    for (i, group) in [0, 1, 0, 2, 3, 4, 5, 0].into_iter().enumerate() {
+        let mut indices = [0, 1, group + 2];
+        indices.rotate_left(i % 3);
+        mesh.add_face(indices.to_vec(), 1, None);
+    }
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    for fi in 0..mesh.faces.len() {
+        for &n in &normals[offsets[fi]..offsets[fi + 1]] {
+            assert!((n - mesh.face_normal(fi)).len() < 1e-12);
+        }
+    }
+    assert_eq!(normals[0], normals[offsets[2] + 1]);
+    assert_eq!(normals[0], normals[offsets[7] + 2]);
+}
+
+#[test]
+fn identical_smoothing_masks_keep_distinct_fallbacks_when_normals_cancel() {
+    let mut mesh = PolyMesh::new();
+    mesh.smooth_angle_deg = Some(180.0);
+    mesh.weighted_normals = true;
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+    mesh.add_face(vec![0, 1, 2], 1, None);
+    mesh.add_face(vec![0, 2, 1], 2, None);
+    let (normals, _) = mesh.compute_corner_normals_flat();
+    assert_eq!(&normals[..3], &[Vec3::Z; 3]);
+    assert_eq!(&normals[3..], &[-Vec3::Z; 3]);
+}
+
+#[test]
+fn short_faces_keep_fallback_normals_for_missing_vertices() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::Y, Vec3::Z];
+    mesh.add_face(vec![0, 1, 2], 1, None);
+    mesh.faces.push(sculta_core::Face::new(vec![0, usize::MAX], 2, 0));
+    mesh.faces.push(sculta_core::Face::new(vec![99], 3, 0));
+    for weighted in [true, false] {
+        mesh.weighted_normals = weighted;
+        for angle in [None, Some(35.0)] {
+            mesh.smooth_angle_deg = angle;
+            let (normals, offsets) = mesh.compute_corner_normals_flat();
+            assert_eq!(offsets, [0, 3, 5, 6]);
+            assert_eq!(&normals[3..], &[Vec3::X, Vec3::X, Vec3::Z]);
+        }
+    }
+}
+
+#[test]
+fn weighted_corner_normals_distinguish_edges_from_polygon_diagonals() {
+    let normals = |second: usize, tag: Option<&str>| {
+        let mut mesh = PolyMesh::new();
+        mesh.verts = vec![
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::X + Vec3::Y,
+            Vec3::Y,
+            Vec3::new(-1.0, 0.0, 0.0005),
+        ];
+        // The slight tilt keeps both faces within the coplanar threshold.
+        mesh.add_face(smallvec::smallvec![0, second, 4], 1, tag);
+        mesh.add_face(smallvec::smallvec![0, 1, 2, 3], 2, None);
+        let (normals, offsets) = mesh.compute_corner_normals_flat();
+        assert_eq!(offsets, [0, 3, 7]);
+        normals
+    };
+
+    // Vertex 1 belongs only to the quad. Its normal should tilt only when
+    // the triangle shares the closing edge and has the same bevel status.
+    let edge = normals(3, None);
+    assert!(edge[4].x > 1e-5);
+    assert_eq!(edge[0], edge[3]);
+    assert_eq!(edge[1], edge[6]);
+    assert_eq!(normals(2, None)[4], Vec3::Z);
+    assert_eq!(normals(3, Some("bevel"))[4], Vec3::Z);
+}
+
+#[test]
+fn coplanar_groups_compare_each_triangle_to_the_original_seed() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::new(-1.0, 0.0, 0.001),
+        Vec3::new(0.0, -1.0, 0.0013),
+    ];
+    // Each successive tilt is below the threshold, but the last face is
+    // outside the first face's tolerance. Interleave a degenerate face.
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 2, 2], 2, None);
+    mesh.add_face(smallvec::smallvec![2, 3, 0], 3, None);
+    mesh.add_face(smallvec::smallvec![3, 4, 0], 4, None);
+    let normals = mesh.compute_corner_normals();
+    // Vertices 1 and 4 each see just their own group.
+    assert!((normals[0][1].x - 0.0005).abs() < 1e-9);
+    assert_eq!(normals[0][1].y, 0.0);
+    assert!(normals[3][1].y > 0.001);
+    assert!(normals[1].iter().all(|n| n.is_finite()));
+}
+
+#[test]
+fn weighted_quad_shares_coordinates_without_changing_normal_or_area() {
+    let mut mesh = PolyMesh::new();
+    let origin = Vec3::new(1e6, -2e6, 3e6);
+    mesh.verts = vec![
+        origin,
+        origin + Vec3::X,
+        origin + Vec3::new(1.5, 2.0, 0.5),
+        origin + Vec3::Y,
+        origin + Vec3::Z,
+    ];
+    mesh.add_face(smallvec::smallvec![0, 1, 2, 3], 1, None);
+    mesh.add_face(smallvec::smallvec![1, 0, 4], 2, None);
+    mesh.smooth_angle_deg = Some(180.0);
+    mesh.weighted_normals = true;
+    // Both angles at the shared origin are right angles, so only area
+    // affects the relative weights of the nonplanar quad and triangle.
+    let expected = (mesh.face_normal(0) * mesh.face_area(0)
+        + mesh.face_normal(1) * mesh.face_area(1))
+        .normalized();
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    assert_eq!(offsets, [0, 4, 7]);
+    for i in [0, 5] {
+        assert!((normals[i] - expected).len() < 1e-12);
+    }
+}
+
+#[test]
+fn degenerate_corner_fallback_keeps_area_weights_in_all_shading_modes() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z * 2.0,
+        Vec3::X * 2.0,
+        Vec3::X * 3.0,
+    ];
+    // The two right angles at the origin face +Z and +Y with areas 0.5 and 2.
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 3, 4], 2, None);
+    mesh.add_face(smallvec::smallvec![0, 4, 5], 3, None); // collinear
+    let area_normal = (Vec3::Z + Vec3::Y * 4.0).normalized();
+    for weighted in [true, false] {
+        mesh.weighted_normals = weighted;
+        for smooth in [None, Some(100.0)] {
+            mesh.smooth_angle_deg = smooth;
+            let (normals, offsets) = mesh.compute_corner_normals_flat();
+            assert_eq!(offsets, [0, 3, 6, 9]);
+            assert!((normals[6] - area_normal).len() < 1e-12);
+            let expected = match smooth {
+                None => Vec3::Z,
+                Some(_) if weighted => area_normal,
+                Some(_) => (Vec3::Y + Vec3::Z).normalized(),
+            };
+            assert!((normals[0] - expected).len() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn corner_weights_stay_aligned_across_degenerate_faces() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::X + Vec3::Y,
+        Vec3::Z,
+        Vec3::X + Vec3::Z,
+        Vec3::X * 0.5,
+        Vec3::Y,
+    ];
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 5, 1], 2, None); // collinear
+    mesh.add_face(smallvec::smallvec![1, 0, 3, 4], 3, None);
+    mesh.add_face(smallvec::smallvec![0, 3, 6], 4, None);
+    mesh.smooth_angle_deg = Some(100.0);
+
+    // The origin sees 45° of +Z, 90° of +Y and 90° of -X.
+    // The quad has twice the area of either triangle.
+    for weighted in [false, true] {
+        mesh.weighted_normals = weighted;
+        let (normals, offsets) = mesh.compute_corner_normals_flat();
+        assert_eq!(offsets, [0, 3, 6, 10, 13]);
+        let y = if weighted { 4.0 } else { 2.0 };
+        let origin = Vec3::new(-2.0, y, 1.0).normalized();
+        for i in [0, 7, 10] {
+            assert!((normals[i] - origin).len() < 1e-12);
+        }
+        let right = Vec3::new(0.0, y, 2.0).normalized();
+        for i in [1, 6] {
+            assert!((normals[i] - right).len() < 1e-12);
+        }
+    }
+
+    mesh.smooth_angle_deg = None;
+    let (flat, _) = mesh.compute_corner_normals_flat();
+    assert_eq!(flat[0], Vec3::Z);
+    assert_eq!(flat[7], Vec3::Y);
+    assert_eq!(flat[10], -Vec3::X);
+    assert!(flat[3..6].iter().all(|n| n.is_finite()));
+}
+
+#[test]
+fn weighted_normals_keep_the_last_bit_of_a_full_fan() {
+    for count in [64, 65] {
+        let mut mesh = PolyMesh::new();
+        mesh.add_vert(Vec3::ZERO);
+        // The triangles share only the center, keeping their area groups
+        // separate. Only the final triangle tilts.
+        for i in 1..=count {
+            let z = if i == count { 0.25 } else { 0.0 };
+            let a = mesh.add_vert(Vec3::X);
+            let b = mesh.add_vert(Vec3::new(0.0, 1.0, z));
+            mesh.add_face(smallvec::smallvec![0, a, b], 1, None);
+        }
+        let (normals, _) = mesh.compute_corner_normals_flat();
+        assert!(normals[0].y < 0.0);
+
+        // A disconnected bevel forces the general mask path without
+        // changing any of the original faces' contributions.
+        let start = mesh.verts.len();
+        mesh.verts.extend([Vec3::X, Vec3::Y, Vec3::Z]);
+        mesh.add_face(smallvec::smallvec![start, start + 1, start + 2], 2, Some("bevel"));
+        let (general, _) = mesh.compute_corner_normals_flat();
+        assert_eq!(normals, general[..normals.len()]);
+    }
+}
+
+#[test]
+fn weighted_normals_apply_primary_face_across_mask_boundaries() {
+    let mut mesh = PolyMesh::new();
+    mesh.add_vert(Vec3::ZERO);
+    for y in -64..=0 {
+        mesh.add_vert(Vec3::new(1.0, f64::from(y), 0.0));
+    }
+    for i in 1..=64 {
+        mesh.add_face(smallvec::smallvec![0, i, i + 1], 1, Some("bevel"));
+    }
+    // The only primary face at the center is the 65th incident triangle.
+    let end = mesh.add_vert(Vec3::new(1.0, 1.0, 0.2));
+    let primary = mesh.add_face(smallvec::smallvec![0, end - 1, end], 2, None);
+    let expected = mesh.face_normal(primary);
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    for &start in &offsets[..mesh.faces.len()] {
+        assert!((normals[start] - expected).len() < 1e-12);
+    }
+    // The outer tip sees only bevel faces.
+    assert_eq!(normals[1], Vec3::Z);
+}
+
+/// The raw little-endian f32 components of one tightly packed accessor.
+fn accessor_f32(json: &serde_json::Value, bin: &[u8], accessor: &serde_json::Value, comps: usize) -> Vec<f32> {
+    let acc = &json["accessors"][accessor.as_u64().expect("accessor index") as usize];
+    assert_eq!(acc["componentType"], 5126, "float accessor");
+    let view = &json["bufferViews"][acc["bufferView"].as_u64().expect("view index") as usize];
+    let start = view["byteOffset"].as_u64().unwrap_or(0) + acc["byteOffset"].as_u64().unwrap_or(0);
+    let len = acc["count"].as_u64().expect("count") as usize * comps * 4;
+    bin[start as usize..start as usize + len]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+#[test]
+fn zero_area_slivers_still_get_unit_normals() {
     let mut mesh = make_box(1.0, 1.0, 1.0, 1);
     mesh.translate(Vec3::new(1000.0, -500.0, 250.0));
-    let v0 = mesh.verts[0];
-    let v1 = mesh.verts[1];
-    let mid = (v0 + v1) * 0.5;
-    let vm = mesh.add_vert(mid);
-    // Collinear micro-sliver triangle (exact zero 3D area)
-    mesh.add_face(smallvec::smallvec![0, vm, 1], 2, Some("sliver"));
+    let middle = mesh.add_vert((mesh.verts[0] + mesh.verts[1]) * 0.5);
+    mesh.add_face(smallvec::smallvec![0, middle, 1], 2, None);
 
     for smooth in [None, Some(38.0)] {
-        let mut m = mesh.clone();
-        m.smooth_angle_deg = smooth;
-        m.weighted_normals = smooth.is_some();
-
-        let cn = m.compute_corner_normals();
-        for face_cn in &cn {
-            for &n in face_cn {
-                assert!(n.is_finite(), "non-finite corner normal");
-                assert!(
-                    (n.len() - 1.0).abs() < 1e-6,
-                    "non-unit corner normal len={}",
-                    n.len()
-                );
-            }
+        mesh.smooth_angle_deg = smooth;
+        mesh.weighted_normals = smooth.is_some();
+        for n in mesh.compute_corner_normals().iter().flatten() {
+            assert!(n.is_finite() && (n.len() - 1.0).abs() <= 1e-6, "{smooth:?}: {n:?}");
         }
-
-        let glb = write_glb_bytes(&m, true).expect("glb export");
+        let glb = write_glb_bytes(&mesh, true).expect("GLB with a sliver");
         let (json, bin) = parse_glb(&glb);
-        let prims = json["meshes"][0]["primitives"].as_array().unwrap();
-        for prim in prims {
-            let nrm_acc_i = prim["attributes"]["NORMAL"].as_u64().unwrap() as usize;
-            let nrm_acc = &json["accessors"][nrm_acc_i];
-            let bv = &json["bufferViews"][nrm_acc["bufferView"].as_u64().unwrap() as usize];
-            let off = bv["byteOffset"].as_u64().unwrap() as usize;
-            let cnt = nrm_acc["count"].as_u64().unwrap() as usize;
-            for i in 0..cnt {
-                let o = off + i * 12;
-                let nx = f32::from_le_bytes(bin[o..o + 4].try_into().unwrap());
-                let ny = f32::from_le_bytes(bin[o + 4..o + 8].try_into().unwrap());
-                let nz = f32::from_le_bytes(bin[o + 8..o + 12].try_into().unwrap());
-                let l2 = (nx as f64).powi(2) + (ny as f64).powi(2) + (nz as f64).powi(2);
-                assert!(
-                    (l2 - 1.0).abs() < 1e-4,
-                    "GLB normal #{i} non-unit: [{nx},{ny},{nz}] len^2={l2}"
-                );
+        for prim in json["meshes"][0]["primitives"].as_array().expect("primitives") {
+            for n in accessor_f32(&json, bin, &prim["attributes"]["NORMAL"], 3).chunks_exact(3) {
+                let len_sq: f32 = n.iter().map(|c| c * c).sum();
+                assert!((len_sq - 1.0).abs() <= 1e-4, "{smooth:?}: exported normal {n:?}");
             }
         }
     }
 }
 
 #[test]
-fn test_glb_unconditional_welding_per_prim_compaction_and_u16_indices() {
-    let mut a = make_cylinder(0.1, 1.0, 16, 1);
-    a.assign_material(
-        Material {
-            name: "orange".into(),
-            color: [0.92, 0.28, 0.08, 1.0],
-            metallic: 0.2,
-            roughness: 0.3,
-            ..Default::default()
-        },
-        None,
-    );
-    let mut b = make_box(0.4, 0.4, 0.1, 2);
-    b.translate(Vec3::new(0.0, 0.0, -0.55));
-    b.assign_material(
-        Material {
-            name: "steel".into(),
-            color: [0.58, 0.62, 0.67, 1.0],
-            metallic: 0.85,
-            roughness: 0.35,
-            ..Default::default()
-        },
-        None,
-    );
+fn glb_welds_repeated_corners_but_preserves_seams() {
+    let vertex_count = |mesh: &PolyMesh| {
+        let bytes = write_glb_bytes(mesh, true).expect("GLB");
+        let (json, _) = parse_glb(&bytes);
+        let pos = &json["meshes"][0]["primitives"][0]["attributes"]["POSITION"];
+        json["accessors"][pos.as_u64().unwrap() as usize]["count"].as_u64().unwrap()
+    };
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 2, None);
+    assert_eq!(vertex_count(&mesh), 3);
+
+    mesh.faces[1].verts.reverse();
+    assert_eq!(vertex_count(&mesh), 6);
+    mesh.faces[1].verts.reverse();
+    for f in &mut mesh.faces {
+        f.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    }
+    mesh.faces[1].uvs[0][0] = 0.25;
+    assert_eq!(vertex_count(&mesh), 4);
+    for f in &mut mesh.faces {
+        f.uvs.clear();
+        f.colors = vec![[1.0; 4]; 3];
+    }
+    mesh.faces[1].colors[1][0] = 0.5;
+    assert_eq!(vertex_count(&mesh), 4);
+}
+
+/// Both primitives of `mesh_i` use their own vertices, 16-bit indices and fewer vertices than indices.
+fn assert_two_welded_u16_primitives(json: &serde_json::Value, mesh_i: usize) {
+    let prims = json["meshes"][mesh_i]["primitives"].as_array().expect("primitives");
+    assert_eq!(prims.len(), 2, "one primitive per material");
+    let accessor = |v: &serde_json::Value| &json["accessors"][v.as_u64().expect("accessor") as usize];
+    for prim in prims {
+        let indices = accessor(&prim["indices"]);
+        assert_eq!(indices["componentType"], 5123, "small primitives use u16 indices");
+        let verts = accessor(&prim["attributes"]["POSITION"])["count"].as_u64().expect("vertices");
+        assert!(verts < indices["count"].as_u64().expect("indices"), "corners are welded");
+    }
+    assert_ne!(prims[0]["attributes"]["POSITION"], prims[1]["attributes"]["POSITION"]);
+}
+
+#[test]
+fn glb_welds_flat_meshes_into_compact_u16_primitives_per_material() {
+    let painted = |mut mesh: PolyMesh, name: &str, color: [f32; 4]| {
+        mesh.assign_material(Material { name: name.into(), color, ..Default::default() }, None);
+        mesh
+    };
+    let mut a = painted(make_cylinder(0.1, 1.0, 16, 1), "steel", [0.6, 0.6, 0.7, 1.0]);
+    a.append_mesh(&painted(make_box(0.4, 0.4, 0.1, 2), "wood", [0.5, 0.3, 0.1, 1.0]));
     // Explicitly test flat raw mesh (smooth_angle_deg = None, no UVs)
     a.smooth_angle_deg = None;
     a.weighted_normals = false;
-    a.append_mesh(&b);
-    assert!(a.smooth_angle_deg.is_none());
+    let glb = write_glb_bytes(&a, true).expect("GLB of two materials");
+    assert_two_welded_u16_primitives(&parse_glb(&glb).0, 0);
 
-    let glb = write_glb_bytes(&a, true).expect("raw glb");
-    let (json, _bin) = parse_glb(&glb);
-    let prims = json["meshes"][0]["primitives"].as_array().unwrap();
-    assert_eq!(prims.len(), 2);
-
-    // Distinct per-primitive vertex attribute accessors (no cross-material sharing)
-    let pos0 = prims[0]["attributes"]["POSITION"].as_u64().unwrap();
-    let pos1 = prims[1]["attributes"]["POSITION"].as_u64().unwrap();
-    assert_ne!(pos0, pos1, "primitives must have compacted independent POSITION buffers");
-
-    // Both primitives use u16 (5123) indices and weld vertices (< 3 * tris)
-    for prim in prims {
-        let idx_acc = &json["accessors"][prim["indices"].as_u64().unwrap() as usize];
-        assert_eq!(idx_acc["componentType"].as_u64().unwrap(), 5123);
-        let pos_cnt = json["accessors"][prim["attributes"]["POSITION"].as_u64().unwrap() as usize]["count"]
-            .as_u64()
-            .unwrap();
-        let idx_cnt = idx_acc["count"].as_u64().unwrap();
-        assert!(pos_cnt < idx_cnt, "raw GLB vertices should be welded ({pos_cnt} vs {idx_cnt})");
-    }
-
-    // Scene GLB export also welds, compacts per-prim, and uses u16 indices
     let arc_a = Arc::new(a);
-    let sglb = write_scene_glb_bytes(&[("prop", &arc_a, [0.0, 0.0, 0.0])], true).expect("scene glb");
-    let (sjson, _) = parse_glb(&sglb);
-    let sprims = sjson["meshes"][0]["primitives"].as_array().unwrap();
-    assert_eq!(sprims.len(), 2);
-    assert_ne!(
-        sprims[0]["attributes"]["POSITION"],
-        sprims[1]["attributes"]["POSITION"]
-    );
-    assert_eq!(
-        sjson["accessors"][sprims[0]["indices"].as_u64().unwrap() as usize]["componentType"],
-        5123
-    );
+    let scene_glb = write_scene_glb_bytes(&[("post", &arc_a, [0.0; 3])], true).expect("scene GLB");
+    assert_two_welded_u16_primitives(&parse_glb(&scene_glb).0, 0);
 
     // Round-trip import succeeds with u16 indices and reconstructs 4-gon quads via `quad_tris`
-    let rt = read_glb_bytes(&glb).expect("round-trip u16 glb");
+    let rt = read_glb_bytes(&glb).expect("re-import");
     assert!(rt.faces.iter().any(|f| f.verts.len() == 4));
     assert_eq!(rt.triangulated().faces.len(), arc_a.triangulated().faces.len());
 }
 
 #[test]
-fn test_uv_unwrap_deterministic_zero_inversions_and_elongated_packing() {
-    // Build an 8m kinked tubular rail with stanchions (representative elongated prop)
-    let pts = vec![
-        Vec3::new(-4.0, 0.0, 0.85),
-        Vec3::new(-1.5, 0.0, 0.85),
-        Vec3::new(1.5, 0.0, 0.35),
-        Vec3::new(4.0, 0.0, 0.35),
-    ];
-    let bar = sculta_core::primitives::make_tube(&pts, 0.045, 16, false, 1).expect("tube");
-    let mut post1 = make_cylinder(0.032, 0.85, 12, 2);
-    post1.translate(Vec3::new(-3.4, 0.0, 0.445));
-    let mut post2 = make_cylinder(0.032, 0.35, 12, 3);
-    post2.translate(Vec3::new(3.4, 0.0, 0.195));
-    let m1 = sculta_core::boolean::boolean_op(&bar, &post1, sculta_core::boolean::BoolOp::Union, None, 4)
-        .expect("union 1");
-    let base = sculta_core::boolean::boolean_op(&m1, &post2, sculta_core::boolean::BoolOp::Union, None, 5)
-        .expect("union 2");
+fn unwrapping_long_tubes_is_repeatable_fold_free_and_fills_the_atlas() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::primitives::make_tube;
 
+    let tube = |path: &[(f64, f64)]| {
+        let path: Vec<Vec3> = path.iter().map(|&(x, z)| Vec3::new(x, 0.0, z)).collect();
+        make_tube(&path, 0.045, 16, false, 1).expect("tube")
+    };
+    let unite = |body: PolyMesh, mut part: PolyMesh, at: Vec3| {
+        part.translate(at);
+        boolean_op(&body, &part, BoolOp::Union, None, 9).expect("union")
+    };
+
+    // A handrail on two posts.
+    let mut base = tube(&[(-4.0, 0.85), (-1.5, 0.85), (1.5, 0.35), (4.0, 0.35)]);
+    base = unite(base, make_cylinder(0.032, 0.85, 12, 2), Vec3::new(-3.4, 0.0, 0.445));
+    base = unite(base, make_cylinder(0.032, 0.35, 12, 3), Vec3::new(3.4, 0.0, 0.195));
     let mut run1 = base.clone();
-    let stats1 = unwrap_lscm(&mut run1, 45.0, 0.01).expect("unwrap run1");
     let mut run2 = base;
-    let stats2 = unwrap_lscm(&mut run2, 45.0, 0.01).expect("unwrap run2");
+    let first = unwrap_lscm(&mut run1, 45.0, 0.01).expect("first unwrap");
+    let second = unwrap_lscm(&mut run2, 45.0, 0.01).expect("second unwrap");
+    assert_eq!(first.charts, second.charts);
+    assert!((first.utilization - second.utilization).abs() <= 1e-12);
+    assert_eq!((first.inverted_tris, second.inverted_tris), (0, 0));
+    assert!(first.utilization >= 0.25, "utilization {:.3}", first.utilization);
+    assert_eq!(write_glb_bytes(&run1, true).expect("GLB"), write_glb_bytes(&run2, true).expect("GLB"));
 
-    assert_eq!(stats1.charts, stats2.charts, "chart count must be deterministic");
-    assert!((stats1.utilization - stats2.utilization).abs() < 1e-12);
-    assert_eq!(stats1.inverted_tris, 0, "expected zero inverted UV tris");
-    // Longest single indivisible quad on the middle ramp is 3.04m while total surface area is ~2.53 m^2,
-    // so the theoretical square-atlas ceiling is 2.53 / 3.04^2 = 27.4%.
-    assert!(
-        stats1.utilization >= 0.25,
-        "expected >=25% atlas utilization (near 27.4% theoretical ceiling), got {:.1}%",
-        stats1.utilization * 100.0
-    );
-    // Byte-identical GLB output across runs
-    let g1 = write_glb_bytes(&run1, true).unwrap();
-    let g2 = write_glb_bytes(&run2, true).unwrap();
-    assert_eq!(g1, g2, "unwrapped GLB must be byte-identical across runs");
-
-    // Multi-segment elongated rail with baseplates reaches >40% utilization
-    let seg_pts = vec![
-        Vec3::new(-4.0, 0.0, 0.85),
-        Vec3::new(-2.5, 0.0, 0.85),
-        Vec3::new(-1.0, 0.0, 0.85),
-        Vec3::new(0.5, 0.0, 0.60),
-        Vec3::new(2.0, 0.0, 0.35),
-        Vec3::new(4.0, 0.0, 0.35),
-    ];
-    let mut seg_rail = sculta_core::primitives::make_tube(&seg_pts, 0.045, 16, false, 10).unwrap();
-    for x in [-3.4, -1.5, 1.5, 3.4] {
-        let mut plate = make_box(0.32, 0.42, 0.03, 11);
-        plate.translate(Vec3::new(x, 0.0, 0.015));
-        seg_rail.append_mesh(&plate);
+    // The same rail with more bends, over four separate foot plates.
+    let mut rail = tube(&[(-4.0, 0.85), (-2.5, 0.85), (-1.0, 0.85), (0.5, 0.60), (2.0, 0.35), (4.0, 0.35)]);
+    for (i, x) in [-3.4, -1.5, 1.5, 3.4].into_iter().enumerate() {
+        rail = unite(rail, make_box(0.32, 0.42, 0.03, 10 + i as u32), Vec3::new(x, 0.0, 0.015));
     }
-    let seg_stats = unwrap_lscm(&mut seg_rail, 45.0, 0.01).expect("unwrap seg_rail");
-    assert_eq!(seg_stats.inverted_tris, 0);
-    assert!(
-        seg_stats.utilization >= 0.45,
-        "expected >=45% utilization on segmented rail + plates, got {:.1}%",
-        seg_stats.utilization * 100.0
-    );
+    let stats = unwrap_lscm(&mut rail, 45.0, 0.01).expect("unwrap rail with plates");
+    assert_eq!(stats.inverted_tris, 0);
+    assert!(stats.utilization >= 0.45, "utilization {:.3}", stats.utilization);
 }
 
 #[test]
-fn test_renderer_per_view_tight_framing_on_elongated_prop() {
-    // 20:1 aspect ratio beam (8.0m X, 0.4m Y, 0.4m Z)
+fn every_view_frames_an_elongated_beam() {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     let beam = make_box(8.0, 0.4, 0.4, 1);
-    let png = render_quad_png_bytes(&beam, 256).expect("quad png");
-    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert!(render_quad_png_bytes(&beam, 256).expect("quad call").starts_with(PNG_SIGNATURE));
 
     let mut rendered: Vec<Vec<u8>> = Vec::new();
     for view in ["quad", "front", "back", "right", "left", "top", "iso"] {
-        let bytes = render_view_png_bytes(&beam, 256, view).expect(view);
-        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let bytes = render_view_png_bytes(&beam, 256, view).expect("named view");
+        assert!(bytes.starts_with(PNG_SIGNATURE), "view '{view}'");
         assert!(bytes.len() > 1500, "view '{view}' PNG too small ({} bytes)", bytes.len());
         rendered.push(bytes);
     }
     assert_ne!(rendered[1], rendered[3], "front and right views of 20:1 beam must differ");
     assert_ne!(rendered[1], rendered[6], "front and iso views of 20:1 beam must differ");
-    let svg = render_blueprint_svg_string(&beam, "beam").expect("svg");
-    assert!(svg.contains("8.000 m"));
-    assert!(svg.contains("0.400 m"));
+
+    let svg = render_blueprint_svg_string(&beam, "beam").expect("blueprint");
+    for label in ["8.000 m", "0.400 m"] {
+        assert!(svg.contains(label), "blueprint lacks the {label} dimension");
+    }
 }
 
 #[test]
-fn test_sweep_and_prune_many_disjoint_shells_fast_and_accurate() {
-    // 10 x 10 x 10 = 1,000 disjoint shells verified via sweep-and-prune broadphase.
-    let mut grid = PolyMesh::new();
-    let unit = make_box(0.5, 0.5, 0.5, 1);
-    for ix in 0..10 {
-        for iy in 0..10 {
-            for iz in 0..10 {
-                let mut c = unit.clone();
-                c.translate(Vec3::new(ix as f64 * 1.0, iy as f64 * 1.0, iz as f64 * 1.0));
-                grid.append_mesh(&c);
-            }
+fn a_thousand_disjoint_shells_are_checked_quickly_and_exactly() {
+    let cube_at = |size: f64, x: f64, y: f64, z: f64| {
+        let mut cube = make_box(size, size, size, 1);
+        cube.translate(Vec3::new(x, y, z));
+        cube
+    };
+    // 25 x 8 x 5 cubes of size 0.4 with gaps of 0.3.
+    let mut crowd = PolyMesh::new();
+    for (x, y, z) in (0..25).flat_map(|x| (0..8).flat_map(move |y| (0..5).map(move |z| (x, y, z)))) {
+        crowd.append_mesh(&cube_at(0.4, 0.7 * f64::from(x), 0.7 * f64::from(y), 0.7 * f64::from(z)));
+    }
+    let clock = Instant::now();
+    let overlap = has_overlapping_components(&crowd);
+    let spent = clock.elapsed().as_millis();
+    assert!(!overlap, "no two of the 1000 cubes meet");
+    let allowed = if cfg!(debug_assertions) { 2000 } else { 250 };
+    assert!(spent < allowed, "{spent} ms for 1000 shells, {allowed} ms allowed");
+
+    // The same answer turns around when one more cube reaches 0.05 into the cube at (8.4, 2.8, 1.4).
+    crowd.append_mesh(&cube_at(0.2, 8.65, 2.85, 1.45));
+    assert!(has_overlapping_components(&crowd), "one pair of 1001 overlaps");
+
+    // An inward shell well inside another one bounds a void and is no overlap.
+    let mut void = cube_at(0.8, 0.3, -0.2, 0.1);
+    void.flip_winding();
+    let mut casting = cube_at(3.0, 0.0, 0.0, 0.0);
+    casting.append_mesh(&void);
+    assert!(!has_overlapping_components(&casting), "the void lies inside the casting");
+}
+
+/// Number of different (position, normal) pairs among the triangle corners of `mesh`, rounded as
+/// finely as the GLB writer does: micrometres for positions, 1e-4 for normals.
+fn distinct_smooth_corners(mesh: &PolyMesh) -> usize {
+    let rounded = |v: Vec3, steps: f64| {
+        [v.x, v.y, v.z].map(|c| (f64::from(c as f32) * steps).round() as i64)
+    };
+    let normals = mesh.compute_corner_normals();
+    let mut corners = std::collections::HashSet::new();
+    for (face, normals) in mesh.faces.iter().zip(&normals) {
+        for (&vert, normal) in face.verts.iter().zip(normals) {
+            assert!((normal.len_sq() - 1.0).abs() < 1e-9, "unit normal, got {normal:?}");
+            corners.insert((rounded(mesh.verts[vert], 1e6), rounded(*normal, 1e4)));
         }
     }
-    let t0 = Instant::now();
-    let ov = has_overlapping_components(&grid);
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(!ov, "disjoint 1,000-shell grid must not report overlap");
-    let max_ms = if cfg!(debug_assertions) { 2000.0 } else { 250.0 };
-    assert!(
-        elapsed_ms < max_ms,
-        "1,000-shell overlap check took too long: {elapsed_ms:.2} ms (limit {max_ms:.0} ms)"
-    );
+    corners.len()
+}
 
-    // Inject one overlapping shell into the grid -> must return true
-    let mut collider = make_box(0.6, 0.6, 0.6, 2);
-    collider.translate(Vec3::new(4.2, 4.2, 4.2));
-    grid.append_mesh(&collider);
-    assert!(
-        has_overlapping_components(&grid),
-        "injected overlapping shell must be detected"
-    );
+/// Attributes of the first primitive of mesh `index`.
+fn primitive_attributes(json: &serde_json::Value, index: usize) -> &serde_json::Value {
+    &json["meshes"][index]["primitives"][0]["attributes"]
+}
 
-    // Valid negative-volume inner cavity inside an outer shell -> must return false
-    let mut hollow = make_box(2.0, 2.0, 2.0, 3);
-    let mut cavity = make_box(1.0, 1.0, 1.0, 4);
-    cavity.flip_winding();
-    hollow.append_mesh(&cavity);
-    assert!(
-        !has_overlapping_components(&hollow),
-        "valid negative-volume inner cavity must not trigger overlap"
-    );
+/// Number of entries in the accessor of attribute `name`, or `None` without that attribute.
+fn attribute_count(json: &serde_json::Value, mesh: usize, name: &str) -> Option<usize> {
+    let accessor = primitive_attributes(json, mesh).get(name)?.as_u64().expect("accessor index");
+    Some(json["accessors"][accessor as usize]["count"].as_u64().expect("count") as usize)
 }
 
 #[test]
 fn test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_splits() {
     use sculta_core::primitives::{make_sphere, make_thread};
-    use std::collections::HashSet;
 
-    fn count_unique_pos_normal_pairs(mesh: &PolyMesh) -> usize {
-        let cn = mesh.compute_corner_normals();
-        let mut uniq: HashSet<([i64; 3], [i64; 3])> = HashSet::new();
-        for (fi, f) in mesh.faces.iter().enumerate() {
-            let raw_n = mesh.face_normal(fi);
-            for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-                let va = mesh.verts[f.verts[ca]];
-                let vb = mesh.verts[f.verts[cb]];
-                let vc = mesh.verts[f.verts[cc]];
-                let tri_n = (vb - va).cross(vc - va).normalized();
-                let fb = if tri_n.len_sq() > 1e-18 { tri_n } else { raw_n };
-                for ci in [ca, cb, cc] {
-                    let v = mesh.verts[f.verts[ci]];
-                    let p = [v.x as f32, v.z as f32, (-v.y) as f32];
-                    let raw = cn[fi][ci];
-                    let n_raw = [raw.x as f32, raw.z as f32, (-raw.y) as f32];
-                    let n = if n_raw.iter().all(|x| x.is_finite()) {
-                        let l = ((n_raw[0] as f64).powi(2)
-                            + (n_raw[1] as f64).powi(2)
-                            + (n_raw[2] as f64).powi(2))
-                        .sqrt();
-                        if l > 1e-6 {
-                            [(n_raw[0] as f64 / l) as f32, (n_raw[1] as f64 / l) as f32, (n_raw[2] as f64 / l) as f32]
-                        } else {
-                            [fb.x as f32, fb.z as f32, (-fb.y) as f32]
-                        }
-                    } else {
-                        [fb.x as f32, fb.z as f32, (-fb.y) as f32]
-                    };
-                    uniq.insert((
-                        [
-                            (p[0] as f64 * 1e6).round() as i64,
-                            (p[1] as f64 * 1e6).round() as i64,
-                            (p[2] as f64 * 1e6).round() as i64,
-                        ],
-                        [
-                            (n[0] as f64 * 1e4).round() as i64,
-                            (n[1] as f64 * 1e4).round() as i64,
-                            (n[2] as f64 * 1e4).round() as i64,
-                        ],
-                    ));
-                }
-            }
-        }
-        uniq.len()
+    // The normals of both shapes turn through every octant, so a weld that depended on the
+    // dominant axis of a normal would split some of their vertices.
+    let mut ball = make_sphere(1.75, 40, 22, 1);
+    ball.smooth_angle_deg = Some(75.0);
+    let mut screw = make_thread(0.3, 0.42, 0.2, 4.0, 28, 2).expect("thread");
+    screw.smooth_angle_deg = Some(180.0);
+    for mesh in [&mut ball, &mut screw] {
+        mesh.weighted_normals = true;
+        let glb = write_glb_bytes(mesh, true).expect("smooth GLB");
+        let (json, _) = parse_glb(&glb);
+        assert_eq!(attribute_count(&json, 0, "TEXCOORD_0"), None, "no face has UVs");
+        let written = attribute_count(&json, 0, "POSITION").expect("positions");
+        assert_eq!(attribute_count(&json, 0, "NORMAL"), Some(written));
+        assert_eq!(written, distinct_smooth_corners(mesh), "one vertex per position and normal");
+
+        // Triangles and quads come back whole, larger faces as triangles.
+        let back = read_glb_bytes(&glb).expect("import smooth GLB");
+        let pieces = |sides: usize| if sides > 4 { sides - 2 } else { 1 };
+        let faces: usize = mesh.faces.iter().map(|f| pieces(f.verts.len())).sum();
+        assert_eq!(back.faces.len(), faces);
+        assert_eq!(back.triangulated().faces.len(), mesh.triangulated().faces.len());
     }
 
-    // 1. Smooth sphere & smooth thread (crosses 45° normal octant boundaries repeatedly)
-    let mut sphere = make_sphere(1.0, 32, 16, 1);
-    sphere.smooth_angle_deg = Some(60.0);
-    sphere.weighted_normals = true;
+    // In a scene each mesh decides for itself.
+    let mut crate_box = make_box(1.2, 0.8, 0.6, 3);
+    unwrap_lscm(&mut crate_box, 45.0, 0.01).expect("unwrap");
+    let (crate_box, ball) = (Arc::new(crate_box), Arc::new(ball));
+    let placed = [("crate", &crate_box, [0.0, 4.0, 0.0]), ("ball", &ball, [0.0; 3])];
+    let scene = write_scene_glb_bytes(&placed, true).expect("scene GLB");
+    let (json, _) = parse_glb(&scene);
+    assert!(attribute_count(&json, 0, "TEXCOORD_0").is_some(), "the crate keeps its UVs");
+    assert_eq!(attribute_count(&json, 1, "TEXCOORD_0"), None, "the ball has none");
 
-    let mut thread = make_thread(0.12, 0.25, 0.15, 6.0, 32, 2).unwrap();
-    thread.smooth_angle_deg = Some(180.0);
-    thread.weighted_normals = true;
-
-    for (label, mesh) in [("sphere", &sphere), ("thread", &thread)] {
-        let expected_verts = count_unique_pos_normal_pairs(mesh);
-        let glb = write_glb_bytes(mesh, true).expect("glb export");
-        let (json, _bin) = parse_glb(&glb);
-        let prim = &json["meshes"][0]["primitives"][0];
-        let attrs = prim["attributes"].as_object().unwrap();
-        assert!(attrs.get("TEXCOORD_0").is_none(), "{label}: untextured GLB must omit TEXCOORD_0");
-        assert!(attrs.contains_key("POSITION") && attrs.contains_key("NORMAL"));
-        let pos_cnt = json["accessors"][attrs["POSITION"].as_u64().unwrap() as usize]["count"]
-            .as_u64()
-            .unwrap() as usize;
-        assert_eq!(
-            pos_cnt, expected_verts,
-            "{label}: UV-less GLB should weld strictly on (POSITION, NORMAL) ({pos_cnt} != {expected_verts})"
-        );
-        let rt = read_glb_bytes(&glb).expect("round-trip untextured glb");
-        let expected_glb_faces: usize = mesh
-            .faces
-            .iter()
-            .map(|f| if f.verts.len() <= 4 { 1 } else { f.verts.len() - 2 })
-            .sum();
-        assert_eq!(rt.faces.len(), expected_glb_faces);
-        assert_eq!(rt.triangulated().faces.len(), mesh.triangulated().faces.len());
-    }
-
-    // 2. Scene GLB export also omits TEXCOORD_0 when untextured and preserves it when unwrapped
-    let arc_sphere = Arc::new(sphere);
-    let mut unwrapped_box = make_box(1.0, 1.0, 1.0, 3);
-    unwrap_lscm(&mut unwrapped_box, 45.0, 0.01).expect("unwrap box");
-    let arc_box = Arc::new(unwrapped_box);
-
-    let sglb = write_scene_glb_bytes(
-        &[("smooth_sphere", &arc_sphere, [0.0, 0.0, 0.0]), ("uv_box", &arc_box, [3.0, 0.0, 0.0])],
-        true,
-    )
-    .expect("scene glb");
-    let (sjson, _) = parse_glb(&sglb);
-    let sphere_prim = &sjson["meshes"][0]["primitives"][0]["attributes"];
-    let box_prim = &sjson["meshes"][1]["primitives"][0]["attributes"];
-    assert!(sphere_prim.get("TEXCOORD_0").is_none(), "untextured scene mesh must omit TEXCOORD_0");
-    assert!(box_prim.get("TEXCOORD_0").is_some(), "unwrapped scene mesh must keep TEXCOORD_0");
-
-    // 3. Mixed partial-UV primitive group still emits a valid TEXCOORD_0 accessor matching POSITION count
-    let mut mixed = make_box(1.0, 1.0, 1.0, 4);
-    mixed.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    let mglb = write_glb_bytes(&mixed, true).expect("mixed uv glb");
-    let (mjson, _) = parse_glb(&mglb);
-    let mattrs = &mjson["meshes"][0]["primitives"][0]["attributes"];
-    let mpos = mjson["accessors"][mattrs["POSITION"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
-    let muv = mjson["accessors"][mattrs["TEXCOORD_0"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
-    assert_eq!(mpos, muv, "mixed-UV primitive TEXCOORD_0 count must match POSITION count");
+    // UVs on one face only: the whole primitive gets an entry per vertex.
+    let mut partly = make_box(0.5, 1.5, 1.0, 4);
+    partly.faces[3].uvs = vec![[0.2, 0.1], [0.9, 0.1], [0.9, 0.7], [0.2, 0.7]];
+    let glb = write_glb_bytes(&partly, true).expect("partly unwrapped GLB");
+    let (json, _) = parse_glb(&glb);
+    let uvs = attribute_count(&json, 0, "TEXCOORD_0").expect("UVs of the one face");
+    assert_eq!(Some(uvs), attribute_count(&json, 0, "POSITION"));
 }
 
 /// Every (POSITION, TEXCOORD_0) pair of the first primitive, rounded so welding order does not matter.
@@ -498,95 +690,118 @@ fn test_glb_import_keeps_texcoord0_through_a_round_trip() {
     assert!(no_view.faces.iter().all(|f| f.uvs.is_empty()), "no bufferView: no UVs, no error");
 }
 
-/// A 2x2 RGB PNG (red and blue columns).
-const TINY_PNG: [u8; 73] = [
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A, 0x73, 0x00, 0x00, 0x00, 0x10, 0x49,
-    0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0x00, 0x04, 0xFF, 0x19, 0x20, 0x14, 0x00, 0x1B, 0xF2, 0x03, 0xFD,
-    0xD6, 0x96, 0xF2, 0x2B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+/// A 2 x 2 RGB PNG: red, green, blue and yellow.
+const TINY_PNG: [u8; 79] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a,
+    0x73, 0x00, 0x00, 0x00, 0x16, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xb8, 0xa3, 0xa1, 0xa1,
+    0x71, 0xc2, 0x86, 0x41, 0xce, 0xe6, 0xd2, 0x87, 0x3b, 0x46, 0x00, 0x23, 0x2c, 0x05, 0x83, 0x89,
+    0x2c, 0x74, 0xf2, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
+/// Only the signature of a JPEG matters here: nothing decodes it.
+const JPEG_STUB: [u8; 10] = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
 
-/// The bytes of every image in a GLB, in `images` order.
-fn glb_image_bytes(glb: &[u8]) -> Vec<Vec<u8>> {
-    let (json, bin) = parse_glb(glb);
-    json["images"]
-        .as_array()
-        .map(|imgs| {
-            imgs.iter()
-                .map(|img| {
-                    let bv = &json["bufferViews"][img["bufferView"].as_u64().expect("image bufferView") as usize];
-                    let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
-                    bin[off..off + bv["byteLength"].as_u64().expect("byteLength") as usize].to_vec()
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// An unwrapped block whose only material, "label", has a base-colour and an emissive image.
+fn textured_box() -> PolyMesh {
+    let image = |name: &str, mime, bytes: &[u8], sampler| {
+        Some(Texture { name: name.to_owned(), mime, data: Arc::from(bytes), sampler })
+    };
+    let mut block = make_box(1.5, 1.0, 0.5, 1);
+    unwrap_lscm(&mut block, 45.0, 0.01).expect("a block can be unwrapped");
+    block.faces.iter_mut().for_each(|face| face.mat_id = 0);
+    let mut label = Material { name: "label".to_owned(), ..Material::default() };
+    label.color = [1.0; 4];
+    label.emissive = [1.0; 3];
+    // Nearest-pixel filters and clamped edges for one image, nothing stated for the other.
+    label.base_color_tex = image("albedo", "image/png", &TINY_PNG, [9728, 9728, 33071, 33071]);
+    label.emissive_tex = image("", "image/jpeg", &JPEG_STUB, [0; 4]);
+    block.materials = vec![label];
+    block
 }
 
-/// An unwrapped box whose one material carries a PNG base-colour image (clamped, nearest) and a
-/// JPEG emissive image (bytes are never decoded, so a JPEG header is enough).
-fn textured_box() -> PolyMesh {
-    let mut m = make_box(1.0, 1.0, 1.0, 1);
-    unwrap_lscm(&mut m, 45.0, 0.01).expect("unwrap box");
-    m.materials = vec![Material {
-        name: "label".into(),
-        color: [1.0; 4],
-        emissive: [1.0; 3],
-        base_color_tex: Some(Texture {
-            name: "albedo".into(),
-            mime: "image/png",
-            data: Arc::from(&TINY_PNG[..]),
-            sampler: [9728, 9728, 33071, 33071],
-        }),
-        emissive_tex: Some(Texture {
-            name: String::new(),
-            mime: "image/jpeg",
-            data: Arc::from(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9][..]),
-            sampler: [0; 4],
-        }),
-        ..Default::default()
-    }];
-    for f in &mut m.faces {
-        f.mat_id = 0;
+/// An image of a GLB: its MIME type and the encoded bytes.
+type StoredImage = (String, Vec<u8>);
+
+/// Every image in a GLB, in document order.
+fn images_in(glb: &[u8]) -> Vec<StoredImage> {
+    let (doc, bin) = parse_glb(glb);
+    let number = |object: &serde_json::Value, key: &str| object[key].as_u64().map(|n| n as usize);
+    let mut found = Vec::new();
+    for image in doc["images"].as_array().into_iter().flatten() {
+        let view = &doc["bufferViews"][number(image, "bufferView").expect("an embedded image")];
+        let from = number(view, "byteOffset").unwrap_or_default();
+        let (_, rest) = bin.split_at(from);
+        let mime = image["mimeType"].as_str().expect("an embedded image has a type");
+        found.push((mime.to_owned(), rest[..number(view, "byteLength").expect("a length")].to_vec()));
     }
-    m
+    found
+}
+
+/// The two images of [`textured_box`] as a file stores them.
+fn label_images() -> [StoredImage; 2] {
+    [("image/png".to_owned(), TINY_PNG.to_vec()), ("image/jpeg".to_owned(), JPEG_STUB.to_vec())]
+}
+
+fn label_material(mesh: &PolyMesh) -> &Material {
+    mesh.materials.iter().find(|m| m.name == "label").expect("label material")
 }
 
 #[test]
-fn test_glb_round_trip_keeps_base_colour_and_emissive_images() {
-    // glTF 2.0 "Images": PNG or JPEG bytes, which a round trip can copy without decoding them.
-    let glb = write_glb_bytes(&textured_box(), true).expect("export textured box");
-    let (json, _) = parse_glb(&glb);
-    assert_eq!(json["images"].as_array().map(Vec::len), Some(2), "both images written: {}", json["images"]);
-    assert_eq!(json["images"][0]["mimeType"], "image/png");
-    assert_eq!(json["images"][0]["name"], "albedo");
-    assert_eq!(json["images"][1]["mimeType"], "image/jpeg");
-    assert_eq!(json["samplers"][0], serde_json::json!({"magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071}));
-    assert_eq!(json["samplers"].as_array().map(Vec::len), Some(1), "an unset sampler stays unset (glTF defaults)");
-    let mat = &json["materials"][0];
-    let base = mat["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64().expect("baseColorTexture") as usize;
-    let emis = mat["emissiveTexture"]["index"].as_u64().expect("emissiveTexture") as usize;
-    assert_eq!(json["textures"][base], serde_json::json!({"source": 0, "sampler": 0}));
-    assert_eq!(json["textures"][emis], serde_json::json!({"source": 1}));
-    assert!(json["meshes"][0]["primitives"][0]["attributes"].get("TEXCOORD_0").is_some());
+fn a_glb_leads_from_each_material_slot_to_its_image_and_sampler() {
+    let block = textured_box();
+    let glb = write_glb_bytes(&block, true).expect("export textured box");
+    assert_eq!(images_in(&glb), label_images());
+    let (doc, _) = parse_glb(&glb);
+    let at = |path: String| doc.pointer(&path).unwrap_or_else(|| panic!("no {path} in {doc}"));
+    at("/meshes/0/primitives/0/attributes/TEXCOORD_0".into());
 
-    let imported = read_glb_bytes(&glb).expect("import textured box");
-    let m = imported.materials.iter().find(|m| m.name == "label").expect("label material");
-    let t = m.base_color_tex.as_ref().expect("base-colour image kept");
-    assert_eq!((t.mime, &*t.data, t.sampler, t.name.as_str()), ("image/png", &TINY_PNG[..], [9728, 9728, 33071, 33071], "albedo"));
-    assert_eq!(m.emissive_tex.as_ref().map(|t| t.mime), Some("image/jpeg"));
+    let label = label_material(&block);
+    for (slot, source) in [
+        ("pbrMetallicRoughness/baseColorTexture", &label.base_color_tex),
+        ("emissiveTexture", &label.emissive_tex),
+    ] {
+        let source = source.as_ref().expect("the block has both images");
+        let texture = at(format!("/textures/{}", at(format!("/materials/0/{slot}/index"))));
+        let image = at(format!("/images/{}", texture["source"]));
+        assert_eq!(image["mimeType"], source.mime, "{slot}");
+        assert_eq!(image["name"].as_str().unwrap_or_default(), source.name, "{slot}");
+        // Four zeros mean that nothing was stated, and then the file states nothing either.
+        let sampler = texture.get("sampler").map(|index| at(format!("/samplers/{index}")));
+        let stated = ["magFilter", "minFilter", "wrapS", "wrapT"].map(|key| {
+            sampler.map_or(0, |sampler| sampler[key].as_u64().unwrap_or_else(|| panic!("{slot}: no {key}")))
+        });
+        assert_eq!(stated, source.sampler.map(u64::from), "{slot}");
+    }
+    assert_eq!(doc["samplers"].as_array().map(Vec::len), Some(1), "only one image states how it is sampled");
+}
 
-    let again = write_glb_bytes(&imported, true).expect("re-export");
-    assert_eq!(glb_image_bytes(&again), glb_image_bytes(&glb), "image bytes survive unchanged");
-    let (json2, _) = parse_glb(&again);
-    assert_eq!(json2["samplers"], json["samplers"]);
+#[test]
+fn imported_images_equal_the_originals_and_scenes_share_them() {
+    let slots = |mesh: &PolyMesh| {
+        let label = label_material(mesh);
+        [&label.base_color_tex, &label.emissive_tex].map(|image| image.clone().expect("both images"))
+    };
+    let original = textured_box();
+    let mut current = original.clone();
+    let mut files = Vec::new();
+    // What the second trip writes was read by the first.
+    for trip in 1..=2 {
+        let glb = write_glb_bytes(&current, true).expect("export");
+        assert_eq!(images_in(&glb), label_images(), "trip {trip}");
+        current = read_glb_bytes(&glb).expect("import");
+        assert_eq!(slots(&current), slots(&original), "trip {trip}");
+        files.push(parse_glb(&glb).0["samplers"].clone());
+    }
+    assert_eq!(files[0], files[1], "the samplers changed on the way");
 
-    // One image shared by two parts of a scene is written once.
-    let part = Arc::new(imported);
-    let scene = write_scene_glb_bytes(&[("a", &part, [0.0; 3]), ("b", &part, [3.0, 0.0, 0.0])], true).expect("scene");
-    let (sj, _) = parse_glb(&scene);
-    assert_eq!(glb_image_bytes(&scene), glb_image_bytes(&glb), "scene keeps each image once");
-    assert!(sj["materials"].as_array().expect("materials").iter().any(|m| m["pbrMetallicRoughness"].get("baseColorTexture").is_some()));
+    let part = Arc::new(current);
+    let copies = ["near", "middle", "far"].map(|name| (name, &part, [0.0, 2.0 * name.len() as f64, 0.0]));
+    let scene = write_scene_glb_bytes(&copies, true).expect("scene of three copies");
+    assert_eq!(images_in(&scene), label_images(), "each image is written once");
+    let (doc, _) = parse_glb(&scene);
+    let materials = doc["materials"].as_array().expect("materials");
+    let textured = materials.iter().filter(|m| m.pointer("/pbrMetallicRoughness/baseColorTexture").is_some());
+    assert!(textured.count() > 0, "no material uses the image");
 }
 
 #[test]
@@ -611,44 +826,41 @@ fn scene_preserves_distinct_texture_samplers() {
 }
 
 #[test]
-fn test_glb_images_only_written_where_they_can_be_sampled() {
-    // Faces without UVs: the primitive has no TEXCOORD_0, so its material must not reference an
-    // image (the Khronos validator rejects that) and no image is written at all.
-    let mut no_uv = textured_box();
-    for f in &mut no_uv.faces {
-        f.uvs.clear();
+fn images_need_uvs_on_export_and_a_usable_format_and_uv_set_on_import() {
+    let mut bare = textured_box();
+    for face in &mut bare.faces {
+        face.uvs.clear();
     }
-    for glb in [
-        write_glb_bytes(&no_uv, true).expect("export"),
-        write_scene_glb_bytes(&[("p", &Arc::new(no_uv.clone()), [0.0; 3])], true).expect("scene"),
-    ] {
-        let (json, _) = parse_glb(&glb);
-        assert!(json["meshes"][0]["primitives"][0]["attributes"].get("TEXCOORD_0").is_none());
-        assert!(json.get("images").is_none() && json.get("textures").is_none(), "{json}");
-        assert!(json["materials"][0]["pbrMetallicRoughness"].get("baseColorTexture").is_none());
-        assert!(json["materials"][0].get("emissiveTexture").is_none());
+    let single = write_glb_bytes(&bare, true).expect("single");
+    let scene = write_scene_glb_bytes(&[("bare", &Arc::new(bare), [0.0; 3])], true).expect("scene");
+    for glb in [&single, &scene] {
+        let (json, _) = parse_glb(glb);
+        assert!(json.get("images").is_none() && json.get("textures").is_none());
+        let text = json.to_string();
+        for word in ["TEXCOORD_0", "baseColorTexture", "emissiveTexture"] {
+            assert!(!text.contains(word), "{word} without UVs");
+        }
     }
 
-    // On import, an image sampled through TEXCOORD_1, or one that is neither PNG nor JPEG, is dropped.
-    let glb = write_glb_bytes(&textured_box(), true).expect("export");
+    // The base image now samples TEXCOORD_1, and the "JPEG" is really a RIFF file.
+    let glb = write_glb_bytes(&textured_box(), true).expect("textured");
     let (mut json, bin) = parse_glb(&glb);
-    json["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"] = serde_json::json!(1);
+    json["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"] = 1.into();
     let mut bin = bin.to_vec();
-    let jpeg_bv = &json["bufferViews"][json["images"][1]["bufferView"].as_u64().expect("bv") as usize];
-    let jpeg_off = jpeg_bv["byteOffset"].as_u64().expect("offset") as usize;
-    bin[jpeg_off..jpeg_off + 4].copy_from_slice(b"RIFF");
-    let m = read_glb_bytes(&assemble_glb(&json, &bin)).expect("import");
-    let mat = m.materials.iter().find(|m| m.name == "label").expect("label material");
-    assert!(mat.base_color_tex.is_none(), "TEXCOORD_1 image dropped");
-    assert!(mat.emissive_tex.is_none(), "unknown image format dropped");
-    assert!(mat.color.iter().all(|c| (c - 1.0).abs() < 1e-4), "the material itself is kept");
+    let jpeg_view = json["images"][1]["bufferView"].as_u64().expect("view") as usize;
+    let jpeg_at = json["bufferViews"][jpeg_view]["byteOffset"].as_u64().expect("offset") as usize;
+    bin[jpeg_at..jpeg_at + 4].copy_from_slice(b"RIFF");
+    let mesh = read_glb_bytes(&assemble_glb(&json, &bin)).expect("unusable images are not an error");
+    let label = label_material(&mesh);
+    assert!(label.base_color_tex.is_none() && label.emissive_tex.is_none());
+    assert!(label.color.iter().all(|c| (c - 1.0).abs() < 1e-4), "{:?}", label.color);
 }
 
 #[test]
 fn test_glb_import_applies_khr_texture_transform_to_texcoord0() {
     // gltfpack writes TEXCOORD_0 as unorm16 and scales it back with KHR_texture_transform on each
     // textureInfo. Faces hold plain UVs, so the import applies offset * rotation * scale to them.
-    let glb = write_glb_bytes(&textured_box(), true).expect("export");
+    let glb = write_glb_bytes(&textured_box(), true).expect("export textured box");
     let (json, bin) = parse_glb(&glb);
     let plain = read_glb_bytes(&glb).expect("import");
     let import = |base: serde_json::Value, emissive: serde_json::Value| {
@@ -698,37 +910,48 @@ fn test_glb_import_applies_khr_texture_transform_to_texcoord0() {
 }
 
 #[test]
-fn test_glb_import_copies_no_more_image_bytes_than_the_file_holds() {
-    // Many images may point at the same bytes; each is copied, so the copies are capped at the
-    // size of the binary chunk instead of growing with the number of images.
-    let glb = write_glb_bytes(&textured_box(), true).expect("export");
-    let (mut json, bin) = parse_glb(&glb);
-    let png_view = json["images"][0]["bufferView"].clone();
-    let prim = json["meshes"][0]["primitives"][0].clone();
-    let n = 100;
-    for k in 0..n {
-        json["images"].as_array_mut().expect("images").push(serde_json::json!({ "bufferView": png_view, "mimeType": "image/png" }));
-        let img = json["images"].as_array().expect("images").len() - 1;
-        json["textures"].as_array_mut().expect("textures").push(serde_json::json!({ "source": img }));
-        let tex = json["textures"].as_array().expect("textures").len() - 1;
-        json["materials"].as_array_mut().expect("materials").push(serde_json::json!({
-            "name": format!("m{k}"), "pbrMetallicRoughness": { "baseColorTexture": { "index": tex } }
-        }));
-        let mut p = prim.clone();
-        p["material"] = serde_json::json!(json["materials"].as_array().expect("materials").len() - 1);
-        json["meshes"][0]["primitives"].as_array_mut().expect("primitives").push(p);
+fn aliased_images_cannot_make_the_import_copy_more_than_the_file_holds() {
+    use serde_json::{json, Value};
+    let glb = write_glb_bytes(&textured_box(), true).expect("textured");
+    let (original, bin) = parse_glb(&glb);
+    let push_all = |doc: &mut Value, list: &str, items: Vec<Value>| {
+        let list = doc.pointer_mut(list).and_then(Value::as_array_mut).expect("a list");
+        let first = list.len();
+        list.extend(items);
+        first
+    };
+    // From a few extra images, which fit, to many more than the file has room for.
+    for aliases in [1, 4, 100, 400] {
+        let mut doc = original.clone();
+        // Every new image names the bytes of the first one, and has a triangle list that shows it.
+        let image = json!({ "mimeType": "image/png", "bufferView": original["images"][0]["bufferView"] });
+        let images = push_all(&mut doc, "/images", vec![image; aliases]);
+        let textures = (0..aliases).map(|i| json!({ "source": images + i })).collect();
+        let textures = push_all(&mut doc, "/textures", textures);
+        let look = |i| json!({ "name": format!("look {i}"), "pbrMetallicRoughness": { "baseColorTexture": { "index": textures + i } } });
+        let materials = push_all(&mut doc, "/materials", (0..aliases).map(look).collect());
+        let show = |i| {
+            let mut primitive = original["meshes"][0]["primitives"][0].clone();
+            primitive["material"] = json!(materials + i);
+            primitive
+        };
+        push_all(&mut doc, "/meshes/0/primitives", (0..aliases).map(show).collect());
+
+        let mesh = read_glb_bytes(&assemble_glb(&doc, bin)).expect("import");
+        let copies: Vec<usize> = mesh
+            .materials
+            .iter()
+            .flat_map(|m| [&m.base_color_tex, &m.emissive_tex])
+            .flatten()
+            .map(|image| image.data.len())
+            .collect();
+        let copied: usize = copies.iter().sum();
+        assert!(copied <= bin.len(), "{aliases} aliases: {copied} bytes from a file of {}", bin.len());
+        // Images are only left out once there is no room for another one.
+        let all = aliases + 2;
+        assert!(copies.len() == all || copied + TINY_PNG.len() > bin.len(), "{aliases} aliases: {} images", copies.len());
+        assert_eq!(copies.len() == all, all * TINY_PNG.len() < bin.len(), "{aliases} aliases");
     }
-    let m = read_glb_bytes(&assemble_glb(&json, bin)).expect("import");
-    let kept: usize = m
-        .materials
-        .iter()
-        .flat_map(|m| [&m.base_color_tex, &m.emissive_tex])
-        .flatten()
-        .map(|t| t.data.len())
-        .sum();
-    assert!(n * TINY_PNG.len() > bin.len(), "the test asks for more bytes than the file holds");
-    assert!(kept <= bin.len(), "image copies bounded by the file: kept {kept} of {} bytes", bin.len());
-    assert!(m.materials.iter().any(|m| m.base_color_tex.is_some()), "images within the budget are kept");
 }
 
 #[test]
@@ -999,9 +1222,10 @@ fn glb_import_reads_quantized_positions() {
 #[test]
 fn glb_import_names_a_required_compression_extension() {
     let plain = quantized_box_glb(5123, false, [0.0, 65535.0]);
+    let recompress = "gltf-transform copy in.glb out.glb";
     for (ext, command) in [
-        ("KHR_draco_mesh_compression", "gltf-transform copy"),
-        ("EXT_meshopt_compression", "gltf-transform copy"),
+        ("KHR_draco_mesh_compression", recompress),
+        ("EXT_meshopt_compression", recompress),
         ("KHR_meshopt_compression", "gltfpack -i in.glb -o out.glb -noq"),
     ] {
         let (mut doc, bin) = parse_glb(&plain);
@@ -1009,7 +1233,10 @@ fn glb_import_names_a_required_compression_extension() {
         doc["extensionsRequired"] = doc["extensionsUsed"].clone();
         match read_glb_bytes(&assemble_glb(&doc, bin)) {
             Ok(_) => panic!("{ext} is required but the import went ahead"),
-            Err(e) => assert!(e.contains(&format!("'{ext}'")) && e.contains(command), "{ext}: {e}"),
+            Err(e) => assert!(
+                e.contains(&format!("'{ext}'")) && e.contains("uncompressed") && e.contains(command),
+                "{ext}: {e}"
+            ),
         }
         // Only used: the uncompressed data is there for loaders without a decoder, so the import goes ahead.
         doc["extensionsRequired"] = serde_json::json!(["KHR_mesh_quantization"]);

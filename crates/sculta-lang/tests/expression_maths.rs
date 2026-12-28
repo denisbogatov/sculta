@@ -406,53 +406,62 @@ t1 = box(1, 1, 1) | mat("tile_" + 1.5, color=(0, 1, 0)) | move(2, 0, 0)"#)
 
 #[test]
 fn the_grammar_accepts_percent_and_the_new_calls() {
-    // `//` and `%` sit with `*` and `/`; the new functions are ordinary calls through the generic `call` rule.
-    assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "//" | "/" | "%") ws unary-expr)*"#));
+    let factors = r#"mul-expr   ::= unary-expr (ws ("*" | "//" | "/" | "%") ws unary-expr)*"#;
+    assert!(SPEC_PIPE_GBNF.lines().any(|rule| rule == factors));
     assert!(SPEC_PIPE_GBNF.contains(r#"call       ::= ident "(" ws-nl arg-list? ws-nl ")""#));
 }
 
 #[test]
-fn len_counts_items_and_unicode_scalars() {
-    assert_num("len([])", 0.0);
-    assert_num("len([[1,2], [], true])", 3.0);
-    assert_num("len(xs='')", 0.0);
-    assert_num("len(\"日😀e\u{301}\")", 4.0);
-    assert_num("len(list=[i for i in range(5)])", 5.0);
-}
-
-#[test]
-fn sum_accepts_numeric_lists_and_comprehensions() {
-    assert_num("sum([])", 0.0);
-    assert_num("sum(list=[-3, 0.5, 2])", -0.5);
-    assert_num("sum(xs=[i*i for i in range(4)])", 14.0);
-    assert_num_in("sizes = [1,2,3]\nv = sum(sizes) / len(sizes)", 2.0);
-    assert_num_in("len = 7\nv = len + len([0])", 8.0);
-}
-
-#[test]
-fn list_helpers_require_one_unambiguous_argument() {
-    for name in ["len", "sum"] {
-        for args in ["[1], xs=[2]", "[1], list=[2]", "xs=[1], list=[2]"] {
-            assert_eq!(
-                err(&format!("v = {name}({args})")),
-                format!("line 1: {name}(): multiple values for argument 'xs'")
-            );
+fn len_and_sum_read_one_list() {
+    // The items of a list count once each, whatever they are.
+    for (list, items, total) in [
+        ("[]", 0.0, 0.0),
+        ("[-7.25]", 1.0, -7.25),
+        ("[10, -4, 0.25, 0.25]", 4.0, 6.5),
+        ("[2 * k + 1 for k in range(6)]", 6.0, 36.0),
+    ] {
+        for named in ["", "xs=", "list="] {
+            assert_num(&format!("len({named}{list})"), items);
+            assert_num(&format!("sum({named}{list})"), total);
         }
-        assert!(err(&format!("v = {name}()")).contains("missing argument 'xs'"));
-        assert!(err(&format!("v = {name}([], [])")).contains("at most 1 positional"));
-        assert!(err(&format!("v = {name}(items=[])")).contains("unknown keyword argument"));
     }
-    assert_eq!(err("v = len(1)"), "line 1: len(): expected list or string");
-    assert_eq!(err("v = sum('12')"), "line 1: sum(): expected list of numbers");
-    for expr in ["sum([1, true])", "sum([1, [2]])", "sum([1, '2'])"] {
-        assert_eq!(err(&format!("v = {expr}")), "line 1: sum(): expected number");
+    assert_num("len([false, [], [[3], 4], 'ab'])", 4.0);
+    // A string counts its code points: a combining accent is one of its own.
+    assert_num("len(\"\")", 0.0);
+    assert_num("len(xs='a\u{308}\u{1f680}\u{5b57}z')", 5.0);
+    // Both fit in larger expressions, also beside a variable of the same name.
+    assert_num("sum([3, 6, 12]) / len([3, 6, 12])", 7.0);
+    assert_num_in("sum = 2.5\nlen = 4\nv = sum([len, sum]) * len([sum, len])", 13.0);
+}
+
+#[test]
+fn len_and_sum_refuse_anything_but_one_list() {
+    let refusals = |name: &str, args: &str| err(&format!("v = {name}({args})"));
+    for name in ["sum", "len"] {
+        let twice = format!("line 1: {name}(): multiple values for argument 'xs'");
+        assert_eq!(refusals(name, "list=[], xs=[]"), twice);
+        assert_eq!(refusals(name, "[4, 5], list=[6]"), twice);
+        assert_eq!(refusals(name, "[4, 5], xs=[6]"), twice);
+
+        let unnamed = refusals(name, "values=[4]");
+        assert!(unnamed.contains("unknown keyword argument"), "{unnamed}");
+        let crowded = refusals(name, "[4], [5], [6]");
+        assert!(crowded.contains("at most 1 positional"), "{crowded}");
+        let empty = refusals(name, "");
+        assert!(empty.contains("missing argument 'xs'"), "{empty}");
     }
+
+    assert_eq!(refusals("sum", "\"abc\""), "line 1: sum(): expected list of numbers");
+    assert_eq!(refusals("len", "-2.5"), "line 1: len(): expected list or string");
+    for list in ["['7', 7]", "[7, false]", "[7, 7, []]"] {
+        assert_eq!(refusals("sum", list), "line 1: sum(): expected number", "{list}");
+    }
+    // Finite items with a sum beyond the largest double.
     assert_eq!(
-        err("a = 1\nv = sum([1e308, 1e308])"),
-        "line 2: sum(): non-finite numeric result (inf)"
+        err("big = 9e307\n\nv = sum([big, big])"),
+        "line 3: sum(): non-finite numeric result (inf)"
     );
 }
-
 
 #[test]
 fn string_joins_share_a_budget_across_statements() {
@@ -462,12 +471,12 @@ fn string_joins_share_a_budget_across_statements() {
 
 #[test]
 fn range_limit_error_points_at_the_split() {
-    // #459: the range() cap names the workaround (two calls of 512 or fewer,
-    // the pattern the 1,000-tile roof uses) instead of only the refusal.
+    // #459 / #167: the range() cap names the workaround (splitting into calls of 2048 or fewer)
+    // instead of only the refusal.
     assert_eq!(
-        err("xs = [i for i in range(1000)]"),
-        "line 1: list comprehension: range count (1000) exceeds limit (512). \
-         Split into ranges of 512 or fewer, one call each"
+        err("xs = [i for i in range(3000)]"),
+        "line 1: list comprehension: range count (3000) exceeds limit (2048). \
+         Split into ranges of 2048 or fewer, one call each"
     );
     assert_num_in(
         "xs = [i for i in range(512)]\nys = [i for i in range(512)]\nv = len(ys)",

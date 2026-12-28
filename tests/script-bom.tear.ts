@@ -1,27 +1,49 @@
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
-import { loadSculta, type ScultaSession } from "../lib/index.mjs";
+import { loadSculta, type ScultaDialect, type ScultaSession } from "../lib/index.mjs";
 
-type Action = { op: "pipe" | "compact"; bom: boolean };
-const script = host<ScultaSession, Action, string>({
-  async open() { return (await loadSculta()).createSession(); },
-  act(s, { op, bom }) {
-    const box = op === "pipe" ? "p = box(1,2,3)" : "new p box 1 2 3";
-    try {
-      const p = s.eval((bom ? "\uFEFF" : "") + box, { dialect: op, strict: true }).parts.p;
-      return p.watertight && Math.abs(p.volume - 6) < 1e-8 ? "box" : "wrong geometry";
-    } catch (error) {
-      return String(error);
-    }
+const BOM = "\uFEFF";
+// Files as an editor saves them: one line, or a comment first and Windows line ends.
+const FILES: Record<string, { dialect: ScultaDialect; text: string }> = {
+  "pipe-line": { dialect: "pipe", text: "crate = box(1.5, 2, 4)" },
+  "pipe-file": { dialect: "pipe", text: "# a crate\r\nwide = 1.5\r\ncrate = box(wide, 2, 4)\r\n" },
+  "compact-line": { dialect: "compact", text: "new crate box 1.5 2 4" },
+  "compact-file": { dialect: "compact", text: "# a crate\r\nnew crate box 1.5 2 4\r\n" },
+};
+type Saved = { file: string };
+/** What came of a file saved without and with a byte order mark. */
+type Pair = { plain: string; marked: string };
+
+const reader = host<ScultaSession[], Saved, Pair>({
+  // One session for each way of saving, so that neither can lean on the other's part.
+  async open() {
+    const sculta = await loadSculta();
+    return [sculta.createSession(), sculta.createSession()];
   },
-  close: s => s.free(),
+  close(sessions) { for (const session of sessions) session.free(); },
+  act(sessions, { file }) {
+    const { dialect, text } = FILES[file];
+    const [plain, marked] = ["", BOM].map((start, i) => {
+      try {
+        const { ok, parts } = sessions[i].eval(start + text, { dialect, strict: true });
+        return JSON.stringify({ ok, parts });
+      } catch (refusal) {
+        return String(refusal);
+      }
+    });
+    return { plain, marked };
+  },
 });
 
-export default test<Action, undefined, { script: typeof script }>({
+export default test<Saved, undefined, { reader: typeof reader }>({
   id: "script-bom",
-  hosts: { script },
-  maxSteps: 1,
-  choices: () => (["pipe", "compact"] as const).flatMap(op =>
-    [true, false].map(bom => choice<Action>({ op, bom }))),
-  act(w, a) { w.hosts.script.send(a); },
-  reply(_w, { action }, x) { expect(x, "script-bom-" + action.op).toEqual("box"); },
+  hosts: { reader },
+  maxSteps: 2,
+  choices: () => Object.keys(FILES).map(file => choice<Saved>({ file })),
+  act({ hosts }, saved) { hosts.reader.send(saved); },
+  reply(_world, { action: { file } }, { plain, marked }) {
+    expect(marked, `${file}-reads-the-same-with-a-bom`).toEqual(plain);
+    expect(marked.startsWith("{"), `${file}-is-accepted`).toEqual(true);
+    const { crate } = JSON.parse(marked).parts;
+    expect([crate.watertight, crate.volume], `${file}-makes-the-crate`).toEqual([true, 12]);
+  },
 });

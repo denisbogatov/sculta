@@ -98,9 +98,9 @@ reg = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], 0, 1)
     assert!(MeshInvariants::compute(s2.get_part("rev_pins").unwrap()).watertight);
     assert!(MeshInvariants::compute(s2.get_part("reg").unwrap()).watertight);
 
-    // Safety limits: >512 iterations, step == 0, non-integer bounds
+    // Safety limits: >2048 iterations, step == 0, non-integer bounds
     let mut s_err = Scene::new();
-    let err_cap = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(513)]").unwrap_err();
+    let err_cap = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(2049)]").unwrap_err();
     assert!(err_cap.contains("exceeds limit"), "err={err_cap}");
 
     let err_zero = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(0, 10, 0)]").unwrap_err();
@@ -875,20 +875,25 @@ fn test_low_poly_torus_revolve_pipe() {
 }
 
 #[test]
-fn test_torus_rejects_minor_radius_not_below_major() {
-    // r >= R makes a horn (r == R) or spindle (r > R) torus: the tube passes
-    // through the axis, so the surface pinches at the center or self-intersects.
-    // Both are rejected up front with a message that names the radii.
-    for script in ["ring = torus(1, 1)", "ring = torus(1, 2)", "ring = torus(R=0.5, r=0.75)"] {
+fn torus_tube_must_be_thinner_than_its_ring() {
+    for (call, fits) in [
+        ("torus(1,1)", false),
+        ("torus(1,2)", false),
+        ("torus(R=0.5,r=0.75)", false),
+        ("torus(1,0.99)", true),
+    ] {
         let mut s = Scene::new();
         s.strict_manifold = true;
-        let err = eval_script(&mut s, Dialect::Pipe, script).expect_err(script);
-        assert!(err.contains("minor radius") && err.contains("less than the major radius"), "{script}: {err}");
-        assert!(s.get_part("ring").is_err(), "{script}");
+        match eval_script(&mut s, Dialect::Pipe, &format!("t = {call}")) {
+            Ok(_) => assert!(fits, "{call} was accepted"),
+            Err(e) => {
+                assert!(!fits, "{call} -> {e}");
+                assert!(e.contains("minor radius"), "{call} -> {e}");
+                assert!(e.contains("less than the major radius"), "{call} -> {e}");
+                assert!(s.part_names().is_empty(), "{call}");
+            }
+        }
     }
-    // A thin-but-valid ring still builds.
-    let (s, _) = eval_strict("ring = torus(1, 0.99)");
-    assert!(s.get_part("ring").is_ok());
 }
 
 #[test]
@@ -949,5 +954,111 @@ fn test_load_warns_about_dropped_glb_features() {
         obs.text.contains("GLB features not kept on import: normal maps"),
         "{}",
         obs.text
+    );
+}
+
+#[test]
+fn test_per_corner_fillet2d_and_extrude2d_planes() {
+    let (s, _) = eval_strict(
+        r#"
+_prof = fillet2d([(0, 0, 0), (16, 0, 2.0), (16, 10, 1.5), (0, 10, 0)], segs=4)
+side_xz = extrude2d(_prof, -3, 3, plane="xz")
+end_yz = extrude2d(_prof, -2, 2, plane="yz")
+piped_xz = rect2d(10, 6) | fillet2d(1.5) | extrude2d(-1.5, 1.5, plane="xz")
+open_poly = fillet2d([(0, 0), (10, 0), (10, 10)], r=2.0, segs=4, closed=false)
+path_len = len(open_poly)
+marker = box(path_len, 1, 1, at=(30, 0, 0))
+"#,
+    );
+    let xz = s.get_part("side_xz").unwrap();
+    let inv_xz = MeshInvariants::compute(xz);
+    assert!(inv_xz.watertight && inv_xz.non_manifold_edges == 0 && inv_xz.boundary_edges == 0);
+    let sz_xz = xz.aabb().size();
+    assert!((sz_xz.x - 16.0).abs() < 1e-4 && (sz_xz.y - 6.0).abs() < 1e-4 && (sz_xz.z - 10.0).abs() < 1e-4);
+
+    let yz = s.get_part("end_yz").unwrap();
+    let inv_yz = MeshInvariants::compute(yz);
+    assert!(inv_yz.watertight && inv_yz.non_manifold_edges == 0 && inv_yz.boundary_edges == 0);
+    let sz_yz = yz.aabb().size();
+    assert!((sz_yz.x - 4.0).abs() < 1e-4 && (sz_yz.y - 16.0).abs() < 1e-4 && (sz_yz.z - 10.0).abs() < 1e-4);
+
+    let pxz = s.get_part("piped_xz").unwrap();
+    let inv_pxz = MeshInvariants::compute(pxz);
+    assert!(inv_pxz.watertight && (pxz.aabb().size().y - 3.0).abs() < 1e-4);
+
+    let m = s.get_part("marker").unwrap();
+    assert!(m.aabb().size().x >= 5.0);
+}
+
+#[test]
+fn test_multiline_plus_continuation() {
+    let (s, _) = eval_strict(
+        r#"
+pts = [(0, 0), (10, 0)]
+  + [(10, 6), (0, 6)]
+total = 1.0 +
+  2.0
+  + 3.0
+plate = extrude2d(pts, 0, total)
+"#,
+    );
+    let m = s.get_part("plate").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.watertight && (m.aabb().size().z - 6.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_map_surface_project_wrap_and_radial() {
+    let (s, _) = eval_strict(
+        r#"
+_dome = sphere(10, segs=32, rings=16)
+proj_bar = box(4, 1.5, 1.0) | map_surface(_dome, mode="project", dir="top", offset=-0.1, subdivs=4)
+
+_cyl = cyl(8, 20, segs=48)
+wrap_rib = box(10, 1.2, 1.2) | map_surface(_cyl, mode="wrap", axis=z, offset=-0.1, subdivs=4)
+
+rad_fin = box(6, 1.0, 1.0) | map_surface(_dome, mode="radial", dir="top", offset=-0.1, subdivs=4)
+"#,
+    );
+    for name in ["proj_bar", "wrap_rib", "rad_fin"] {
+        let m = s.get_part(name).unwrap();
+        let inv = MeshInvariants::compute(m);
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.volume > 0.1,
+            "{name} failed invariants: {inv:?}"
+        );
+    }
+}
+
+#[test]
+fn test_visual_lint_profile_and_compact_fresh_diff() {
+    let (s, obs) = eval_strict(
+        r#"
+p1 = box(20, 20, 10, at=(0, 0, 5))
+p2 = cyl(1.2, 4, at=(0, 0, 9.5))
+p3 = box(2, 2, 2, at=(30, 0, 1))
+p4 = box(2, 2, 2, at=(35, 0, 1))
+p5 = box(2, 2, 2, at=(40, 0, 1))
+p6 = box(2, 2, 2, at=(45, 0, 1))
+p7 = box(2, 2, 2, at=(50, 0, 1))
+"#,
+    );
+    assert!(obs.text.contains("diff: +7 parts"), "expected compact fresh diff:\n{}", obs.text);
+
+    let rep_general = s.lint(sculta_core::LintOptions::for_profile(sculta_core::LintProfile::General));
+    assert!(
+        rep_general.findings.iter().any(|f| f.code == "PART_INTERSECTION"),
+        "general profile should flag seated pin overlap"
+    );
+
+    let rep_visual = s.lint(sculta_core::LintOptions::for_profile(sculta_core::LintProfile::Visual));
+    assert!(
+        !rep_visual.findings.iter().any(|f| f.code == "PART_INTERSECTION"),
+        "visual profile should allow seated small-hardware overlap: {:?}",
+        rep_visual.findings
+    );
+    assert!(
+        rep_visual.contacts.iter().any(|c| c.kind == sculta_core::ContactKind::Intersecting),
+        "visual profile should still report contact graph entry"
     );
 }

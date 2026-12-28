@@ -291,114 +291,120 @@ fn test_deterministic_byte_identical_glb_replay() {
     assert!(a.len() > 100);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Seeded random operation chains with extreme and degenerate arguments.
-//
-// Every chain must end in a valid solid or a clean error: never a panic, never a hang, never a
-// part that strict accepts while it is open, non-manifold, inside out, non-finite or
-// self-intersecting. `SCULTA_FUZZ_CHAINS=<n>` runs a longer soak (default 300 chains).
-// ---------------------------------------------------------------------------------------------
+/// Arguments that no dimension should have, or only barely: not finite, zero with either sign,
+/// negative, close to the limits of a double, and very small or very large lengths.
+const HOSTILE: [f64; 13] = [
+    f64::NAN, f64::NEG_INFINITY, f64::INFINITY,
+    -0.0, 0.0, -2.5,
+    f64::MIN_POSITIVE, 4e-299, 7e299,
+    3e-9, -3e-9, 2e9, -2e9,
+];
 
-fn extreme(rng: &mut Rng) -> f64 {
-    const POOL: [f64; 13] = [
-        0.0,
-        -0.0,
-        -1.0,
-        1e-9,
-        -1e-9,
-        1e9,
-        -1e9,
-        1e-300,
-        1e300,
-        f64::NAN,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::MIN_POSITIVE,
-    ];
-    POOL[rng.usize(POOL.len())]
-}
-
-/// A sane value in `lo..hi` most of the time, an extreme one about one time in six.
+/// A scalar from `lo..hi`, or one time in six a hostile one.
 fn val(rng: &mut Rng, lo: f64, hi: f64) -> f64 {
     if rng.usize(6) == 0 {
-        extreme(rng)
+        HOSTILE[rng.usize(HOSTILE.len())]
     } else {
         rng.range(lo, hi)
     }
 }
 
+/// One of the `sane` counts, or one time in eight a hostile one.
 fn count(rng: &mut Rng, sane: &[usize]) -> usize {
     if rng.usize(8) == 0 {
-        [0usize, 1, 2, 100_000, usize::MAX][rng.usize(5)]
+        [0, 1, 2, 100_000, usize::MAX][rng.usize(5)]
     } else {
         sane[rng.usize(sane.len())]
     }
 }
 
-fn vec3(rng: &mut Rng, lo: f64, hi: f64) -> Vec3 {
-    Vec3::new(val(rng, lo, hi), val(rng, lo, hi), val(rng, lo, hi))
+fn axis(rng: &mut Rng) -> char {
+    ['x', 'y', 'z', 'x', 'y', 'z', 'x', 'y', 'z', '?'][rng.usize(10)]
 }
 
-fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvariants, String> {
+fn point(rng: &mut Rng, reach: f64) -> Vec3 {
+    Vec3::new(val(rng, -reach, reach), val(rng, -reach, reach), val(rng, -reach, reach))
+}
+
+/// Corners of an `n`-gon around the origin with a radius drawn per corner.
+fn ring(rng: &mut Rng, n: usize, lo: f64, hi: f64) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos();
+            let r = val(rng, lo, hi);
+            (r * cos, r * sin)
+        })
+        .collect()
+}
+
+/// Store a random primitive as part `name`.
+fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng, log: &mut Vec<String>) -> Result<(), String> {
     use sculta_core::primitives as prim;
     let op = s.next_op();
-    let at = if rng.usize(4) == 0 { vec3(rng, -1.0, 1.0) } else { Vec3::ZERO };
-    let axis = ['x', 'y', 'z', 'q'][rng.usize(4)];
-    let kind = rng.usize(13);
-    if std::env::var_os("SCULTA_FUZZ_TRACE").is_some() {
-        eprintln!("  primitive kind {kind} as '{name}'");
-    }
-    let r = match kind {
-        0 => s.add_box(name, val(rng, 0.3, 2.0), val(rng, 0.3, 2.0), val(rng, 0.3, 2.0), at),
-        1 => s.add_cyl(name, val(rng, 0.2, 1.0), val(rng, 0.3, 2.0), count(rng, &[6, 12, 24]), at, axis),
-        2 => s.add_sphere(name, val(rng, 0.3, 1.0), count(rng, &[8, 16]), count(rng, &[6, 12]), at),
-        3 => s.add_cone(name, val(rng, 0.2, 1.0), val(rng, 0.0, 0.8), val(rng, 0.3, 2.0), count(rng, &[8, 16]), at, axis),
-        4 => s.add_torus(name, val(rng, 0.5, 1.5), val(rng, 0.05, 0.4), count(rng, &[12, 24]), count(rng, &[6, 12]), at),
+    let at = if name == "p" { Vec3::ZERO } else { point(rng, 0.6) };
+    let kind = rng.usize(14);
+    log.push(format!("{name} = primitive {kind} at {at:?}"));
+    let scene_err = |e: sculta_core::SceneError| e.to_string();
+    let mut mesh = match kind {
+        0 => {
+            let (x, y, z) = (val(rng, 0.3, 2.0), val(rng, 0.3, 2.0), val(rng, 0.3, 2.0));
+            return s.add_box(name, x, y, z, at).map(drop).map_err(scene_err);
+        }
+        1 => {
+            let (r, h) = (val(rng, 0.2, 1.0), val(rng, 0.3, 2.0));
+            let (segs, ax) = (count(rng, &[3, 8, 16, 32]), axis(rng));
+            return s.add_cyl(name, r, h, segs, at, ax).map(drop).map_err(scene_err);
+        }
+        2 => {
+            let (u, v) = (count(rng, &[8, 12, 24]), count(rng, &[6, 8, 12]));
+            return s.add_sphere(name, val(rng, 0.3, 1.2), u, v, at).map(drop).map_err(scene_err);
+        }
+        3 => {
+            let (bottom, top, h) = (val(rng, 0.2, 1.0), val(rng, 0.0, 1.0), val(rng, 0.3, 2.0));
+            let (segs, ax) = (count(rng, &[3, 8, 16]), axis(rng));
+            return s.add_cone(name, bottom, top, h, segs, at, ax).map(drop).map_err(scene_err);
+        }
+        4 => {
+            let (major, minor) = (val(rng, 0.5, 1.2), val(rng, 0.1, 0.4));
+            let (around, across) = (count(rng, &[12, 24]), count(rng, &[6, 12]));
+            return s.add_torus(name, major, minor, around, across, at).map(drop).map_err(scene_err);
+        }
         5 => {
-            let mut sections = Vec::new();
-            for k in 0..(2 + rng.usize(3)) {
-                let rad = val(rng, 0.3, 1.0);
-                let n = 3 + rng.usize(6);
-                let ring: Vec<(f64, f64)> = (0..n)
-                    .map(|i| {
-                        let a = i as f64 / n as f64 * std::f64::consts::TAU;
-                        (rad * a.cos(), rad * a.sin())
-                    })
-                    .collect();
-                sections.push((if rng.usize(8) == 0 { extreme(rng) } else { k as f64 * 0.5 }, ring));
-            }
-            return prim::make_loft(&sections, count(rng, &[8, 16]), op).and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
-        }
-        6 => {
-            let profile = [
-                (val(rng, 0.0, 0.2), 0.0),
-                (val(rng, 0.3, 1.0), val(rng, 0.0, 0.2)),
-                (val(rng, 0.2, 0.8), val(rng, 0.5, 1.0)),
-                (0.0, val(rng, 1.0, 1.5)),
-            ];
-            s.add_revolve(name, &profile, count(rng, &[8, 24]), at)
-        }
-        7 => {
-            let n = 3 + rng.usize(5);
-            let pts: Vec<(f64, f64)> = (0..n)
-                .map(|i| {
-                    let a = i as f64 / n as f64 * std::f64::consts::TAU;
-                    let rad = val(rng, 0.4, 1.0);
-                    (rad * a.cos(), rad * a.sin())
+            let sides = 3 + rng.usize(5);
+            let mut z = 0.0;
+            let sections: Vec<(f64, Vec<(f64, f64)>)> = (0..2 + rng.usize(3))
+                .map(|_| {
+                    let section = (z, ring(rng, sides, 0.4, 0.9));
+                    z += val(rng, 0.3, 0.9);
+                    section
                 })
                 .collect();
-            s.add_extrude_2d(name, &pts, val(rng, -0.5, 0.0), val(rng, 0.2, 1.0))
+            prim::make_loft(&sections, count(rng, &[8, 16]), op)
+        }
+        6 => {
+            let mut z = 0.0;
+            let profile: Vec<(f64, f64)> = (0..4)
+                .map(|_| {
+                    let p = (val(rng, 0.2, 1.0), z);
+                    z += val(rng, 0.2, 0.6);
+                    p
+                })
+                .collect();
+            prim::make_revolve(&profile, count(rng, &[8, 16, 24]), op)
+        }
+        7 => {
+            let sides = 3 + rng.usize(5);
+            prim::make_extrude_2d(&ring(rng, sides, 0.3, 1.0), val(rng, -0.5, 0.0), val(rng, 0.2, 1.0), op)
         }
         8 => {
-            return prim::make_pipe(val(rng, 0.5, 1.0), val(rng, 0.1, 0.45), val(rng, 0.3, 2.0), count(rng, &[8, 24]), op)
-                .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+            let inner = val(rng, 0.2, 0.6);
+            prim::make_pipe(inner + val(rng, 0.05, 0.4), inner, val(rng, 0.3, 2.0), count(rng, &[8, 24]), op)
         }
         9 => {
             // Issue #258: exercise make_thread with sane + extreme arguments.
             let r_min = val(rng, 0.2, 0.6);
             let r_maj = r_min + val(rng, 0.04, 0.2);
-            return prim::make_thread(r_min, r_maj, val(rng, 0.1, 0.4), val(rng, 0.5, 4.0), count(rng, &[12, 24]), op)
-                .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+            prim::make_thread(r_min, r_maj, val(rng, 0.1, 0.4), val(rng, 0.5, 4.0), count(rng, &[12, 24]), op)
         }
         10 => {
             // Issue #258: exercise make_sweep with sane + extreme 2D profiles and 3D paths.
@@ -414,12 +420,11 @@ fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvar
             let path: Vec<Vec3> = (0..npath)
                 .map(|i| Vec3::new(i as f64 * 0.6, val(rng, -0.3, 0.3), val(rng, -0.3, 0.3)))
                 .collect();
-            return prim::make_sweep(&prof, &path, rng.usize(5) == 0, op)
-                .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+            prim::make_sweep(&prof, &path, rng.usize(5) == 0, op)
         }
         11 => {
             // Issue #258: exercise make_arc_tube with sane + extreme spans and radii.
-            return prim::make_arc_tube(
+            let arc = prim::make_arc_tube(
                 at,
                 val(rng, 0.4, 1.2),
                 val(rng, 0.4, 1.2),
@@ -429,254 +434,426 @@ fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvar
                 count(rng, &[8, 16]),
                 count(rng, &[6, 12]),
                 op,
-            )
-            .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+            );
+            // The arc is already placed.
+            return s.set_part(name, arc?).map(drop).map_err(scene_err);
+        }
+        12 => {
+            // Issue #258: exercise make_sheet (open and wrapped draped shells) with sane + extreme params.
+            let rows = 2 + rng.usize(3);
+            let cols = 3 + rng.usize(4);
+            let wrap_u = rng.usize(2) == 0;
+            let grid: Vec<Vec<Vec3>> = (0..rows)
+                .map(|r| {
+                    let z = r as f64 * 0.4;
+                    let rad = 0.5 + 0.1 * r as f64;
+                    (0..cols)
+                        .map(|c| {
+                            if wrap_u {
+                                let a = c as f64 / cols as f64 * std::f64::consts::TAU;
+                                Vec3::new(rad * a.cos(), rad * a.sin(), z + val(rng, -0.05, 0.05))
+                            } else {
+                                Vec3::new(c as f64 * 0.4, val(rng, -0.1, 0.1), z)
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            prim::make_sheet(&grid, val(rng, 0.05, 0.25), wrap_u, op)
+        }
+        _ if rng.usize(2) == 0 => {
+            let long = "SCULTA ".repeat(10);
+            let text = ["", "   ", "A", "OK 42", "caf\u{e9}", "A\tB", long.as_str()][rng.usize(7)];
+            prim::make_text_3d(text, val(rng, 0.3, 1.0), val(rng, 0.05, 0.3), op)
         }
         _ => {
-            if rng.usize(2) == 0 {
-                let texts = ["A1", "SCULTA", "x-9.z", "", " ", "\u{e9}t\u{e9}", "A\tB", "0123456789012345678901234567890123456789012345678901234567890123456789"];
-                return prim::make_text_3d(texts[rng.usize(texts.len())], val(rng, 0.2, 1.0), val(rng, 0.05, 0.3), op)
-                    .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+            let mut path: Vec<Vec3> = Vec::new();
+            for i in 0..2 + rng.usize(5) {
+                let next = match path.last() {
+                    Some(&p) if rng.usize(5) == 0 => p,
+                    _ => Vec3::new(i as f64 * 0.5, val(rng, -0.5, 0.5), val(rng, -0.5, 0.5)),
+                };
+                path.push(next);
             }
-            let n = 2 + rng.usize(4);
-            let mut pts: Vec<Vec3> = (0..n).map(|i| Vec3::new(i as f64 * 0.7, val(rng, -0.5, 0.5), val(rng, -0.5, 0.5))).collect();
-            if rng.usize(4) == 0 {
-                let dup = pts[rng.usize(pts.len())];
-                pts.push(dup);
-            }
-            s.add_tube(name, &pts, val(rng, 0.03, 0.15), count(rng, &[6, 12]), rng.usize(5) == 0)
+            prim::make_tube(&path, val(rng, 0.05, 0.2), count(rng, &[6, 12]), rng.usize(4) == 0, op)
         }
-    };
-    r.map_err(|e| e.to_string())
+    }?;
+    mesh.translate(at);
+    s.set_part(name, mesh).map(drop).map_err(scene_err)
 }
 
-fn chain_op(s: &mut Scene, rng: &mut Rng) -> Result<MeshInvariants, String> {
-    let faces = [FaceSelector::Top, FaceSelector::Bottom, FaceSelector::Sides, FaceSelector::All, FaceSelector::Left];
-    let edges = [EdgeSelector::Vertical, EdgeSelector::TopRim, EdgeSelector::All, EdgeSelector::Sharp { min_deg: 30.0 }, EdgeSelector::BottomRim];
-    let kind = rng.usize(15);
-    if std::env::var_os("SCULTA_FUZZ_TRACE").is_some() {
-        eprintln!("  op kind {kind} on {}", s.get_part("p").map(|m| MeshInvariants::compute(m).summary_line("p")).unwrap_or_default());
+/// An operation on part "p" with its arguments drawn. A failing chain prints them.
+#[derive(Debug)]
+enum Step {
+    WithTool(BoolOp),
+    Bevel { edges: EdgeSelector, width: f64, segments: usize },
+    Shell { wall: f64, open_top: bool },
+    Inset { face: FaceSelector, border: f64, depth: f64 },
+    Extrude { along: Option<Vec3>, face: FaceSelector, distance: f64 },
+    Mirror { axis: char, joined: bool },
+    Row { copies: usize, pitch: Vec3, joined: bool },
+    Ring { copies: usize, joined: bool },
+    Decimate { target: Option<usize>, ratio: f64 },
+    Smooth { levels: usize },
+    Place { scale: Vec3, at: Vec3, turn: Vec3 },
+}
+
+impl Step {
+    /// Kinds of [`Step::draw`]; three of them combine the part with a tool.
+    const KINDS: usize = 14;
+
+    fn needs_tool(kind: usize) -> bool {
+        kind < 3
     }
-    let r = match kind {
-        0..=2 => {
-            if chain_primitive(s, "tool", rng).is_err() {
-                return Err("tool rejected".into());
+
+    fn draw(kind: usize, rng: &mut Rng) -> Self {
+        fn pick<T: Clone>(rng: &mut Rng, from: &[T]) -> T {
+            from[rng.usize(from.len())].clone()
+        }
+        fn coin(rng: &mut Rng) -> bool {
+            rng.usize(2) == 0
+        }
+        fn one_in_three(rng: &mut Rng) -> bool {
+            rng.usize(3) == 0
+        }
+        fn face(rng: &mut Rng) -> FaceSelector {
+            use FaceSelector::{All, Back, Bottom, Front, Left, Right, Top};
+            pick(rng, &[Top, Bottom, Left, Right, Front, Back, All])
+        }
+        use EdgeSelector::{OuterRim, TopRim, Vertical};
+        match kind {
+            k if Self::needs_tool(k) => Self::WithTool(pick(rng, &[BoolOp::Union, BoolOp::Difference, BoolOp::Intersect])),
+            3 | 4 => Self::Bevel {
+                edges: pick(rng, &[Vertical, TopRim, OuterRim, EdgeSelector::All]),
+                width: val(rng, 0.01, 0.2),
+                segments: count(rng, &[1, 2, 4]),
+            },
+            5 => Self::Shell { wall: val(rng, 0.02, 0.2), open_top: coin(rng) },
+            6 => Self::Inset { face: face(rng), border: val(rng, 0.02, 0.2), depth: val(rng, -0.2, 0.2) },
+            7 => Self::Extrude {
+                along: one_in_three(rng).then(|| point(rng, 1.0)),
+                face: face(rng),
+                distance: val(rng, -0.4, 0.6),
+            },
+            8 => Self::Mirror { axis: axis(rng), joined: coin(rng) },
+            9 => Self::Row { copies: count(rng, &[2, 3, 5]), pitch: point(rng, 2.0), joined: coin(rng) },
+            10 => Self::Ring { copies: count(rng, &[2, 3, 6]), joined: coin(rng) },
+            11 => Self::Decimate {
+                target: one_in_three(rng).then(|| count(rng, &[20, 100, 400])),
+                ratio: val(rng, 0.2, 0.9),
+            },
+            12 => Self::Smooth { levels: count(rng, &[1, 2]) },
+            _ => Self::Place {
+                scale: Vec3::new(val(rng, 0.5, 2.0), val(rng, 0.5, 2.0), val(rng, 0.5, 2.0)),
+                at: point(rng, 2.0),
+                turn: point(rng, 180.0),
+            },
+        }
+    }
+
+    fn apply(self, s: &mut Scene) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::WithTool(op) => drop(s.boolean_parts("p", "tool", op, false)?),
+            Self::Bevel { edges, width, segments } => drop(s.bevel("p", &edges, width, segments)?),
+            Self::Shell { wall, open_top } => drop(s.shell("p", wall, open_top)?),
+            Self::Inset { face, border, depth } => drop(s.inset("p", &face, border, depth)?),
+            Self::Extrude { along, face, distance } => drop(s.extrude("p", &face, distance, along)?),
+            Self::Mirror { axis, joined } => drop(s.mirror("p", axis, joined)?),
+            Self::Row { copies, pitch, joined } => drop(s.array_linear("p", copies, pitch, joined)?),
+            Self::Ring { copies, joined } => drop(s.array_radial("p", copies, joined)?),
+            Self::Decimate { target, ratio } => {
+                let fine = std::sync::Arc::clone(s.get_part("p")?);
+                let coarse = sculta_core::ops::decimate_mesh(&fine, ratio, target, s.next_op())?;
+                s.set_part("p", coarse)?;
             }
-            let kind = [BoolOp::Union, BoolOp::Difference, BoolOp::Intersect][rng.usize(3)];
-            s.boolean_parts("p", "tool", kind, false)
+            Self::Smooth { levels } => drop(s.subsurf("p", levels)?),
+            Self::Place { scale, at, turn } => drop(s.transform("p", at, turn, scale)?),
         }
-        3 => s.bevel("p", &edges[rng.usize(edges.len())], val(rng, 0.02, 0.2), count(rng, &[1, 3, 4])),
-        4 => s.bevel("p", &edges[rng.usize(edges.len())], val(rng, 0.02, 0.2), count(rng, &[1, 2, 3])),
-        5 => s.shell("p", val(rng, 0.02, 0.2), rng.usize(2) == 0),
-        6 => s.inset("p", &faces[rng.usize(faces.len())], val(rng, 0.02, 0.3), val(rng, -0.2, 0.2)),
-        7 => s.extrude("p", &faces[rng.usize(faces.len())], val(rng, -0.5, 0.8), None),
-        8 => s.mirror("p", ['x', 'y', 'z', 'w'][rng.usize(4)], rng.usize(2) == 0),
-        9 => s.array_linear("p", count(rng, &[1, 2, 3]), vec3(rng, -2.0, 2.0), rng.usize(2) == 0),
-        10 => s.array_radial("p", count(rng, &[2, 3, 5]), rng.usize(2) == 0),
-        11 => {
-            let src = std::sync::Arc::clone(s.get_part("p").map_err(|e| e.to_string())?);
-            let op = s.next_op();
-            let target = if rng.usize(2) == 0 { Some(count(rng, &[8, 40, 200])) } else { None };
-            return sculta_core::ops::decimate_mesh(&src, val(rng, 0.1, 0.9), target, op).and_then(|m| s.set_part("p", m).map_err(|e| e.to_string()));
-        }
-        12 => s.subsurf("p", count(rng, &[1, 1, 2])),
-        _ => {
-            let scale = if rng.usize(3) == 0 { vec3(rng, 0.5, 2.0) } else { Vec3::new(1.0, 1.0, 1.0) };
-            s.transform("p", vec3(rng, -2.0, 2.0), vec3(rng, -180.0, 180.0), scale)
-        }
-    };
-    r.map_err(|e| e.to_string())
+        Ok(())
+    }
 }
 
-/// What strict accepted must really be a solid. Returns a description of the first violation.
-fn chain_audit(s: &Scene) -> Option<String> {
+/// Apply a random operation to part "p".
+fn chain_op(s: &mut Scene, rng: &mut Rng, log: &mut Vec<String>) -> Result<(), String> {
+    let kind = rng.usize(Step::KINDS);
+    if Step::needs_tool(kind) {
+        chain_primitive(s, "tool", rng, log)?;
+    }
+    let step = Step::draw(kind, rng);
+    log.push(format!("{step:?}"));
+    step.apply(s).map_err(|refusal| refusal.to_string())
+}
+
+/// Check every part of a strict scene from scratch, trusting no stored certificate.
+fn chain_audit(s: &Scene) -> Result<(), String> {
+    use sculta_core::boolean::{has_overlapping_components, has_self_intersections};
     for name in s.part_names() {
-        let m = s.get_part(&name).ok()?;
-        if let Some(v) = m.verts.iter().find(|v| !v.is_finite()) {
-            return Some(format!("part '{name}' has a non-finite vertex {v:?}"));
+        let stored = s.get_part(&name).map_err(|e| e.to_string())?;
+        let mut mesh = sculta_core::PolyMesh::new();
+        mesh.verts = stored.verts.clone();
+        mesh.faces = stored.faces.clone();
+        if let Some(i) = mesh.verts.iter().position(|v| !v.is_finite()) {
+            return Err(format!("{name}: vertex {i} is not finite"));
         }
-        let inv = MeshInvariants::compute(m);
+        let inv = MeshInvariants::compute(&mesh);
         if !inv.is_valid_solid() || !inv.signed_volume.is_finite() || inv.signed_volume <= 0.0 {
-            return Some(format!("part '{name}' is not a valid solid: {}", inv.summary_line(&name)));
+            return Err(format!("{name}: accepted but not a valid solid: {inv:?}"));
         }
-        if m.faces.len() <= 20_000 {
-            if sculta_core::boolean::has_self_intersections(m) {
-                return Some(format!("part '{name}' self-intersects"));
-            }
-            if inv.components > 1 && sculta_core::boolean::has_overlapping_components(m) {
-                return Some(format!("part '{name}' has overlapping shells"));
-            }
+        if mesh.faces.len() > 20_000 {
+            continue;
         }
-    }
-    None
-}
-
-fn run_chain(seed: u64) -> Result<(), String> {
-    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    s.max_faces_per_part = 20_000;
-    let mut trace: Vec<String> = Vec::new();
-    let made = chain_primitive(&mut s, "p", &mut rng);
-    trace.push(format!("prim:{}", if made.is_ok() { "ok" } else { "err" }));
-    if let Some(bad) = chain_audit(&s) {
-        return Err(format!("seed {seed} {trace:?}: {bad}"));
-    }
-    if made.is_err() {
-        return Ok(());
-    }
-    for step in 0..(1 + rng.usize(5)) {
-        let r = chain_op(&mut s, &mut rng);
-        if let Err(e) = &r {
-            if e.lines().count() != 1 || e.trim().is_empty() {
-                return Err(format!("seed {seed} step {step}: error is not one clear line: {e:?}"));
-            }
+        if has_self_intersections(&mesh) {
+            return Err(format!("{name}: accepted but intersects itself"));
         }
-        trace.push(format!("op{step}:{}", if r.is_ok() { "ok" } else { "err" }));
-        let _ = s.remove_part("tool");
-        if let Some(bad) = chain_audit(&s) {
-            return Err(format!("seed {seed} {trace:?}: {bad}"));
-        }
-        if s.get_part("p").is_err() {
-            return Err(format!("seed {seed} {trace:?}: a failed operation destroyed the part"));
+        if inv.components > 1 && has_overlapping_components(&mesh) {
+            return Err(format!("{name}: accepted but its components overlap"));
         }
     }
     Ok(())
 }
 
+/// Every refusal must be one non-empty line.
+fn chain_error_is_clean(res: Result<(), String>, log: &mut Vec<String>) -> Result<bool, String> {
+    let Err(msg) = res else {
+        return Ok(true);
+    };
+    if msg.trim().is_empty() || msg.contains(['\n', '\r']) {
+        return Err(format!("malformed error {msg:?}"));
+    }
+    log.push(format!("  refused: {msg}"));
+    Ok(false)
+}
+
+fn run_chain(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.max_faces_per_part = 20_000;
+    let made = chain_primitive(&mut s, "p", &mut rng, log);
+    if !chain_error_is_clean(made, log)? {
+        return chain_audit(&s);
+    }
+    chain_audit(&s)?;
+    for _ in 0..1 + rng.usize(5) {
+        let start = Instant::now();
+        let done = chain_op(&mut s, &mut rng, log);
+        log.push(format!("  {:.2} s", start.elapsed().as_secs_f64()));
+        chain_error_is_clean(done, log)?;
+        if s.get_part("p").is_err() {
+            return Err("the working part is gone".into());
+        }
+        if s.get_part("tool").is_ok() {
+            s.remove_part("tool").map_err(|e| e.to_string())?;
+        }
+        let start = Instant::now();
+        chain_audit(&s)?;
+        let faces = s.get_part("p").map_or(0, |p| p.faces.len());
+        log.push(format!("  audit of {faces} faces: {:.2} s", start.elapsed().as_secs_f64()));
+    }
+    Ok(())
+}
+
+/// Random strict modelling chains with hostile arguments: every accepted result is a sound solid,
+/// every refusal a clean error, and nothing panics or hangs. `SCULTA_FUZZ_CHAINS` sets the number
+/// of chains, `SCULTA_FUZZ_FIRST` the first seed, `SCULTA_FUZZ_TIMEOUT` the seconds per chain, and
+/// `SCULTA_FUZZ_TRACE` prints the operations.
 #[test]
 fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
-    use std::sync::mpsc;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::Duration;
-    let chains: u64 = std::env::var("SCULTA_FUZZ_CHAINS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    let first: u64 = std::env::var("SCULTA_FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+
     type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
     struct PanicHookGuard(Option<PanicHook>);
     impl Drop for PanicHookGuard {
         fn drop(&mut self) {
-            if let Some(prev) = self.0.take() {
-                std::panic::set_hook(prev);
+            // Calling `set_hook` while unwinding triggers a double-panic SIGABRT (#761).
+            if !std::thread::panicking() {
+                if let Some(prev) = self.0.take() {
+                    std::panic::set_hook(prev);
+                }
             }
         }
     }
-    let _hook_guard = PanicHookGuard(Some(std::panic::take_hook()));
-    std::panic::set_hook(Box::new(|_| {}));
+    let hook_guard = PanicHookGuard(Some(std::panic::take_hook()));
+    // Panics inside a chain are caught and reported with their seed; those of tests running
+    // alongside keep their message.
+    const WORKER: &str = "fuzz-chains";
+    std::panic::set_hook(Box::new(|info| {
+        if std::thread::current().name() != Some(WORKER) {
+            eprintln!("{info}");
+        }
+    }));
 
-    // Chains run on a worker so a hang is reported with its seed instead of stalling the suite.
-    let (tx, rx) = mpsc::channel::<(u64, Option<Result<(), String>>)>();
-    std::thread::spawn(move || {
-        for seed in first..first + chains {
-            let _ = tx.send((seed, None));
-            let res = std::panic::catch_unwind(|| run_chain(seed)).unwrap_or_else(|p| {
-                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-                Err(format!("seed {seed}: PANIC {msg}"))
-            });
-            let _ = tx.send((seed, Some(res)));
-        }
-    });
+    // Adaptive per-chain timeout: calibrate CPU speed + available parallelism (capped at 6x),
+    // unless `SCULTA_FUZZ_TIMEOUT` supplies an exact override in seconds (#761).
+    let cal_t0 = Instant::now();
+    let mut cal_acc = 0u64;
+    for k in 0..200_000u64 {
+        cal_acc = cal_acc.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17);
+    }
+    std::hint::black_box(cal_acc);
+    let cal_ms = cal_t0.elapsed().as_secs_f64() * 1000.0;
+    let par = std::thread::available_parallelism().map_or(2, |n| n.get()) as f64;
+    let speed_factor = (cal_ms / 1.5).clamp(1.0, 4.0) * (4.0 / par.min(4.0)).clamp(1.0, 2.0);
+    let adaptive_scale = speed_factor.clamp(1.0, 6.0);
+    let env_timeout: Option<u64> = std::env::var("SCULTA_FUZZ_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let chain_timeout_s: u64 = env_timeout.unwrap_or_else(|| (20.0 * adaptive_scale).ceil() as u64);
+
+    let env_u64 = |key: &str, default: u64| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let first = env_u64("SCULTA_FUZZ_FIRST", 1);
+    let chains = env_u64("SCULTA_FUZZ_CHAINS", 300);
+    let trace = std::env::var_os("SCULTA_FUZZ_TRACE").is_some();
+    let (tx, rx) = channel::<(f64, Option<String>)>();
+    let worker = std::thread::Builder::new()
+        .name(WORKER.into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            for seed in first..first + chains {
+                let start = Instant::now();
+                let mut log = Vec::new();
+                let failure = match catch_unwind(AssertUnwindSafe(|| run_chain(seed, &mut log))) {
+                    Ok(Ok(())) => None,
+                    Ok(Err(why)) => Some(why),
+                    Err(payload) => {
+                        let text = payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()));
+                        Some(format!("panicked: {}", text.unwrap_or_default()))
+                    }
+                };
+                if trace {
+                    println!("chain {seed}: {log:#?}");
+                }
+                let failure = failure.map(|why| format!("chain seed {seed}: {why}\n  after {log:#?}"));
+                if tx.send((start.elapsed().as_secs_f64(), failure)).is_err() {
+                    return;
+                }
+            }
+        })
+        .expect("spawn chain worker");
+
     let mut failures: Vec<String> = Vec::new();
-    let mut finished = 0u64;
-    let mut current = 0u64;
-    let mut slowest = (0.0f64, 0u64);
-    let mut started = Instant::now();
-    while finished < chains {
-        let limit: u64 = std::env::var("SCULTA_FUZZ_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
-        match rx.recv_timeout(Duration::from_secs(limit)) {
-            Ok((seed, None)) => {
-                current = seed;
-                started = Instant::now();
+    let mut times: Vec<(u64, f64)> = Vec::new();
+    for current in first..first + chains {
+        match rx.recv_timeout(Duration::from_secs(chain_timeout_s)) {
+            Ok((seconds, failure)) => {
+                times.push((current, seconds));
+                failures.extend(failure);
             }
-            Ok((seed, Some(res))) => {
-                finished += 1;
-                let dt = started.elapsed().as_secs_f64();
-                if dt > slowest.0 {
-                    slowest = (dt, seed);
-                }
-                if let Err(e) = res {
-                    failures.push(e);
-                }
+            Err(RecvTimeoutError::Timeout) => {
+                eprintln!("chain seed {current} did not finish within {chain_timeout_s} s (hang); failures so far: {failures:#?}");
+                panic!("chain seed {current} did not finish within {chain_timeout_s} s (hang)");
             }
-            Err(_) => {
-                // The worker silences the panic hook, so print before panicking.
-                eprintln!("chain seed {current} did not finish within {limit} s (hang); failures so far: {failures:#?}");
-                panic!("chain seed {current} did not finish within {limit} s (hang)");
+            Err(RecvTimeoutError::Disconnected) => {
+                eprintln!("the worker died in chain seed {current}; failures so far: {failures:#?}");
+                panic!("the worker died in chain seed {current}");
             }
         }
     }
-    println!("chains={chains} slowest={:.2}s (seed {})", slowest.0, slowest.1);
-    for f in &failures {
-        eprintln!("FUZZ FAILURE: {f}");
-    }
+    worker.join().expect("chain worker");
+    drop(hook_guard);
     assert!(failures.is_empty(), "{} of {chains} chains failed:\n{}", failures.len(), failures.join("\n"));
-    let max_chain_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
-    assert!(slowest.0 < max_chain_s, "chain seed {} took {:.1}s (limit {max_chain_s:.0}s)", slowest.1, slowest.0);
+    let base_max_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
+    let max_chain_s = env_timeout.map_or(base_max_s * adaptive_scale, |t| t as f64);
+    times.retain(|&(_, seconds)| seconds >= max_chain_s);
+    assert!(times.is_empty(), "chains over the limit of {max_chain_s:.0} s, as (seed, seconds): {times:.1?}");
 }
 
-/// Same script, byte-identical exports in every format: across repeated runs (every HashMap gets
-/// a fresh random seed per instance, so iteration-order leaks show up in-process), across
-/// concurrent worker threads, and through the boolean's threaded path (>= 8,000 triangles).
+type Build = fn(&mut Scene) -> Result<(), Box<dyn std::error::Error>>;
+
+/// One part for every operation that sorts, hashes or splits its work between threads.
+const REPEATABLE_PARTS: [(&str, Build); 7] = [
+    ("housing", |s| {
+        s.add_box("housing", 3.0, 2.0, 1.2, Vec3::new(2.0, 0.0, 0.6))?;
+        s.bevel("housing", &EdgeSelector::Vertical, 0.25, 2)?;
+        s.shell("housing", 0.125, true)?;
+        s.add_cyl("vent", 0.3, 6.0, 20, Vec3::new(2.0, 0.0, 0.7), 'y')?;
+        s.boolean_parts("housing", "vent", BoolOp::Difference, false)?;
+        s.mirror("housing", 'x', false)?;
+        Ok(())
+    }),
+    ("lid", |s| {
+        s.add_box("lid", 3.0, 2.0, 0.6, Vec3::new(0.0, 5.0, 0.0))?;
+        s.inset("lid", &FaceSelector::Top, 0.25, -0.15)?;
+        s.extrude("lid", &FaceSelector::Bottom, 0.3, None)?;
+        Ok(())
+    }),
+    ("fence", |s| {
+        s.add_box("fence", 1.5, 0.5, 2.0, Vec3::new(0.0, -5.0, 0.0))?;
+        s.bevel("fence", &EdgeSelector::Vertical, 0.1, 3)?;
+        s.extrude("fence", &FaceSelector::Bottom, -0.4, None)?;
+        s.array_linear("fence", 4, Vec3::new(1.2, 0.0, 0.0), true)?;
+        Ok(())
+    }),
+    ("rosette", |s| {
+        s.add_box("rosette", 0.8, 0.4, 0.3, Vec3::new(1.0, 0.0, 5.0))?;
+        s.array_radial("rosette", 5, false)?;
+        Ok(())
+    }),
+    // 96 x 48 quads. A boolean of that many faces is shared between threads.
+    ("tyre", |s| {
+        s.add_torus("tyre", 1.4, 0.45, 96, 48, Vec3::new(0.0, 0.0, -5.0))?;
+        s.add_cyl("notch", 0.35, 0.8, 16, Vec3::new(0.11, 1.42, -4.73), 'z')?;
+        s.boolean_parts("tyre", "notch", BoolOp::Difference, false)?;
+        Ok(())
+    }),
+    ("tyre_far", |s| {
+        let near = std::sync::Arc::clone(s.get_part("tyre")?);
+        let far = sculta_core::ops::decimate_mesh(&near, 0.3, None, s.next_op())?;
+        s.set_part("tyre_far", far)?;
+        Ok(())
+    }),
+    ("knob", |s| {
+        s.add_cyl("knob", 0.6, 0.9, 10, Vec3::new(-5.0, 0.0, 0.0), 'x')?;
+        s.subsurf("knob", 2)?;
+        Ok(())
+    }),
+];
+
+/// Every file that a fresh scene with all of [`REPEATABLE_PARTS`] exports, by name.
+fn export_everything() -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    let mut files = std::collections::BTreeMap::new();
+    for (part, build) in REPEATABLE_PARTS {
+        build(&mut scene).unwrap_or_else(|e| panic!("{part}: {e}"));
+        let mesh = scene.get_part(part).expect("the part just built");
+        for format in ["step", "3mf", "stl", "obj", "glb"] {
+            let file = sculta_core::export::export_mesh_bytes(mesh, format);
+            files.insert(format!("{part}.{format}"), file.unwrap_or_else(|e| panic!("{part}.{format}: {e}")));
+        }
+    }
+    files.insert("all.glb".into(), scene.export_scene_glb_bytes(true).expect("a GLB of the scene"));
+    files
+}
+
 #[test]
 fn test_exports_are_byte_identical_across_runs_and_threads() {
-    use sculta_core::export::export_mesh_bytes;
-    fn build() -> Vec<(String, Vec<u8>)> {
-        let mut s = Scene::new();
-        s.strict_manifold = true;
-        s.add_box("enc", 2.4, 1.6, 1.0, Vec3::new(0.0, 0.0, 0.5)).unwrap();
-        s.bevel("enc", &EdgeSelector::Vertical, 0.15, 3).unwrap();
-        s.shell("enc", 0.15, true).unwrap();
-        s.add_cyl("hole", 0.25, 2.0, 24, Vec3::new(0.4, 0.0, 0.0), 'y').unwrap();
-        s.boolean_parts("enc", "hole", BoolOp::Difference, false).unwrap();
-        s.extrude("enc", &FaceSelector::Bottom, 0.2, None).unwrap();
-        s.mirror("enc", 'x', true).unwrap();
+    let reference = export_everything();
+    assert_eq!(reference.len(), 5 * REPEATABLE_PARTS.len() + 1);
+    // An STL header alone is 84 bytes. Two parts with the same file would be a mix-up.
+    assert!(reference.values().all(|file| file.len() > 84), "an empty export");
+    let distinct: std::collections::BTreeSet<&Vec<u8>> = reference.values().collect();
+    assert_eq!(distinct.len(), reference.len(), "two exports are the same file");
 
-        s.add_box("pocket", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
-        s.inset("pocket", &FaceSelector::Top, 0.3, -0.2).unwrap();
-        s.add_box("blk", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
-        s.bevel("blk", &EdgeSelector::Vertical, 0.2, 4).unwrap();
-        s.extrude("blk", &FaceSelector::Bottom, -0.25, None).unwrap();
-        s.array_linear("blk", 3, Vec3::new(1.5, 0.0, 0.0), true).unwrap();
-
-        // Dense torus (9,216 triangles): the boolean takes its two-thread path.
-        s.add_torus("ball", 1.0, 0.3, 96, 48, Vec3::ZERO).unwrap();
-        s.add_box("bite", 1.0, 1.1, 1.2, Vec3::new(1.0, 0.13, 0.07)).unwrap();
-        s.boolean_parts("ball", "bite", BoolOp::Difference, false).unwrap();
-        let ball = std::sync::Arc::clone(s.get_part("ball").unwrap());
-        let op = s.next_op();
-        let lod = sculta_core::ops::decimate_mesh(&ball, 0.4, None, op).unwrap();
-        s.set_part("lod", lod).unwrap();
-
-        s.add_cyl("knob", 0.5, 0.6, 12, Vec3::ZERO, 'z').unwrap();
-        s.subsurf("knob", 2).unwrap();
-
-        let mut out = Vec::new();
-        for part in ["enc", "pocket", "blk", "ball", "lod", "knob"] {
-            let m = s.get_part(part).unwrap();
-            for ext in ["glb", "obj", "stl", "3mf", "step"] {
-                out.push((format!("{part}.{ext}"), export_mesh_bytes(m, ext).unwrap()));
-            }
-        }
-        out.push(("scene.glb".into(), s.export_scene_glb_bytes(false).unwrap()));
-        out
-    }
-    let reference = build();
-    assert!(reference.iter().all(|(_, b)| b.len() > 80));
-    let compare = |other: &[(String, Vec<u8>)], label: &str| {
-        assert_eq!(reference.len(), other.len());
-        for ((name, a), (_, b)) in reference.iter().zip(other) {
-            assert!(a == b, "{name} differs between runs ({label}): {} vs {} bytes", a.len(), b.len());
-        }
-    };
-    for i in 0..2 {
-        compare(&build(), &format!("sequential replay {i}"));
-    }
-    for threads in [2usize, 4] {
-        let results: Vec<_> = std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..threads).map(|_| sc.spawn(build)).collect();
-            handles.into_iter().map(|h| h.join().expect("build must not panic")).collect()
+    // Alone twice, then two and four at once.
+    for at_once in [1, 1, 2, 4] {
+        let start = std::sync::Barrier::new(at_once);
+        let rebuild = || {
+            start.wait();
+            let again = export_everything();
+            let differs = |name: &&String| again.get(*name) != reference.get(*name);
+            reference.keys().filter(differs).cloned().collect::<Vec<_>>()
+        };
+        let changed: Vec<String> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..at_once).map(|_| scope.spawn(rebuild)).collect();
+            runs.into_iter().flat_map(|run| run.join().expect("a rebuild")).collect()
         });
-        for r in &results {
-            compare(r, &format!("{threads} concurrent threads"));
-        }
+        assert!(changed.is_empty(), "with {at_once} at once these changed: {changed:?}");
     }
 }
 
@@ -687,13 +864,19 @@ fn test_exports_are_byte_identical_across_runs_and_threads() {
 #[test]
 fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
     use sculta_core::export::export_mesh_bytes;
-    use sculta_core::import::{read_glb_bytes, read_obj_bytes, read_stl_bytes};
+    use sculta_core::import::{
+        import_mesh_bytes, read_glb_bytes, read_gltf_bytes, read_obj_bytes, read_stl_bytes,
+    };
     use sculta_core::primitives::make_box;
 
     let seed_mesh = make_box(2.0, 1.5, 1.0, 1);
     let valid_obj = export_mesh_bytes(&seed_mesh, "obj").expect("seed obj");
     let valid_stl = export_mesh_bytes(&seed_mesh, "stl").expect("seed stl");
     let valid_glb = export_mesh_bytes(&seed_mesh, "glb").expect("seed glb");
+    let valid_gltf = export_mesh_bytes(&seed_mesh, "gltf").expect("seed gltf");
+    let valid_3mf = export_mesh_bytes(&seed_mesh, "3mf").expect("seed 3mf");
+    let valid_ply = export_mesh_bytes(&seed_mesh, "ply").expect("seed ply");
+    let valid_off = export_mesh_bytes(&seed_mesh, "off").expect("seed off");
 
     let mut rng = Rng(0x2580_F022_CAFE_1234);
 
@@ -769,6 +952,10 @@ fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
         assert_mesh_safe("obj_edge", read_obj_bytes(edge));
         assert_mesh_safe("stl_edge", read_stl_bytes(edge));
         assert_mesh_safe("glb_edge", read_glb_bytes(edge));
+        assert_mesh_safe("gltf_edge", read_gltf_bytes(edge));
+        assert_mesh_safe("3mf_edge", import_mesh_bytes(edge, "3mf"));
+        assert_mesh_safe("ply_edge", import_mesh_bytes(edge, "ply"));
+        assert_mesh_safe("off_edge", import_mesh_bytes(edge, "off"));
     }
 
     for iter in 0..400 {
@@ -780,6 +967,20 @@ fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
 
         let glb_buf = mutate(&valid_glb, &mut rng);
         assert_mesh_safe(&format!("glb_{iter}"), read_glb_bytes(&glb_buf));
+
+        if iter < 200 {
+            let gltf_buf = mutate(&valid_gltf, &mut rng);
+            assert_mesh_safe(&format!("gltf_{iter}"), read_gltf_bytes(&gltf_buf));
+
+            let tmf_buf = mutate(&valid_3mf, &mut rng);
+            assert_mesh_safe(&format!("3mf_{iter}"), import_mesh_bytes(&tmf_buf, "3mf"));
+
+            let ply_buf = mutate(&valid_ply, &mut rng);
+            assert_mesh_safe(&format!("ply_{iter}"), import_mesh_bytes(&ply_buf, "ply"));
+
+            let off_buf = mutate(&valid_off, &mut rng);
+            assert_mesh_safe(&format!("off_{iter}"), import_mesh_bytes(&off_buf, "off"));
+        }
     }
 }
 

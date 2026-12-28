@@ -10,6 +10,7 @@ import { loadSculta } from "../lib/index.mjs";
 import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
 
 const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
+const WRITABLE_EXTS = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
 
 function stripPipeComments(code) {
   let out = "";
@@ -75,25 +76,47 @@ const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
 ).version;
 
-const scriptOptions = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--json] [--critique] [--raw-box] [--scene] [--pivot origin|center|base] [--smooth DEG]";
-const previewOptions = "[--size PX] [--view quad|front|back|right|left|top|iso]";
-const scriptUsage = `${scriptOptions} [--out|-o FILE] [--render PNG] [--draw SVG] ${previewOptions} [file|-]`;
-const commandUsage = new Map([
-  ["eval", `sculta eval ${scriptUsage}`],
-  ["lint", `sculta lint ${scriptUsage}`],
-  ["render", `sculta render ${scriptOptions} (--out|-o|--render) PNG [--draw SVG] ${previewOptions} [file|-]`],
-  ["draw", `sculta draw ${scriptOptions} (--out|-o|--draw) SVG [--render PNG] ${previewOptions} [file|-]`],
-  ["inspect", "sculta inspect [--unit|-u UNIT] [--yup|--no-yup] [--json] <file>"],
-  ["spec", "sculta spec [--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]"],
-  ["mcp", "sculta mcp [--root DIR]... [--log FILE]"],
-  ["version", "sculta version | sculta --version | sculta -V"],
-]);
+const optional = (...options) => options.map((option) => `[${option}]`).join(" ");
+
+/** Arguments of a command that evaluates a script and then writes the files named in `outputs`. */
+function scriptArguments(outputs) {
+  const evaluation = optional(
+    "--dialect|-d pipe|compact",
+    "--unit|-u UNIT",
+    "--strict|--no-strict",
+    "--json",
+    "--critique",
+    "--profile general|mechanical|print|visual",
+    "--raw-box",
+    "--scene",
+    "--pivot origin|center|base",
+    "--smooth DEG"
+  );
+  const picture = optional("--size PX", "--view quad|front|back|right|left|top|iso");
+  return `${evaluation} ${outputs} ${picture} ${optional("file|-")}`;
+}
+
+const anyOutput = optional("--out|-o FILE", "--render PNG", "--draw SVG");
+/** Usage line of every subcommand, in the order in which the help lists them. */
+const commandUsage = new Map(
+  Object.entries({
+    eval: scriptArguments(anyOutput),
+    lint: scriptArguments(anyOutput),
+    render: scriptArguments(`(--out|-o|--render PNG) ${optional("--draw SVG")}`),
+    draw: scriptArguments(`(--out|-o|--draw SVG) ${optional("--render PNG")}`),
+    inspect: `${optional("--unit|-u UNIT", "--yup|--no-yup", "--json")} <file>`,
+    spec: optional("--dialect|-d pipe|compact", "--topic|-t TOPIC | TOPIC", "--gbnf"),
+    mcp: `${optional("--root DIR")}... ${optional("--log FILE")}`,
+    version: "| sculta --version | sculta -V",
+  }).map(([command, rest]) => [command, `sculta ${command} ${rest}`])
+);
 
 function printHelp() {
   process.stdout.write(
     `sculta ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
-      `USAGE:\n  ${[...commandUsage.values()].join("\n  ")}\n` +
-      `  sculta help [subcommand]\n  sculta --help\n\n` +
+      `USAGE:\n` +
+      [...commandUsage.values(), "sculta help [subcommand]", "sculta --help"].map((line) => `  ${line}\n`).join("") +
+      `\n` +
       `KEY OPTIONS:\n` +
       `  --scene               Export/render/draw ALL named parts together\n` +
       `                        (default without --scene exports ONLY the last-modified part)\n` +
@@ -105,10 +128,11 @@ function printHelp() {
       `  --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n` +
       `  --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n` +
       `  --critique            Run deterministic craftsmanship lint & assembly contact checks\n` +
+      `  --profile PROFILE     Lint threshold profile: general|mechanical|print|visual (default: general)\n` +
       `  --json                Emit machine-readable JSON observation to stdout\n\n` +
       `EXAMPLES:\n` +
       `  sculta eval --scene --out scene.glb --render preview.png scene.sculta\n` +
-      `  sculta spec --topic deform   # also: curves, uv, remesh, scene\n\n` +
+      `  sculta spec --topic patterns # also: deform, curves, uv, remesh, scene, stdlib, limits\n\n` +
       `EXIT CODES:\n` +
       `  0  Success\n` +
       `  1  Script, I/O, or export error\n` +
@@ -117,6 +141,7 @@ function printHelp() {
   );
 }
 
+/** Bad command line: reported on stderr with exit code 2, whatever the output format. */
 class UsageError extends Error {}
 
 function usageErr(msg) {
@@ -124,11 +149,12 @@ function usageErr(msg) {
 }
 
 function requireVal(args, i, flag, hint) {
-  const value = args[i + 1];
-  if (value === undefined || value.trim() === "" || /^(?:--|-[A-Za-z]$)/.test(value)) {
+  const val = args[i + 1];
+  const looksLikeFlag = val !== undefined && (val.startsWith("--") || /^-[A-Za-z]$/.test(val));
+  if (val === undefined || val.trim() === "" || looksLikeFlag) {
     usageErr(`${flag} requires ${hint}`);
   }
-  return value;
+  return val;
 }
 
 async function readStdin() {
@@ -139,21 +165,36 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
+/**
+ * Why the engine cannot write format `ext`, or null when it can. The engine words the refusal
+ * itself, so its conversion hints reach the caller.
+ */
+function exportRefusal(session, ext, wholeScene) {
+  const encoder = wholeScene ? "exportSceneBytes" : "exportBytes";
+  try {
+    session[encoder](ext);
+    return null;
+  } catch (reason) {
+    return reason instanceof Error ? reason.message : String(reason);
+  }
+}
+
 function isHelp(arg) {
   return arg === "--help" || arg === "-h";
 }
 
-function unknownCommand(cmd) {
-  if (cmd === "docs") {
+function unknownCommand(name) {
+  if (name === "docs") {
     usageErr("unknown subcommand 'docs'. Run `sculta spec` for the language reference or `sculta --help` for usage.");
   }
-  usageErr(`unknown subcommand '${cmd}'. Run \`sculta --help\`.`);
+  usageErr(`unknown subcommand '${name}'. Run \`sculta --help\`.`);
 }
 
 async function main() {
   const args = process.argv.slice(2);
-  const [cmd, topic] = args;
-  if (cmd === undefined || isHelp(cmd) || (cmd === "help" && (topic === undefined || isHelp(topic) || topic === "help"))) {
+  const cmd = args[0];
+  const fullHelp = cmd === "help" && (args.length === 1 || args[1] === "help" || isHelp(args[1]));
+  if (args.length === 0 || isHelp(cmd) || fullHelp) {
     printHelp();
     return;
   }
@@ -161,9 +202,9 @@ async function main() {
   const end = args.indexOf("--", 1);
   const helpFlag = args.slice(1, end === -1 ? args.length : end).some(isHelp);
   if (cmd === "help" || (cmd !== "--version" && cmd !== "-V" && helpFlag)) {
-    const command = cmd === "help" ? topic : cmd;
-    const usage = commandUsage.get(command);
-    if (usage === undefined) unknownCommand(command);
+    const topic = cmd === "help" ? args[1] : cmd;
+    const usage = commandUsage.get(topic);
+    if (!usage) unknownCommand(topic);
     process.stdout.write(`USAGE:\n  ${usage}\n\n  -h, --help  Print this help\n`);
     return;
   }
@@ -190,7 +231,7 @@ async function main() {
       if (a === "--dialect" || a === "-d") {
         dialect = requireVal(args, i++, a, "value (pipe|compact)");
       } else if (a === "--topic" || a === "-t") {
-        topic = requireVal(args, i++, a, "value (deform|curves|uv|remesh|scene)");
+        topic = requireVal(args, i++, a, "value (patterns|deform|curves|uv|remesh|scene|stdlib|limits)");
       } else if (a === "--gbnf") {
         gbnf = true;
       } else if (a.startsWith("-")) {
@@ -296,6 +337,7 @@ async function main() {
   let unit = null;
   let strict = true;
   let critique = isLintCmd;
+  let lintProfile = "general";
   let includeRawBox = false;
   let asJson = false;
   let exportScene = false;
@@ -308,6 +350,10 @@ async function main() {
   let renderView = "quad";
   let inFile = null;
   let optionsEnded = false;
+  const setInput = (path) => {
+    if (inFile !== null) usageErr(`unexpected extra input file '${path}' (only one script file is accepted)`);
+    inFile = path;
+  };
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -316,8 +362,7 @@ async function main() {
       continue;
     }
     if (optionsEnded) {
-      if (inFile !== null) usageErr(`unexpected extra input file '${a}' (only one script file is accepted)`);
-      inFile = a;
+      setInput(a);
       continue;
     }
     if (a === "--dialect" || a === "-d") {
@@ -354,6 +399,11 @@ async function main() {
       strict = false;
     } else if (a === "--critique") {
       critique = true;
+    } else if (a === "--profile") {
+      lintProfile = requireVal(args, i++, a, "value (general|mechanical|print|visual)").trim().toLowerCase();
+      if (!["general", "default", "mechanical", "mech", "print", "dfm", "visual", "prop", "asset"].includes(lintProfile)) {
+        usageErr(`unknown lint profile '${lintProfile}' (expected general, mechanical, print, or visual)`);
+      }
     } else if (a === "--raw-box") {
       includeRawBox = true;
     } else if (a === "--json") {
@@ -373,14 +423,12 @@ async function main() {
       }
     } else if (a.startsWith("-") && a !== "-") {
       usageErr(`unknown flag '${a}'. Run 'sculta --help'.`);
-    } else if (inFile !== null) {
-      usageErr(`unexpected extra input file '${a}' (only one script file is accepted)`);
     } else {
-      inFile = a;
+      setInput(a);
     }
   }
 
-  if (inFile === "") usageErr("empty input path (use - for stdin)");
+  if (inFile === "") usageErr("empty input path (use '-' to read the script from stdin)");
   if (cmd === "render" && !renderPath) {
     usageErr("'sculta render' requires '--out preview.png'");
   }
@@ -414,20 +462,12 @@ async function main() {
     await preloadLocalAssets(session, src);
     obs = session.eval(src, { dialect, strict });
 
-    // Ask the engine for its format-specific diagnostic before opening any file.
-    // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
-    if (outPaths.length > 1) {
-      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
-      for (const path of outPaths) {
-        const ext = extname(path).slice(1).toLowerCase();
-        if (supported.has(ext)) continue;
-        try {
-          if (exportScene) session.exportSceneBytes(ext);
-          else session.exportBytes(ext);
-        } catch (err) {
-          throw new Error(`${path}: ${err.message}`);
-        }
-      }
+    // With several outputs, refuse an unwritable format before the first file is replaced.
+    const checkedPaths = outPaths.length > 1 ? outPaths : [];
+    for (const outPath of checkedPaths) {
+      const ext = extname(outPath).slice(1).toLowerCase();
+      const refusal = WRITABLE_EXTS.has(ext) ? null : exportRefusal(session, ext, exportScene);
+      if (refusal !== null) throw new Error(`${outPath}: ${refusal}`);
     }
 
     const partCount = Object.keys(obs.parts ?? {}).length;
@@ -481,10 +521,11 @@ async function main() {
       await writeFile(drawPath, svgData);
     }
 
-    const lintRep = critique ? session.lint({ includeRawBox }) : null;
+    const lintRep = critique ? session.lint({ includeRawBox, profile: lintProfile }) : null;
     if (isLintCmd) {
       if (asJson) {
-        process.stdout.write(JSON.stringify({ ...lintRep, warnings: obs.warnings, boolean_approximate: obs.boolean_approximate }) + "\n");
+        const { warnings = [], boolean_approximate } = obs;
+        process.stdout.write(JSON.stringify({ ...lintRep, warnings, boolean_approximate }) + "\n");
       } else {
         process.stdout.write((lintRep.text ?? "") + "\n");
         for (const warning of obs.warnings ?? []) process.stderr.write(`WARN: ${warning}\n`);
@@ -518,6 +559,6 @@ async function main() {
 
 main().catch((err) => {
   process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
-  // Let Node finish closing the redirected streams, including on Windows.
+  // Let the process drain its pipes: process.exit() can cut off output that is still being written.
   process.exitCode = err instanceof UsageError ? 2 : 1;
 });

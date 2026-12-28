@@ -5,72 +5,9 @@
 
 use crate::analytic::SurfaceRef;
 use crate::math::Vec3;
-use crate::mesh::{edge_key, PolyMesh};
+use crate::mesh::{axis_slot, edge_key, has_extent, PolyMesh};
 use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
-
-/// Propagation direction in the local XY plane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaveMotion {
-    X,
-    Y,
-    Radial,
-}
-
-/// Sample a bounded Gaussian pulse at each point, without changing topology.
-/// The caller can apply these signed heights along Z or a chosen direction.
-/// `travel` is the crest distance from `origin` (time times speed).
-/// The pulse is zero at both edges of its half-width. Repetition uses a
-/// symmetric period of two half-widths, including for negative distances.
-///
-/// The single pulse follows Blender's MOD_wave.cc, waveModifier_do, with
-/// narrowness 1.5 (Blender Authors, GPL-2.0-or-later, fbe6228777e7).
-/// Coordinates are rounded before subtraction to match single-precision input.
-pub fn wave_heights(
-    points: &[Vec3],
-    motion: WaveMotion,
-    origin: Vec3,
-    travel: f32,
-    half_width: f32,
-    height: f32,
-    repeat: bool,
-) -> Result<Vec<f32>, String> {
-    let period = 2.0 * half_width;
-    let [ox, oy, _] = origin.to_f32_array();
-    if !origin.is_finite()
-        || !(half_width > 0.0 && period.is_finite())
-        || ![ox, oy, travel, height].iter().all(|v| v.is_finite())
-    {
-        return Err("expected finite wave parameters and positive half-width".into());
-    }
-    let pulse = |s: f32| (-(s * 1.5).powi(2)).exp();
-    let boundary = pulse(half_width);
-    points
-        .iter()
-        .map(|p| {
-            let [x, y, _] = p.to_f32_array();
-            let (dx, dy) = (x - ox, y - oy);
-            let phase = match motion {
-                WaveMotion::X => dx,
-                WaveMotion::Y => dy,
-                WaveMotion::Radial => (dx * dx + dy * dy).sqrt(),
-            } - travel;
-            let s = if repeat {
-                (phase + half_width).rem_euclid(period) - half_width
-            } else {
-                phase
-            };
-            if !p.is_finite() || !s.is_finite() {
-                return Err("invalid wave sample".into());
-            }
-            Ok(if s.abs() >= half_width {
-                0.0
-            } else {
-                height * (pulse(s) - boundary)
-            })
-        })
-        .collect()
-}
 
 fn taper_point(v: Vec3, axis: char, c: Vec3, sc: f64) -> Vec3 {
     let rel = v - c;
@@ -89,9 +26,7 @@ fn taper_point(v: Vec3, axis: char, c: Vec3, sc: f64) -> Vec3 {
 ///
 /// No subdivision or attribute changes. The caller must validate the resulting
 /// faces before applying these positions to a mesh.
-pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<Vec3>, String> {
-    taper_with_limits(mesh, axis, factor, (0., f64::MAX))
-}
+
 
 /// Apply an inclusive section scale interval in addition to the positive
 /// scale requirement. Reject the operation rather than clamping a section.
@@ -401,23 +336,27 @@ pub fn solidify_mesh(
     // Compute angle-weighted vertex pseudonormals & even-thickness miter scale factor
     let nv = mesh.verts.len();
     let mut v_norm = vec![Vec3::ZERO; nv];
-    let mut v_face_normals: Vec<Vec<Vec3>> = vec![Vec::new(); nv];
+    let mut v_face_normals: Vec<SmallVec<[Vec3; 6]>> = vec![SmallVec::new(); nv];
+    let mut keep_normals: Vec<Vec3> = Vec::with_capacity(keep_faces.len());
 
     for &fi in &keep_faces {
         let f = &mesh.faces[fi];
         let fnrm = mesh.face_normal(fi);
+        keep_normals.push(fnrm);
         if fnrm.len_sq() < 1e-12 { continue; }
         let k = f.verts.len();
-        for ci in 0..k {
-            let vi = f.verts[ci];
-            let p = mesh.verts[vi];
-            let prev = mesh.verts[f.verts[(ci + k - 1) % k]];
-            let next = mesh.verts[f.verts[(ci + 1) % k]];
-            let e1 = (prev - p).normalized();
-            let e2 = (next - p).normalized();
-            let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
-            v_norm[vi] += fnrm * ang;
-            v_face_normals[vi].push(fnrm);
+        if k >= 3 {
+            let mut e1 = (mesh.verts[f.verts[k - 1]] - mesh.verts[f.verts[0]]).normalized();
+            for ci in 0..k {
+                let vi = f.verts[ci];
+                let p = mesh.verts[vi];
+                let next = mesh.verts[f.verts[if ci + 1 < k { ci + 1 } else { 0 }]];
+                let e2 = (next - p).normalized();
+                let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+                v_norm[vi] += fnrm * ang;
+                v_face_normals[vi].push(fnrm);
+                e1 = -e2;
+            }
         }
     }
 
@@ -445,6 +384,8 @@ pub fn solidify_mesh(
     let inner_fac = (off - 1.0) * 0.5;
 
     let mut out = PolyMesh::new();
+    out.verts.reserve(nv * 2);
+    out.faces.reserve(keep_faces.len() * 2 + 16);
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
@@ -486,12 +427,15 @@ pub fn solidify_mesh(
         }
     }
 
-    // Track directed boundary edges of the kept face set so we bridge the rim deterministically
-    let mut dir_count: std::collections::BTreeMap<(usize, usize), usize> =
-        std::collections::BTreeMap::new();
+    // Track directed boundary edges of the kept face set via O(V + E) counting buckets (zero BTreeMap).
+    let outer_tag = crate::mesh::Tag::from("outer");
+    let cavity_tag = crate::mesh::Tag::from("cavity");
+    let rim_tag = crate::mesh::Tag::from("rim");
+    let mut edge_counts = vec![0u32; nv];
+    let mut total_he = 0usize;
     let mut has_pinched_face = false;
     let mut turned_inside_out = false;
-    for &fi in &keep_faces {
+    for (kfi, &fi) in keep_faces.iter().enumerate() {
         let f = &mesh.faces[fi];
         let k = f.verts.len();
         // Outer shell face (original winding)
@@ -501,7 +445,7 @@ pub fn solidify_mesh(
             ov.push(outer_map[vi].expect("kept-face vertex mapped to outer shell"));
             iv.push(inner_map[vi].expect("kept-face vertex mapped to inner shell"));
         }
-        let ofi = out.add_face(ov, op_id, Some("outer"));
+        let ofi = out.add_face_with_tag(ov, op_id, Some(&outer_tag));
         out.faces[ofi].mat_id = f.mat_id;
         for t in &f.tags { out.faces[ofi].add_tag(t.clone()); }
         if let Some(sr) = f.surface {
@@ -517,7 +461,7 @@ pub fn solidify_mesh(
 
         // Inner shell face (reversed winding)
         iv.reverse();
-        let ifi = out.add_face(iv, op_id, Some("cavity"));
+        let ifi = out.add_face_with_tag(iv, op_id, Some(&cavity_tag));
         out.faces[ifi].mat_id = f.mat_id;
         if let Some(sr) = f.surface {
             let iid = if sr.same_sense {
@@ -531,7 +475,7 @@ pub fn solidify_mesh(
         }
 
         // Guard against excessive thickness folding/inverting outer or inner offset faces
-        let orig_n = mesh.face_normal(fi);
+        let orig_n = keep_normals[kfi];
         if orig_n.len_sq() > 1e-12 {
             let out_n = out.face_normal(ofi);
             let in_n = out.face_normal(ifi);
@@ -570,8 +514,9 @@ pub fn solidify_mesh(
 
         for ci in 0..k {
             let a = f.verts[ci];
-            let b = f.verts[(ci + 1) % k];
-            *dir_count.entry((a, b)).or_insert(0) += 1;
+            let b = f.verts[if ci + 1 < k { ci + 1 } else { 0 }];
+            edge_counts[a.min(b)] += 1;
+            total_he += 1;
 
             // A rim can fold past the axis without flipping a face normal or
             // producing a detectable intersection. Check before welding changes
@@ -587,16 +532,81 @@ pub fn solidify_mesh(
         }
     }
 
-    // Bridge every naked boundary half-edge (a -> b where (b -> a) is absent) with a rim quad
-    for (&(a, b), &cnt) in &dir_count {
-        if cnt == 1 && !dir_count.contains_key(&(b, a)) {
-            let oa = outer_map[a].expect("boundary vertex mapped to outer shell");
-            let ob = outer_map[b].expect("boundary vertex mapped to outer shell");
-            let ib = inner_map[b].expect("boundary vertex mapped to inner shell");
-            let ia = inner_map[a].expect("boundary vertex mapped to inner shell");
-            // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib)
-            out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
+    // Bridge every naked boundary half-edge (a -> b used once where b -> a is absent) in ascending (a, b) order.
+    let mut fill = vec![0u32; nv];
+    let mut acc = 0u32;
+    for u in 0..nv {
+        fill[u] = acc;
+        acc += edge_counts[u];
+    }
+    let mut grouped: Vec<(u32, u8)> = vec![(0, 0); total_he];
+    for &fi in &keep_faces {
+        let fv = &mesh.faces[fi].verts;
+        let k = fv.len();
+        for ci in 0..k {
+            let a = fv[ci];
+            let b = fv[if ci + 1 < k { ci + 1 } else { 0 }];
+            let (u, v, dir_bit) = if a <= b { (a, b, 1u8) } else { (b, a, 2u8) };
+            let pos = fill[u] as usize;
+            fill[u] = (pos + 1) as u32;
+            grouped[pos] = (v as u32, dir_bit);
         }
+    }
+    let mut rim_edges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (u, &end_u32) in fill.iter().enumerate() {
+        let end = end_u32 as usize;
+        let bucket = &mut grouped[start..end];
+        start = end;
+        if bucket.is_empty() {
+            continue;
+        }
+        if bucket.len() <= 16 {
+            for idx in 1..bucket.len() {
+                let cur = bucket[idx];
+                let mut j = idx;
+                while j > 0 && bucket[j - 1].0 > cur.0 {
+                    bucket[j] = bucket[j - 1];
+                    j -= 1;
+                }
+                bucket[j] = cur;
+            }
+        } else {
+            bucket.sort_unstable_by_key(|&(v, _)| v);
+        }
+        let mut i = 0;
+        let len = bucket.len();
+        while i < len {
+            let v = bucket[i].0 as usize;
+            let mut fwd = 0u32;
+            let mut rev = 0u32;
+            let mut j = i;
+            while j < len && bucket[j].0 as usize == v {
+                if bucket[j].1 == 1 {
+                    fwd += 1;
+                } else {
+                    rev += 1;
+                }
+                j += 1;
+            }
+            if u != v {
+                if fwd == 1 && rev == 0 {
+                    rim_edges.push((u, v));
+                } else if rev == 1 && fwd == 0 {
+                    rim_edges.push((v, u));
+                }
+            }
+            i = j;
+        }
+    }
+    rim_edges.sort_unstable();
+    for (a, b) in rim_edges {
+        let oa = outer_map[a].expect("boundary vertex mapped to outer shell");
+        let ob = outer_map[b].expect("boundary vertex mapped to outer shell");
+        let ib = inner_map[b].expect("boundary vertex mapped to inner shell");
+        let ia = inner_map[a].expect("boundary vertex mapped to inner shell");
+        // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib)
+        out.add_face_with_tag(smallvec![ob, oa, ia, ib], op_id, Some(&rim_tag));
     }
 
     if has_pinched_face {
@@ -605,10 +615,13 @@ pub fn solidify_mesh(
     }
 
     out.ensure_outward_winding();
-    if out.faces.len() <= 8_000 && crate::boolean::has_self_intersections(&out) {
-        return Err(format!(
-            "solidify thickness ({thickness}) produces a self-intersecting shell; reduce thickness"
-        ));
+    if out.faces.len() <= 8_000 {
+        if crate::boolean::has_self_intersections(&out) {
+            return Err(format!(
+                "solidify thickness ({thickness}) produces a self-intersecting shell; reduce thickness"
+            ));
+        }
+        out.add_certificates(true, false);
     }
     if turned_inside_out {
         return Err(format!(
@@ -1072,6 +1085,8 @@ fn solidify_trimmed_z_caps(
     }
 
     let mut out = PolyMesh::new();
+    out.verts.reserve(nv * 2);
+    out.faces.reserve(keep_faces.len() * 2 + 16);
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
@@ -1150,7 +1165,7 @@ fn solidify_trimmed_z_caps(
 /// x, y or z in either case, as mirror and align take it. Any other letter used to mean z.
 fn check_axis(axis: char) -> Result<(), String> {
     match axis.to_ascii_lowercase() {
-        'x' | 'y' | 'z' => Ok(()),
+        'x'..='z' => Ok(()),
         _ => Err(format!("invalid deform axis '{axis}' (use x, y, z)")),
     }
 }
@@ -1216,7 +1231,65 @@ fn restore_deformed_shell_winding(mesh: &mut PolyMesh, pre_shells: &[(Vec<usize>
     }
 }
 
-/// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`) matching Blender's SimpleDeform math.
+/// Linear affine shear along `axis`, displacing vertices along `dir` by `(coord(axis) - min_axis) * factor`.
+/// Keeps the `min_axis` face planted while leaning the part along `dir`, preserving volume and watertightness.
+pub fn deform_shear(
+    mesh: &PolyMesh,
+    axis: char,
+    dir: char,
+    factor: f64,
+    subdivs: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    check_axis(axis)?;
+    check_axis(dir)?;
+    let ax = axis.to_ascii_lowercase();
+    let dr = dir.to_ascii_lowercase();
+    if ax == dr {
+        return Err(format!(
+            "deform('shear'): shear direction '{dir}' must differ from axis '{axis}'"
+        ));
+    }
+    if !factor.is_finite() {
+        return Err(format!(
+            "deform('shear'): factor must be finite (got {factor})"
+        ));
+    }
+    if mesh.faces.is_empty() {
+        return Err("deform: empty mesh".into());
+    }
+    let mut out = if subdivs > 0 {
+        subdivide_across_axis(mesh, axis, subdivs.clamp(2, 24), op_id)
+    } else {
+        let mut cloned = mesh.clone();
+        cloned.clear_surfaces();
+        cloned
+    };
+    let pre_shells = capture_shell_signs(&out);
+    let bb = out.aabb();
+    let min_t = match ax {
+        'x' => bb.min.x,
+        'y' => bb.min.y,
+        _ => bb.min.z,
+    };
+    for v in &mut out.verts {
+        let t = match ax {
+            'x' => v.x,
+            'y' => v.y,
+            _ => v.z,
+        };
+        let shift = (t - min_t) * factor;
+        match dr {
+            'x' => v.x += shift,
+            'y' => v.y += shift,
+            _ => v.z += shift,
+        }
+    }
+    restore_deformed_shell_winding(&mut out, &pre_shells);
+    Ok(out)
+}
+
+/// Global non-linear deformations (`bend`, `twist`, `taper`, `shear`) along one axis, after Barr (SIGGRAPH 1984).
 pub fn deform_simple(
     mesh: &PolyMesh,
     mode: &str,
@@ -1226,6 +1299,13 @@ pub fn deform_simple(
     subdivs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    if mode.eq_ignore_ascii_case("shear") {
+        let default_dir = match axis.to_ascii_lowercase() {
+            'x' | 'y' => 'z',
+            _ => 'x',
+        };
+        return deform_shear(mesh, axis, default_dir, factor, subdivs, op_id);
+    }
     check_axis(axis)?;
     if mesh.faces.is_empty() {
         return Err("deform: empty mesh".into());
@@ -1279,7 +1359,7 @@ pub fn deform_simple(
                     _ => (v.z - min_t) / span_t,
                 };
                 let sc = (1.0 + k * u).max(0.05);
-                *v = taper_point(*v, axis, c, sc);
+                *v = taper_point_about(*v, c, axis, sc);
             }
         }
         "bend" => {
@@ -1315,7 +1395,7 @@ pub fn deform_simple(
                 }
             }
         }
-        other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper|curve|lattice)")),
+        other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper|shear|curve|lattice)")),
     }
 
     restore_deformed_shell_winding(&mut out, &pre_shells);
@@ -1539,5 +1619,856 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
         *v = c0 * (1.0 - t) + c1 * t;
     }
     restore_deformed_shell_winding(&mut out, &pre_shells);
+    Ok(out)
+}
+
+#[inline]
+fn taper_point_about(p: Vec3, origin: Vec3, axis: char, scale: f64) -> Vec3 {
+    let rel = p - origin;
+    match axis {
+        'x' | 'X' => Vec3::new(p.x, origin.y + rel.y * scale, origin.z + rel.z * scale),
+        'y' | 'Y' => Vec3::new(origin.x + rel.x * scale, p.y, origin.z + rel.z * scale),
+        _ => Vec3::new(origin.x + rel.x * scale, origin.y + rel.y * scale, p.z),
+    }
+}
+
+/// Vertex positions after a linear taper along `axis`, without cutting or changing the mesh.
+///
+/// The cross-section at coordinate `s` on the axis is scaled by `1 + factor * s / L`, with `L`
+/// the mesh's extent there. The scale is about the axis through the local origin, so it is 1 at
+/// `s = 0`, not at the mesh centre; the coordinate on the axis itself is returned unchanged.
+///
+/// Fails for a bad axis, a non-finite factor or vertex, an empty mesh, no extent on the axis, and
+/// a taper that would shrink any vertex's cross-section to nothing or turn it inside out.
+pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<Vec3>, String> {
+    let slot = axis_slot(axis)
+        .ok_or_else(|| format!("taper_positions: axis must be x, y or z (got '{axis}')"))?;
+    let fail = |problem: String| Err(format!("taper_positions: {problem}"));
+    if !factor.is_finite() {
+        return fail("factor must be finite".into());
+    }
+    if mesh.verts.is_empty() {
+        return fail("empty mesh".into());
+    }
+    let bb = mesh.aabb();
+    let [lo, hi] = [bb.min, bb.max].map(|corner| corner.to_array()[slot]);
+    if !has_extent(lo, hi) {
+        return fail(format!("the mesh has no extent along {axis}"));
+    }
+
+    let slope = factor / (hi - lo);
+    let scales: Vec<f64> = mesh.verts.iter().map(|p| 1.0 + slope * p.to_array()[slot]).collect();
+    let scaled_verts = || mesh.verts.iter().copied().zip(scales.iter().copied());
+    let unusable = |(p, scale): (Vec3, f64)| !p.is_finite() || !scale.is_finite() || scale <= 0.0;
+    if let Some(v) = scaled_verts().position(unusable) {
+        return fail(format!("vertex {v} would be scaled by {}", scales[v]));
+    }
+    Ok(scaled_verts()
+        .map(|(p, scale)| taper_point_about(p, Vec3::ZERO, axis, scale))
+        .collect())
+}
+
+/// Direction in which the pulse of [`wave_heights`] travels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaveMotion {
+    /// Straight fronts moving both ways along X.
+    X,
+    /// Straight fronts moving both ways along Y.
+    Y,
+    /// Circular fronts in the XY plane.
+    XY,
+}
+
+impl WaveMotion {
+    /// How far a front has travelled when it reaches the point at `offset` from the origin.
+    fn distance(self, offset: Vec3) -> f64 {
+        match self {
+            Self::X => offset.x.abs(),
+            Self::Y => offset.y.abs(),
+            Self::XY => offset.x.hypot(offset.y),
+        }
+    }
+}
+
+/// Height at each of `points` of a bump that has travelled `offset` from `origin`, or of an
+/// endless train of such bumps with `repeat`.
+///
+/// With `u` the distance from the origin along `motion` minus `offset`, the height is
+/// `height * (exp(-(k u)^2) - exp(-(k width)^2))` for `|u| < width` and exactly 0 from there on,
+/// so the bump meets the flat surface without a step. `height` may be negative. With `repeat`,
+/// `u` is first brought into one period of twice the width, centred on zero.
+///
+/// `k` is fixed at 1.5 per model unit. The shape therefore depends on the size of the model, and
+/// the crest is `height * (1 - exp(-(1.5 * width)^2))`, below `height` and much below it for a
+/// narrow bump.
+///
+/// Fails for a width that is not positive and for non-finite input or results.
+pub fn wave_heights(
+    points: &[Vec3],
+    motion: WaveMotion,
+    origin: Vec3,
+    offset: f64,
+    width: f64,
+    height: f64,
+    repeat: bool,
+) -> Result<Vec<f32>, String> {
+    const STEEPNESS: f64 = 1.5;
+    if !origin.is_finite() || !offset.is_finite() || !height.is_finite() {
+        return Err("wave_heights: origin, offset and height must be finite".into());
+    }
+    if !width.is_finite() || width <= 0.0 {
+        return Err(format!("wave_heights: width must be finite and positive (got {width})"));
+    }
+    let period = 2.0 * width;
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let mut u = motion.distance(p - origin) - offset;
+            if !p.is_finite() || !u.is_finite() {
+                return Err(format!("wave_heights: point {i} is not finite or too far away"));
+            }
+            if repeat {
+                // The remainder and the shift by one period are both exact in floating point, so
+                // equal phases give equal heights in every period.
+                u %= period;
+                if u.abs() > width {
+                    u -= period.copysign(u);
+                }
+            }
+            let u = u.abs();
+            if u >= width {
+                return Ok(0.0);
+            }
+            // The difference of the two exponentials with the first factored out. Unlike the plain
+            // difference it does not cancel for narrow pulses or near the edge.
+            let crest = (-(STEEPNESS * u).powi(2)).exp();
+            let drop = (-(STEEPNESS * (width - u)) * (STEEPNESS * (width + u))).exp_m1();
+            let value = (-height * crest * drop) as f32;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(format!("wave_heights: the height at point {i} is out of range"))
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn noise_grad3(ix: i64, iy: i64, iz: i64, seed: u64, dx: f64, dy: f64, dz: f64) -> f64 {
+    // Hash integer lattice corner with SplitMix64 (pure integer ops -> identical bits native & WASM).
+    let mut h = seed ^ 0x243F_6A88_85A3_08D3;
+    h = splitmix64(h ^ (ix as u64));
+    h = splitmix64(h ^ (iy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    h = splitmix64(h ^ (iz as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    // Ken Perlin's 12 improved 3D cube-edge gradient directions.
+    match (h & 15) as u8 {
+        0 | 12 => dx + dy,
+        1 | 13 => -dx + dy,
+        2 => dx - dy,
+        3 => -dx - dy,
+        4 => dx + dz,
+        5 => -dx + dz,
+        6 => dx - dz,
+        7 => -dx - dz,
+        8 => dy + dz,
+        9 | 14 => -dy + dz,
+        10 => dy - dz,
+        _ => -dy - dz,
+    }
+}
+
+#[inline]
+fn perlin_fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Deterministic improved Perlin 3D gradient noise in `[0.0, 1.0]` using SplitMix64 lattice hashing (#463).
+///
+/// Uses only `+`, `-`, `*`, and `floor` so native and WASM builds return identical bits. A fixed
+/// irrational offset keeps whole-number grid coordinates `(i, j, 0)` off the zero-crossing lattice.
+pub fn noise3(x: f64, y: f64, z: f64, seed: u64) -> f64 {
+    // Fixed irrational offset so integer grids do not collapse to 0.5.
+    let px = x + 0.314_159_265_358_979_3;
+    let py = y + 0.271_828_182_845_904_5;
+    let pz = z + 0.161_803_398_874_989_5;
+
+    let xi = px.floor() as i64;
+    let yi = py.floor() as i64;
+    let zi = pz.floor() as i64;
+    let xf = px - (xi as f64);
+    let yf = py - (yi as f64);
+    let zf = pz - (zi as f64);
+
+    let u = perlin_fade(xf);
+    let v = perlin_fade(yf);
+    let w = perlin_fade(zf);
+
+    let n000 = noise_grad3(xi, yi, zi, seed, xf, yf, zf);
+    let n100 = noise_grad3(xi + 1, yi, zi, seed, xf - 1.0, yf, zf);
+    let n010 = noise_grad3(xi, yi + 1, zi, seed, xf, yf - 1.0, zf);
+    let n110 = noise_grad3(xi + 1, yi + 1, zi, seed, xf - 1.0, yf - 1.0, zf);
+    let n001 = noise_grad3(xi, yi, zi + 1, seed, xf, yf, zf - 1.0);
+    let n101 = noise_grad3(xi + 1, yi, zi + 1, seed, xf - 1.0, yf, zf - 1.0);
+    let n011 = noise_grad3(xi, yi + 1, zi + 1, seed, xf, yf - 1.0, zf - 1.0);
+    let n111 = noise_grad3(xi + 1, yi + 1, zi + 1, seed, xf - 1.0, yf - 1.0, zf - 1.0);
+
+    let x00 = n000 + u * (n100 - n000);
+    let x10 = n010 + u * (n110 - n010);
+    let x01 = n001 + u * (n101 - n001);
+    let x11 = n011 + u * (n111 - n011);
+    let y0 = x00 + v * (x10 - x00);
+    let y1 = x01 + v * (x11 - x01);
+    let val = y0 + w * (y1 - y0);
+    (0.5 + 0.5 * val).clamp(0.0, 1.0)
+}
+
+/// Zero-centered multi-octave fractal Brownian motion in `[-1.0, 1.0]` (#771, #463).
+pub fn fbm3(p: Vec3, octaves: usize, seed: u64) -> f64 {
+    let octs = octaves.clamp(1, 12);
+    let mut sum = 0.0;
+    let mut amp = 1.0;
+    let mut freq = 1.0;
+    let mut norm = 0.0;
+    for oct in 0..octs {
+        let s = splitmix64(seed.wrapping_add((oct as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let n = 2.0 * noise3(p.x * freq, p.y * freq, p.z * freq, s) - 1.0;
+        sum += amp * n;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.0;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Displace every shared vertex along its area-weighted outward normal by
+/// `amount * fbm3(p * scale, octaves, seed)` (#771, #463).
+pub fn deform_noise(
+    mesh: &PolyMesh,
+    amount: f64,
+    scale: f64,
+    octaves: usize,
+    seed: u64,
+    _op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !amount.is_finite() {
+        return Err(format!("deform('noise'): amount must be finite (got {amount})"));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!("deform('noise'): scale must be finite and > 0 (got {scale})"));
+    }
+    if !(1..=12).contains(&octaves) {
+        return Err(format!(
+            "deform('noise'): octaves must be in 1..=12 (got {octaves})"
+        ));
+    }
+    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+        return Err("deform('noise'): empty mesh".into());
+    }
+
+    let mut acc = vec![Vec3::ZERO; mesh.verts.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = mesh.face_normal(fi);
+        let a = mesh.face_area(fi);
+        if n.len_sq() <= 1e-24 || !a.is_finite() || a <= 0.0 {
+            continue;
+        }
+        let w = n.normalized() * a;
+        for &vi in &f.verts {
+            if vi < acc.len() {
+                acc[vi] += w;
+            }
+        }
+    }
+
+    let shells = capture_shell_signs(mesh);
+    let mut out = mesh.clone();
+    out.surfaces.clear();
+    for f in &mut out.faces {
+        f.surface = None;
+    }
+    for (vi, v) in out.verts.iter_mut().enumerate() {
+        let n_len = acc[vi].len();
+        if n_len > 1e-12 {
+            let n = acc[vi] / n_len;
+            let disp = amount * fbm3(*v * scale, octaves, seed);
+            *v += n * disp;
+        }
+    }
+    restore_deformed_shell_winding(&mut out, &shells);
+    out.clear_certs();
+    Ok(out)
+}
+
+/// How a detail mesh is mapped onto a target surface in [`map_surface`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceMapMode {
+    /// Orthographic ray projection onto `target` from outward direction `dir`.
+    #[default]
+    Project,
+    /// Cylindrical radial-inward wrap around `axis` (maps detail X->angle, Y->axial, Z->normal height).
+    Wrap,
+    /// Spherical radial projection toward `target`'s bounding-box center.
+    Radial,
+}
+
+impl SurfaceMapMode {
+    /// Parse a surface-map mode (`"project"`, `"wrap"`, or `"radial"`, case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "project" | "planar" | "ortho" => Ok(Self::Project),
+            "wrap" | "cyl" | "cylindrical" => Ok(Self::Wrap),
+            "radial" | "sphere" | "spherical" => Ok(Self::Radial),
+            other => Err(format!(
+                "map_surface: unknown mode '{other}' (expected \"project\", \"wrap\", or \"radial\")"
+            )),
+        }
+    }
+}
+
+/// Which height plane of the detail mesh sits at `surface + normal * offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceAnchor {
+    /// Minimum height of the detail sits on the surface (protrudes outward).
+    #[default]
+    Base,
+    /// Mid-height of the detail straddles the surface.
+    Center,
+    /// Maximum height of the detail sits flush with the surface (recesses inward).
+    Top,
+}
+
+impl SurfaceAnchor {
+    /// Parse an anchor name (`"base"`, `"center"`, or `"top"`, case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base" | "min" | "bottom" => Ok(Self::Base),
+            "center" | "mid" | "middle" => Ok(Self::Center),
+            "top" | "max" => Ok(Self::Top),
+            other => Err(format!(
+                "map_surface: unknown anchor '{other}' (expected \"base\", \"center\", or \"top\")"
+            )),
+        }
+    }
+}
+
+/// Parameters controlling [`map_surface`].
+#[derive(Debug, Clone, Copy)]
+pub struct MapSurfaceParams {
+    pub mode: SurfaceMapMode,
+    /// Outward side direction for [`SurfaceMapMode::Project`] (default `+Z`).
+    pub dir: Vec3,
+    /// Revolution/wrap axis (`'x'`, `'y'`, or `'z'`) for [`SurfaceMapMode::Wrap`].
+    pub axis: char,
+    /// Extra signed displacement along the target's outward surface normal.
+    pub offset: f64,
+    /// Height reference plane on the detail mesh.
+    pub anchor: SurfaceAnchor,
+    /// Center azimuth angle (degrees) for [`SurfaceMapMode::Wrap`].
+    pub angle_deg: f64,
+    /// Optional angular span (degrees) for [`SurfaceMapMode::Wrap`]; `0.0` preserves 1:1 arc length.
+    pub span_deg: f64,
+    /// Subdivision passes (`0` = auto edge-length refinement relative to target size, `1..=4` explicit).
+    pub subdivs: usize,
+}
+
+impl Default for MapSurfaceParams {
+    fn default() -> Self {
+        Self {
+            mode: SurfaceMapMode::Project,
+            dir: Vec3::Z,
+            axis: 'z',
+            offset: 0.0,
+            anchor: SurfaceAnchor::Base,
+            angle_deg: 0.0,
+            span_deg: 0.0,
+            subdivs: 0,
+        }
+    }
+}
+
+struct SurfTri {
+    v: [Vec3; 3],
+    vn: [Vec3; 3],
+    fnrm: Vec3,
+    aabb: crate::math::Aabb,
+}
+
+struct SurfaceQuery {
+    tris: Vec<SurfTri>,
+    bvh: crate::bvh4::Bvh4,
+}
+
+impl SurfaceQuery {
+    fn build(mesh: &PolyMesh) -> Result<Self, String> {
+        use crate::math::Aabb;
+        let mut raw_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(mesh.faces.len() * 2);
+        let mut vert_tris: Vec<SmallVec<[usize; 8]>> = vec![SmallVec::new(); mesh.verts.len()];
+        for fi in 0..mesh.faces.len() {
+            for tri in mesh.triangulate_face(fi) {
+                let a = mesh.verts[tri[0]];
+                let b = mesh.verts[tri[1]];
+                let c = mesh.verts[tri[2]];
+                let cr = (b - a).cross(c - a);
+                let area2 = cr.len();
+                if area2 <= 1e-18 {
+                    continue;
+                }
+                let ti = raw_tris.len();
+                raw_tris.push((tri, cr / area2, area2));
+                for &vi in &tri {
+                    vert_tris[vi].push(ti);
+                }
+            }
+        }
+        if raw_tris.is_empty() {
+            return Err("map_surface: target mesh has no valid triangles".into());
+        }
+        // Crease-aware area-weighted vertex normals (exclude faces > 60 deg away so flat caps
+        // never tilt smooth cylindrical/lofted side normals).
+        let mut tris = Vec::with_capacity(raw_tris.len());
+        for (idx, &(vidx, fnrm, _)) in raw_tris.iter().enumerate() {
+            let mut vn = [fnrm; 3];
+            for (k, &vi) in vidx.iter().enumerate() {
+                let mut acc = Vec3::ZERO;
+                for &tj in &vert_tris[vi] {
+                    let (_, n2, area2) = raw_tris[tj];
+                    if tj == idx || n2.dot(fnrm) > 0.5 {
+                        acc += n2 * area2;
+                    }
+                }
+                if acc.len_sq() > 1e-18 {
+                    vn[k] = acc.normalized();
+                }
+            }
+            let v = [mesh.verts[vidx[0]], mesh.verts[vidx[1]], mesh.verts[vidx[2]]];
+            let mut aabb = Aabb::empty();
+            aabb.include(v[0]);
+            aabb.include(v[1]);
+            aabb.include(v[2]);
+            tris.push(SurfTri { v, vn, fnrm, aabb });
+        }
+        let bvh = crate::bvh4::Bvh4::build(
+            tris.len(),
+            |i| tris[i].aabb,
+            |i| tris[i].aabb.center(),
+        );
+        Ok(Self { tris, bvh })
+    }
+
+    /// Nearest ray hit (`t >= 0`) returning `(t, hit_point, smooth_outward_normal)`.
+    fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f64, Vec3, Vec3)> {
+        let mut best_t = f64::INFINITY;
+        let mut best_hit: Option<(Vec3, Vec3)> = None;
+        self.bvh
+            .traverse_ray_ordered(origin, dir, 1e-7, &mut best_t, |leaf, cur_best| {
+                for &idx in leaf {
+                    let tri = &self.tris[idx as usize];
+                    if let Some((t, u, v)) = ray_tri_mt(origin, dir, tri.v) {
+                        if t >= 0.0 && t < *cur_best {
+                            *cur_best = t;
+                            let w = (1.0 - u - v).clamp(0.0, 1.0);
+                            let u_c = u.clamp(0.0, 1.0);
+                            let v_c = v.clamp(0.0, 1.0);
+                            let n_raw = tri.vn[0] * w + tri.vn[1] * u_c + tri.vn[2] * v_c;
+                            let n = if n_raw.len_sq() > 1e-18 {
+                                n_raw.normalized()
+                            } else {
+                                tri.fnrm
+                            };
+                            best_hit = Some((origin + dir * t, n));
+                        }
+                    }
+                }
+            });
+        best_hit.map(|(p, n)| (best_t, p, n))
+    }
+
+    /// Closest surface point to `p`, returning `(point, smooth_outward_normal)`.
+    fn closest_point(&self, p: Vec3) -> (Vec3, Vec3) {
+        let query = crate::math::Aabb { min: p, max: p };
+        let mut best_d2 = f64::INFINITY;
+        let mut best_pn = (self.tris[0].v[0], self.tris[0].fnrm);
+        self.bvh
+            .traverse_closest(&query, &mut best_d2, false, |leaf, cur_d2| {
+                for &idx in leaf {
+                    let tri = &self.tris[idx as usize];
+                    let (q, [w0, w1, w2]) = closest_pt_on_tri_bary(p, tri.v[0], tri.v[1], tri.v[2]);
+                    let d2 = (p - q).len_sq();
+                    if d2 < *cur_d2 {
+                        *cur_d2 = d2;
+                        let n_raw = tri.vn[0] * w0 + tri.vn[1] * w1 + tri.vn[2] * w2;
+                        let n = if n_raw.len_sq() > 1e-18 {
+                            n_raw.normalized()
+                        } else {
+                            tri.fnrm
+                        };
+                        best_pn = (q, n);
+                        if d2 == 0.0 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+        best_pn
+    }
+}
+
+fn ray_tri_mt(origin: Vec3, dir: Vec3, v: [Vec3; 3]) -> Option<(f64, f64, f64)> {
+    const EDGE_EPS: f64 = 1e-7;
+    let e1 = v[1] - v[0];
+    let e2 = v[2] - v[0];
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() <= 1e-14 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - v[0];
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-EDGE_EPS..=1.0 + EDGE_EPS).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let bv = dir.dot(qvec) * inv_det;
+    if bv < -EDGE_EPS || u + bv > 1.0 + EDGE_EPS {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if t >= -1e-9 {
+        Some((t.max(0.0), u, bv))
+    } else {
+        None
+    }
+}
+
+/// Closest point on triangle `(a, b, c)` together with barycentric weights `[wa, wb, wc]`.
+fn closest_pt_on_tri_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f64; 3]) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [1.0, 0.0, 0.0]);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (a + ab * v, [1.0 - v, v, 0.0]);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (a + ac * w, [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    (a + ab * v + ac * w, [u, v, w])
+}
+
+/// Uniform T-junction-free 1-to-4 triangle refinement until longest edge `<= target_len`
+/// (or explicit `forced_passes` when `> 0`), capped at 40,000 triangles.
+fn subdivide_for_surface_map(
+    mesh: &PolyMesh,
+    target_len: f64,
+    forced_passes: usize,
+    op_id: u32,
+) -> PolyMesh {
+    let mut cur = triangulate_for_deform(mesh, op_id);
+    let max_passes = if forced_passes > 0 {
+        forced_passes.clamp(1, 4)
+    } else {
+        3
+    };
+    for _pass in 0..max_passes {
+        if cur.faces.len() * 4 > 40_000 {
+            break;
+        }
+        if forced_passes == 0 {
+            let mut max_e = 0.0f64;
+            for f in &cur.faces {
+                if f.verts.len() != 3 {
+                    continue;
+                }
+                for &(a, b) in &[
+                    (f.verts[0], f.verts[1]),
+                    (f.verts[1], f.verts[2]),
+                    (f.verts[2], f.verts[0]),
+                ] {
+                    max_e = max_e.max((cur.verts[a] - cur.verts[b]).len());
+                }
+            }
+            if max_e <= target_len * 1.15 {
+                break;
+            }
+        }
+        let mut next = PolyMesh::new();
+        next.verts = cur.verts.clone();
+        next.materials = cur.materials.clone();
+        next.smooth_angle_deg = cur.smooth_angle_deg;
+        next.weighted_normals = cur.weighted_normals;
+        next.pivot = cur.pivot;
+        let mut mid_cache: HashMap<(usize, usize), usize> =
+            HashMap::with_capacity(cur.faces.len() * 2);
+        let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
+            let k = edge_key(a, b);
+            *mid_cache.entry(k).or_insert_with(|| {
+                let p = (verts[a] + verts[b]) * 0.5;
+                let id = verts.len();
+                verts.push(p);
+                id
+            })
+        };
+        for f in &cur.faces {
+            if f.verts.len() != 3 {
+                continue;
+            }
+            let (a, b, c) = (f.verts[0], f.verts[1], f.verts[2]);
+            let ab = get_mid(a, b, &mut next.verts);
+            let bc = get_mid(b, c, &mut next.verts);
+            let ca = get_mid(c, a, &mut next.verts);
+            for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                let nf = next.add_face(SmallVec::from_slice(&t), op_id, None);
+                next.faces[nf].mat_id = f.mat_id;
+                next.faces[nf].tags = f.tags.clone();
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Conformally wrap or project a detail mesh onto a curved `target` surface along its smooth
+/// outward normals, preserving watertight manifold topology.
+pub fn map_surface(
+    detail: &PolyMesh,
+    target: &PolyMesh,
+    params: &MapSurfaceParams,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if detail.faces.is_empty() {
+        return Err("map_surface: detail mesh is empty".into());
+    }
+    if target.faces.is_empty() {
+        return Err("map_surface: target mesh is empty".into());
+    }
+    if !params.offset.is_finite() || !params.angle_deg.is_finite() || !params.span_deg.is_finite() {
+        return Err("map_surface: offset, angle, and span must be finite numbers".into());
+    }
+    if params.span_deg < 0.0 {
+        return Err(format!(
+            "map_surface: span must be >= 0 (got {})",
+            params.span_deg
+        ));
+    }
+    if params.mode == SurfaceMapMode::Wrap {
+        check_axis(params.axis)?;
+    }
+
+    let surf = SurfaceQuery::build(target)?;
+    let tbb = target.aabb();
+    let tdiag = tbb.size().len().max(1e-6);
+
+    // Estimate wrap reference radius before subdivision so auto edge length matches curvature.
+    let (u_ax, v_ax, a_ax) = match params.axis {
+        'x' | 'X' => (Vec3::Y, Vec3::Z, Vec3::X),
+        'y' | 'Y' => (Vec3::Z, Vec3::X, Vec3::Y),
+        _ => (Vec3::X, Vec3::Y, Vec3::Z),
+    };
+    let tc = tbb.center();
+    let tc_a = tc.dot(a_ax);
+    let tc_uv = tc - a_ax * tc_a;
+    let dbb_init = detail.aabb();
+    let y_mid_init = 0.5 * (dbb_init.min.y + dbb_init.max.y);
+    let r_ref = if params.mode == SurfaceMapMode::Wrap {
+        let mut radii = Vec::with_capacity(16);
+        let probe_a = tc_a + y_mid_init;
+        let axis_pt = tc_uv + a_ax * probe_a;
+        let probe_r = tdiag + 1.0;
+        for k in 0..16 {
+            let th = (k as f64) * (2.0 * std::f64::consts::PI / 16.0);
+            let (st, ct) = th.sin_cos();
+            let r_dir = u_ax * ct + v_ax * st;
+            if let Some((_, hit_p, _)) = surf.raycast(axis_pt + r_dir * probe_r, -r_dir) {
+                let hr = (hit_p - axis_pt).len();
+                if hr > 1e-6 {
+                    radii.push(hr);
+                }
+            }
+        }
+        if !radii.is_empty() {
+            radii.sort_by(|a, b| a.total_cmp(b));
+            radii[radii.len() / 2]
+        } else {
+            let ru = tbb.size().dot(u_ax).abs() * 0.5;
+            let rv = tbb.size().dot(v_ax).abs() * 0.5;
+            (0.5 * (ru + rv)).max(1e-4)
+        }
+    } else {
+        tdiag * 0.5
+    };
+
+    let auto_len = if matches!(params.mode, SurfaceMapMode::Wrap | SurfaceMapMode::Radial) {
+        (tdiag / 20.0)
+            .min(r_ref * (std::f64::consts::PI / 16.0))
+            .max(1e-4)
+    } else {
+        (tdiag / 20.0).max(1e-4)
+    };
+    let mut out = subdivide_for_surface_map(detail, auto_len, params.subdivs, op_id);
+    out.surfaces.clear();
+    for f in &mut out.faces {
+        f.surface = None;
+    }
+
+    match params.mode {
+        SurfaceMapMode::Project => {
+            if params.dir.len_sq() <= 1e-18 {
+                return Err("map_surface: projection dir must be non-zero".into());
+            }
+            let d = params.dir.normalized();
+            let mut h_min = f64::INFINITY;
+            let mut h_max = f64::NEG_INFINITY;
+            for &v in &out.verts {
+                let h = v.dot(d);
+                h_min = h_min.min(h);
+                h_max = h_max.max(h);
+            }
+            let h_ref = match params.anchor {
+                SurfaceAnchor::Base => h_min,
+                SurfaceAnchor::Center => 0.5 * (h_min + h_max),
+                SurfaceAnchor::Top => h_max,
+            };
+            let t_max = tbb.min.dot(d).max(tbb.max.dot(d)) + tdiag + 1.0;
+            for v in &mut out.verts {
+                let proj = v.dot(d);
+                let h = proj - h_ref;
+                let origin = *v + d * (t_max - proj);
+                if let Some((_, hit_p, hit_n)) = surf.raycast(origin, -d) {
+                    let n = if hit_n.dot(d) > 0.05 { hit_n } else { d };
+                    *v = hit_p + n * (h + params.offset);
+                } else {
+                    let (cp, cn) = surf.closest_point(*v);
+                    // Preserve tangential overhang at the nearest boundary depth so oversized cutters never collapse.
+                    let p_extrap = *v + d * (cp - *v).dot(d);
+                    let n = if cn.dot(d) > 0.05 { cn } else { d };
+                    *v = p_extrap + n * (h + params.offset);
+                }
+            }
+        }
+        SurfaceMapMode::Wrap => {
+            let dbb = out.aabb();
+            let x_mid = 0.5 * (dbb.min.x + dbb.max.x);
+            let x_span = (dbb.max.x - dbb.min.x).max(1e-6);
+            let h_ref = match params.anchor {
+                SurfaceAnchor::Base => dbb.min.z,
+                SurfaceAnchor::Center => 0.5 * (dbb.min.z + dbb.max.z),
+                SurfaceAnchor::Top => dbb.max.z,
+            };
+            let angle_rad = params.angle_deg.to_radians();
+            let span_rad = params.span_deg.to_radians();
+            let max_r = tdiag + 1.0;
+            for v in &mut out.verts {
+                let theta = if params.span_deg > 0.0 {
+                    angle_rad + ((v.x - x_mid) / x_span) * span_rad
+                } else {
+                    angle_rad + v.x / r_ref
+                };
+                let axial = tc_a + v.y;
+                let h = v.z - h_ref;
+                let (st, ct) = theta.sin_cos();
+                let r_dir = u_ax * ct + v_ax * st;
+                let axis_pt = tc_uv + a_ax * axial;
+                let origin = axis_pt + r_dir * max_r;
+                if let Some((_, hit_p, hit_n)) = surf.raycast(origin, -r_dir) {
+                    let n = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir };
+                    *v = hit_p + n * (h + params.offset);
+                } else {
+                    let (cp, cn) = surf.closest_point(axis_pt + r_dir * r_ref);
+                    let r_c = (cp - (tc_uv + a_ax * cp.dot(a_ax))).len().max(1e-4);
+                    let n = if cn.dot(r_dir) > 0.05 { cn } else { r_dir };
+                    *v = axis_pt + r_dir * r_c + n * (h + params.offset);
+                }
+            }
+        }
+        SurfaceMapMode::Radial => {
+            if params.dir.len_sq() <= 1e-18 {
+                return Err("map_surface: radial pole dir must be non-zero".into());
+            }
+            let pole = params.dir.normalized();
+            // Right-handed tangent basis (u_tan, v_tan, pole) at the pole.
+            let ref_up = if pole.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+            let u_tan = ref_up.cross(pole).normalized();
+            let v_tan = pole.cross(u_tan).normalized();
+            let dbb = out.aabb();
+            let h_ref = match params.anchor {
+                SurfaceAnchor::Base => dbb.min.z,
+                SurfaceAnchor::Center => 0.5 * (dbb.min.z + dbb.max.z),
+                SurfaceAnchor::Top => dbb.max.z,
+            };
+            // Measure reference dome radius along the pole (falling back to bbox half-diagonal).
+            let max_r = tdiag + 1.0;
+            let dome_r = surf
+                .raycast(tc + pole * max_r, -pole)
+                .map(|(_, p, _)| (p - tc).len())
+                .filter(|&r| r > 1e-6)
+                .unwrap_or(r_ref)
+                .max(1e-4);
+            let angle_rad = params.angle_deg.to_radians();
+            for v in &mut out.verts {
+                let rho = v.x.hypot(v.y);
+                let phi = (rho / dome_r).min(std::f64::consts::PI * 0.99);
+                let theta = v.y.atan2(v.x) + angle_rad;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = theta.sin_cos();
+                let r_dir = pole * cp + (u_tan * ct + v_tan * st) * sp;
+                let h = v.z - h_ref;
+                let origin = tc + r_dir * max_r;
+                if let Some((_, hit_p, hit_n)) = surf.raycast(origin, -r_dir) {
+                    let n = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir };
+                    *v = hit_p + n * (h + params.offset);
+                } else {
+                    let (cp_pt, cn) = surf.closest_point(tc + r_dir * dome_r);
+                    let n = if cn.dot(r_dir) > 0.05 { cn } else { r_dir };
+                    *v = cp_pt + n * (h + params.offset);
+                }
+            }
+        }
+    }
+
+    out.ensure_outward_winding();
     Ok(out)
 }

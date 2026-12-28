@@ -1,93 +1,66 @@
-//! #367: standalone mesh expressions must not silently discard geometry after a part exists.
-
-use sculta_core::Scene;
+//! A mesh that no name keeps: the first one becomes `result`, later ones are errors.
+use sculta_core::{Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
 
-#[test]
-fn single_standalone_mesh_still_saves_as_result() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    let obs = eval_script(&mut s, Dialect::Pipe, "box(4, 2, 0.4) | cut(cyl(0.5, 1))").unwrap();
-    assert!(obs.ok, "{}", obs.text);
-    assert_eq!(s.part_names(), vec!["result"]);
+fn strict_scene() -> Scene {
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    scene
 }
 
 #[test]
-fn bare_pipe_after_named_part_errors_and_rolls_back() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    eval_script(&mut s, Dialect::Pipe, "plate = box(4, 2, 0.4)").unwrap();
-    let before_faces = s.get_part("plate").unwrap().faces.len();
-
-    let err = eval_script(
-        &mut s,
-        Dialect::Pipe,
-        "plate = box(4, 2, 0.4)\nplate | cut(cyl(0.5, 1))",
-    )
-    .unwrap_err();
-    assert!(err.contains("line 2:"), "expected line 2 in error: {err}");
-    assert!(
-        err.contains("plate = plate | cut(...)"),
-        "expected pipe assignment fix in error: {err}"
-    );
-    assert_eq!(s.part_names(), vec!["plate"]);
-    assert_eq!(s.get_part("plate").unwrap().faces.len(), before_faces);
-
-    // Chained multi-pipe expression must keep later operations in its prefix suggestion.
-    let err_chained = eval_script(
-        &mut s,
-        Dialect::Pipe,
-        "plate | cut(cyl(0.5, 1)) | move(1, 0, 0)",
-    )
-    .unwrap_err();
-    assert!(err_chained.contains("line 1:"), "err={err_chained}");
-    assert!(
-        err_chained.contains("prefix the statement with 'plate = '"),
-        "expected prefix hint in error: {err_chained}"
-    );
-    assert!(
-        err_chained.contains("plate = plate | cut(...) | ..."),
-        "expected chained pipe hint in error: {err_chained}"
-    );
-
-    // Also when evaluated as a follow-up turn against an already-populated scene.
-    let err_followup = eval_script(&mut s, Dialect::Pipe, "box(1, 1, 1)").unwrap_err();
-    assert!(err_followup.contains("line 1:"), "err={err_followup}");
-    assert!(err_followup.contains("name = ..."), "err={err_followup}");
-    assert_eq!(s.part_names(), vec!["plate"]);
-    assert_eq!(s.get_part("plate").unwrap().faces.len(), before_faces);
-
-    // Bare local `_tmp` mesh variable (not registered in scene) still errors.
-    let err_local = eval_script(&mut s, Dialect::Pipe, "_tmp = box(1, 1, 1)\n_tmp").unwrap_err();
-    assert!(err_local.contains("line 2:"), "err={err_local}");
-    assert_eq!(s.part_names(), vec!["plate"]);
-    assert_eq!(s.get_part("plate").unwrap().faces.len(), before_faces);
+fn a_lone_bare_mesh_becomes_result() {
+    let mut s = strict_scene();
+    let obs = eval_script(&mut s, Dialect::Pipe, "box(4, 2, 0.4) | cut(cyl(0.5, 1))")
+        .expect("implicit result");
+    assert!(obs.ok);
+    assert_eq!(s.part_names(), vec!["result".to_string()]);
 }
 
 #[test]
-fn bare_mesh_list_errors_on_empty_and_populated_scenes() {
-    let mut empty = Scene::new();
-    empty.strict_manifold = true;
-    let err_empty = eval_script(&mut empty, Dialect::Pipe, "[box(1, 1, 1)]").unwrap_err();
+fn a_bare_mesh_next_to_a_part_is_refused_with_the_repair() {
+    let mut s = strict_scene();
+    eval_script(&mut s, Dialect::Pipe, "plate = box(4, 2, 0.4)").expect("plate");
+    let faces = s.get_part("plate").expect("plate").faces.len();
+    let cases: [(&str, &[&str]); 4] = [
+        (
+            "plate = box(4, 2, 0.4)\nplate | cut(cyl(0.5, 1))",
+            &["line 2:", "plate = plate | cut(...)"],
+        ),
+        (
+            "plate | cut(cyl(0.5, 1)) | move(1, 0, 0)",
+            &[
+                "line 1:",
+                "prefix the statement with 'plate = '",
+                "plate = plate | cut(...) | ...",
+            ],
+        ),
+        ("box(1, 1, 1)", &["line 1:", "name = ..."]),
+        ("_tmp = box(1, 1, 1)\n_tmp", &["line 2:", "name = ..."]),
+    ];
+    for (src, needles) in cases {
+        let e = eval_script(&mut s, Dialect::Pipe, src).expect_err(src);
+        for needle in needles {
+            assert!(e.contains(needle), "{src:?} lacks {needle:?}: {e}");
+        }
+        assert_eq!(s.part_names(), vec!["plate".to_string()], "{src:?}");
+        assert_eq!(s.get_part("plate").expect("plate").faces.len(), faces, "{src:?}");
+    }
+}
+#[test]
+fn a_bare_mesh_list_is_refused_with_and_without_parts() {
+    let mut s = strict_scene();
+    let err_empty = eval_script(&mut s, Dialect::Pipe, "[box(1, 1, 1)]").expect_err("bare list");
     assert!(
         err_empty.contains("line 1:"),
         "expected line 1 in error: {err_empty}"
     );
-    assert!(
-        err_empty.contains("union([...])"),
-        "expected union hint in error: {err_empty}"
-    );
-    assert!(empty.part_names().is_empty());
+    assert!(err_empty.contains("union([...])"), "{err_empty}");
+    assert!(s.part_names().is_empty());
 
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    let err = eval_script(
-        &mut s,
-        Dialect::Pipe,
-        "plate = box(4, 2, 0.4)\n[box(1, 1, 1)]",
-    )
-    .unwrap_err();
-    assert!(err.contains("line 2:"), "expected line 2 in error: {err}");
+    let script = "plate = box(4, 2, 0.4)\n[box(1, 1, 1)]";
+    let err = eval_script(&mut s, Dialect::Pipe, script).expect_err("bare list after a part");
+    assert!(err.contains("line 2:"), "{err}");
     assert!(
         err.contains("union([...])"),
         "expected union hint in error: {err}"
@@ -100,28 +73,21 @@ fn bare_mesh_list_errors_on_empty_and_populated_scenes() {
 }
 
 #[test]
-fn valid_bare_directives_and_queries_after_named_part_succeed() {
-    let mut s = Scene::new();
-    s.strict_manifold = true;
-    let obs = eval_script(
-        &mut s,
-        Dialect::Pipe,
-        r#"
-units("mm")
-plate = box(40, 20, 4) | cut(cyl(5, 10))
-other = box(10, 10, 4, at=(50, 0, 0))
-section(plate, 0)
-clearance(plate, other)
-features(plate)
-smooth(35)
-plate
-1 + 2
-# trailing comment
-"#,
-    )
-    .unwrap();
-    assert!(obs.ok, "{}", obs.text);
-    assert_eq!(s.part_names(), vec!["other", "plate"]);
-    assert_eq!(s.unit, sculta_core::Unit::Millimeter);
-    assert_eq!(s.export_settings.smooth_deg, Some(35.0));
+fn statements_that_build_nothing_stay_legal_after_parts_exist() {
+    let script = "units(\"mm\")\n\
+         base = box(12, 8, 3) | cut(cyl(1.5, 4))\n\
+         knob = sphere(2, at=(20, 0, 0))\n\
+         section(base, 0.5)\n\
+         clearance(base, knob)\n\
+         features(base)\n\
+         smooth(40)\n\
+         knob\n\
+         2 + 3\n\
+         # done";
+    let mut s = strict_scene();
+    let obs = eval_script(&mut s, Dialect::Pipe, script).expect("legal bare statements");
+    assert!(obs.ok);
+    assert_eq!(s.part_names(), vec!["base".to_string(), "knob".to_string()]);
+    assert_eq!(s.unit, Unit::Millimeter);
+    assert_eq!(s.export_settings.smooth_deg, Some(40.0));
 }

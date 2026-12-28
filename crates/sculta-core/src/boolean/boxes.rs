@@ -52,7 +52,7 @@ fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3], colors: Option<&
                 cuts.push(id);
             }
         }
-        cuts.sort_unstable_by(|&a, &b| {
+        cuts.sort_by(|&a, &b| {
             (out.verts[a] - p)
                 .len_sq()
                 .total_cmp(&(out.verts[b] - p).len_sq())
@@ -242,7 +242,7 @@ pub(super) fn combine(
     for index in uncut {
         keep_face(&mut out, &source[index], &verts, colors_for(index));
     }
-    split_touching_solids(&mut out);
+    split_touching_solids(&mut out, &super::NO_FROZEN);
     Some(out)
 }
 
