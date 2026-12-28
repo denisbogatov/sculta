@@ -1610,6 +1610,21 @@ pub enum TriangleWitness {
     OppositeWindings([[u64; 3]; 2]),
 }
 
+/// One render triangle of an indexed polygon, in mesh traversal order.
+/// Vertex IDs refer to the caller's directed ring. Render diagonals are
+/// not polygon edges. Folded polygons can have valid samples of both signs.
+#[derive(Clone, Copy, Debug)]
+pub struct TriangleSample {
+    pub polygon: u64,
+    pub vertices: [u64; 3],
+    pub signed_uv_area: f64,
+    pub surface_area: f64,
+    /// Absent for an unusable mapping in either direction.
+    pub texels_per_unit: Option<f64>,
+    /// Ratio of principal stretches, one for a similarity transform.
+    pub anisotropy: Option<f64>,
+}
+
 struct FacetSide {
     marked: bool,
     opposite_marked: Option<bool>,
@@ -1727,6 +1742,47 @@ impl Atlas {
         chosen: &[usize],
         corner_limit: usize,
     ) -> Result<Vec<Facet>, String> {
+        self.inspect_with_samples(mesh, uv, seams, polygons, vertices_by_face, chosen, corner_limit, |_| {})
+    }
+
+    /// Inspect the same facets and stream their triangle measurements without
+    /// building a second triangulation. Use the facet flags to distinguish
+    /// folded or incomplete polygons from valid single-triangle projections.
+    ///
+    /// ```
+    /// use sculta_core::{math::Vec3, uv::layout::Atlas, PolyMesh};
+    /// let mut mesh = PolyMesh::new();
+    /// for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+    ///     mesh.add_vert(Vec3::new(x, y, 0.));
+    /// }
+    /// mesh.add_face(vec![0, 1, 2, 3], 0, None);
+    /// let uv = [[0., 0.], [1., 0.], [1., 1.], [0., 0.25]];
+    /// let atlas = Atlas::analyze(&mesh, &uv, &[false; 4], 512)?;
+    /// let mut rates = Vec::new();
+    /// let faces = atlas.inspect_with_samples(
+    ///     &mesh, &uv, &[false; 4], &[42], &[vec![11, 12, 13, 14]], &[0], 4,
+    ///     |sample| {
+    ///         assert_eq!(sample.polygon, 42);
+    ///         assert!(sample.vertices.iter().all(|v| (11..=14).contains(v)));
+    ///         rates.push(sample.texels_per_unit.unwrap());
+    ///     },
+    /// )?;
+    /// rates.sort_by(f64::total_cmp);
+    /// assert_eq!(rates, [256., 512.]);
+    /// assert_eq!(faces.len(), 1);
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn inspect_with_samples(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        polygons: &[u64],
+        vertices_by_face: &[Vec<u64>],
+        chosen: &[usize],
+        corner_limit: usize,
+        mut emit: impl FnMut(TriangleSample),
+    ) -> Result<Vec<Facet>, String> {
         let lookup = self.validated_sides(
             mesh,
             uv,
@@ -1784,7 +1840,16 @@ impl Atlas {
                 let [x, y, z] = [a, b, c].map(|j| mesh.verts[ring[j]]);
                 let (e, f) = (y - x, z - x);
                 let area2 = e.cross(f).len();
+                let sample = TriangleSample {
+                    polygon: polygons[i],
+                    vertices: triangle,
+                    signed_uv_area: cross * 0.5,
+                    surface_area: area2 * 0.5,
+                    texels_per_unit: None,
+                    anisotropy: None,
+                };
                 if !measurable_triangle(cross, area2) {
+                    emit(sample);
                     degenerate = true;
                     collapsed.get_or_insert(triangle);
                     continue;
@@ -1799,6 +1864,12 @@ impl Atlas {
                 let (uu, vv) = (u.len_sq(), v.len_sq());
                 let major = 0.5 * (uu + vv + (uu - vv).hypot(2. * u.dot(v)));
                 let ratio = major / (cross.abs() * area2);
+                let rate = (cross.abs() / area2).sqrt() * f64::from(self.resolution);
+                emit(TriangleSample {
+                    texels_per_unit: (rate.is_finite() && rate > 0.).then_some(rate),
+                    anisotropy: ratio.is_finite().then_some(ratio.max(1.)),
+                    ..sample
+                });
                 // Equal maxima retain the first triangle in mesh traversal order.
                 if worst_triangle.is_none() || ratio > worst {
                     worst_triangle = Some(triangle);
