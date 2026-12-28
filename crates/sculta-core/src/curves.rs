@@ -202,25 +202,7 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
     tris
 }
 
-/// Ray-casting point-in-polygon test in 2D (even-odd rule).
-pub(crate) fn pt_in_poly_2d(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
-    let n = poly.len();
-    let mut inside = false;
-    let mut j = n.saturating_sub(1);
-    for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let cond = (yi > p.1) != (yj > p.1);
-        if cond {
-            let x_int = (xj - xi) * (p.1 - yi) / (yj - yi) + xi;
-            if p.0 < x_int {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
-}
+pub(crate) use crate::packed_region::{pt_in_poly_2d, seg_dist2_2d};
 
 pub(crate) type HoleLoop2d = (Vec<(f64, f64)>, Vec<usize>);
 
@@ -386,18 +368,6 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
     }
 
     ear_clip_2d(&stitched_pts, &stitched_idx)
-}
-
-pub(crate) fn seg_dist2_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 > 0.0 {
-        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
-    ex * ex + ey * ey
 }
 
 fn segs_touch_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), eps2: f64) -> bool {

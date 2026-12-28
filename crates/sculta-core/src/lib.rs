@@ -39,6 +39,7 @@ pub mod mesh;
 pub mod ops;
 pub mod primitives;
 pub mod packed_placement;
+pub mod packed_region;
 pub mod packed_revision;
 pub mod packed_topology;
 pub mod packed_transform;
