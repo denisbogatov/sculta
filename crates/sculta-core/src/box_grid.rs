@@ -686,8 +686,19 @@ fn slid_split_edge(
 ///     let plane = &moved.surfaces[f.surface.unwrap().id as usize];
 ///     assert!(f.verts.iter().all(|&id| plane.signed_distance(moved.verts[id]).abs() < 1e-12));
 /// }
+/// // A second pass starts from the first shear, not a straight cuboid.
+/// let packed: Vec<_> = moved.verts.iter().map(|p| p.to_f32_array()).collect();
+/// for p in &mut target.verts {
+///     p.x += if p.z == low { 0.0625 } else { 0.125 };
+/// }
+/// let next = shifted_panel_or_edge(&moved, &target, &packed).unwrap();
+/// assert_eq!(next.verts, target.verts);
+/// for f in &next.faces {
+///     let plane = &next.surfaces[f.surface.unwrap().id as usize];
+///     assert!(f.verts.iter().all(|&id| plane.signed_distance(next.verts[id]).abs() < 1e-12));
+/// }
 /// target.verts[0].y += 0.001;
-/// assert!(shifted_panel_or_edge(&b, &target, &packed).is_none());
+/// assert!(shifted_panel_or_edge(&moved, &target, &packed).is_none());
 /// ```
 ///
 /// A divided edge also permits sliding its inserted vertex between the
@@ -781,11 +792,7 @@ fn repeated_cap(source: &PolyMesh, result: &PolyMesh, changed: &[bool; 8]) -> Op
     let mut straight = source.clone();
     let mut translation = None;
     for (i, &p) in source.verts.iter().enumerate() {
-        let q = result.verts[i];
         if !changed[i] {
-            if p != q {
-                return None;
-            }
             continue;
         }
         let opposite = source.faces.iter().find_map(|f| {
@@ -875,16 +882,17 @@ fn shifted_feature(
         }),
         _ => false,
     };
-    if repeated {
-        if !uniform || changed.iter().filter(|&&v| v).count() != 4 {
+    let moved = changed.iter().filter(|&&v| v).count();
+    if repeated && moved != 8 {
+        if !uniform || moved != 4 || (0..8).any(|i| !changed[i] && source.verts[i] != result.verts[i]) {
             return None;
         }
         repeated_cap(source, &result, &changed)?;
     }
-    let turned = allow_edge && changed.iter().filter(|&&v| v).count() >= 6
+    let turned = !repeated && allow_edge && moved >= 6
         && congruent_cuboid(source, &result.verts);
     if !turned && !(uniform && feature) {
-        if !allow_edge || repeated || !changed.iter().all(|&moved| moved) {
+        if !allow_edge || moved != 8 {
             return None;
         }
         // A straight box has exactly three pairs of disjoint quads. Group
@@ -902,9 +910,16 @@ fn shifted_feature(
             })
         };
         if !source.faces.iter().any(|a| {
-            rigid_panel(&a.verts) && source.faces.iter().any(|b| {
-                b.verts.iter().all(|id| !a.verts.contains(id)) && rigid_panel(&b.verts)
-            })
+            if !rigid_panel(&a.verts) {
+                return false;
+            }
+            let side = std::array::from_fn(|i| a.verts.contains(&i));
+            // Each cap must reconstruct the same box topology using the
+            // opposite cap as its reference, even if neither stayed put.
+            source.faces.iter().any(|b| {
+                b.verts.iter().all(|&id| !side[id]) && rigid_panel(&b.verts)
+            }) && repeated_cap(source, &result, &side).is_some()
+                && repeated_cap(source, &result, &side.map(|v| !v)).is_some()
         }) {
             return None;
         }
