@@ -664,8 +664,32 @@ fn slid_split_edge(
     Some(result)
 }
 
-/// Refit a translated panel or a single edge of an analytic box. A shift
+/// Refit one translated panel, two opposite translated panels, or a single
+/// edge of an analytic box. A shift
 /// along the edge warps both end faces and must not inherit their planes.
+/// Two different displacements can occur when a soft move reaches the
+/// opposite side. Each side must still be a translation, and all six
+/// supports must pass the same orientation, convexity and plane checks.
+///
+/// ```
+/// use sculta_core::{box_grid::shifted_panel_or_edge, primitives::make_box};
+/// let b = make_box(2., 2., 2., 0);
+/// let packed: Vec<_> = b.verts.iter().map(|p| p.to_f32_array()).collect();
+/// let mut target = b.clone();
+/// let low = b.aabb().min.z;
+/// for p in &mut target.verts {
+///     p.x += if p.z == low { 0.125 } else { 0.25 };
+/// }
+/// let moved = shifted_panel_or_edge(&b, &target, &packed).unwrap();
+/// assert_eq!(moved.verts, target.verts);
+/// for f in &moved.faces {
+///     let plane = &moved.surfaces[f.surface.unwrap().id as usize];
+///     assert!(f.verts.iter().all(|&id| plane.signed_distance(moved.verts[id]).abs() < 1e-12));
+/// }
+/// target.verts[0].y += 0.001;
+/// assert!(shifted_panel_or_edge(&b, &target, &packed).is_none());
+/// ```
+///
 /// A divided edge also permits sliding its inserted vertex between the
 /// original ends after a diagonal cut on one or both incident panels.
 ///
@@ -860,7 +884,30 @@ fn shifted_feature(
     let turned = allow_edge && changed.iter().filter(|&&v| v).count() >= 6
         && congruent_cuboid(source, &result.verts);
     if !turned && !(uniform && feature) {
-        return None;
+        if !allow_edge || repeated || !changed.iter().all(|&moved| moved) {
+            return None;
+        }
+        // A straight box has exactly three pairs of disjoint quads. Group
+        // by incidence, never by vertex numbering or rounded displacement.
+        let translation = |id: usize| {
+            let from = Vec3::from_array(packed[id].map(f64::from));
+            let to = result.verts[id];
+            (to - from, PackingError::between(from, to))
+        };
+        let rigid_panel = |ids: &[usize]| {
+            let (delta, error) = translation(ids[0]);
+            ids[1..].iter().all(|&id| {
+                let (other, bound) = translation(id);
+                error.union(bound).contains(other - delta)
+            })
+        };
+        if !source.faces.iter().any(|a| {
+            rigid_panel(&a.verts) && source.faces.iter().any(|b| {
+                b.verts.iter().all(|id| !a.verts.contains(id)) && rigid_panel(&b.verts)
+            })
+        }) {
+            return None;
+        }
     }
     let mut used = [false; 6];
     for (i, face) in source.faces.iter().enumerate() {
