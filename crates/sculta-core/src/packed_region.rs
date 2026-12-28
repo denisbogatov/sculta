@@ -13,6 +13,8 @@ type Point = (f64, f64);
 /// let area = Region::outline(&path).unwrap();
 /// assert!(area.contains([3., 1.]));
 /// assert!(!area.contains([1., 3.]));
+/// let mut pixels = [false; 5];
+/// assert_eq!(area.raster_row(2, &mut pixels), 2..4);
 /// let stroke = Region::stroke(&path, 0.5).unwrap();
 /// assert!(stroke.contains([2., 0.5]));
 /// assert!(!stroke.contains([2., 2.])); // no implicit closing segment
@@ -71,6 +73,63 @@ impl Region {
         })
     }
 
+    /// Overwrite a row with coverage at pixel centres (x + 0.5, row + 0.5).
+    /// The caller can reuse the same storage across rows. The returned range
+    /// spans all selected columns and may include gaps.
+    pub fn raster_row(&self, row: u32, mask: &mut [bool]) -> std::ops::Range<usize> {
+        mask.fill(false);
+        let y = f64::from(row) + 0.5;
+        if !(self.min.1..=self.max.1).contains(&y) {
+            return 0..0;
+        }
+        let width = mask.len();
+        let lower = |x: f64| ((x - 0.5).ceil() as usize).min(width);
+        let upper = |x: f64| ((x + 0.5).floor() as usize).min(width);
+        let path = &self.samples;
+        if let Some(r2) = self.radius_squared {
+            let r = r2.sqrt();
+            // The final degenerate segment also handles a single dab.
+            for (i, &a) in path.iter().enumerate() {
+                let b = path.get(i + 1).copied().unwrap_or(a);
+                if y < a.1.min(b.1) - r || y > a.1.max(b.1) + r {
+                    continue;
+                }
+                let (left, right) = if a.1 == b.1 {
+                    (a.0, b.0)
+                } else {
+                    // Clip the centre line to the strip within one radius of y.
+                    let at = |v: f64| a.0 + (b.0 - a.0) * ((v - a.1) / (b.1 - a.1)).clamp(0., 1.);
+                    (at(y - r), at(y + r))
+                };
+                for x in lower(left.min(right) - r)..upper(left.max(right) + r) {
+                    mask[x] |= seg_dist2_2d((x as f64 + 0.5, y), a, b) <= r2;
+                }
+            }
+        } else {
+            let mut crossings = Vec::new();
+            let mut b = path[path.len() - 1];
+            for &a in path {
+                if let Some(x) = crossing(y, a, b) {
+                    crossings.push(x);
+                }
+                // Horizontal runs and local maxima have no parity transition.
+                if a.1 == y {
+                    let end = if b.1 == y { b.0 } else { a.0 };
+                    mask[lower(a.0.min(end))..upper(a.0.max(end))].fill(true);
+                }
+                b = a;
+            }
+            crossings.sort_unstable_by(f64::total_cmp);
+            for pair in crossings.chunks_exact(2) {
+                mask[lower(pair[0])..upper(pair[1])].fill(true);
+            }
+        }
+        match mask.iter().position(|&covered| covered) {
+            Some(lo) => lo..mask.iter().rposition(|&covered| covered).unwrap() + 1,
+            None => 0..0,
+        }
+    }
+
     pub fn contains(&self, [x, y]: [f32; 2]) -> bool {
         let p = (f64::from(x), f64::from(y));
         if !(self.min.0..=self.max.0).contains(&p.0) || !(self.min.1..=self.max.1).contains(&p.1) {
@@ -97,20 +156,18 @@ impl Region {
     }
 }
 
+fn crossing(y: f64, (xi, yi): Point, (xj, yj): Point) -> Option<f64> {
+    ((yi > y) != (yj > y)).then(|| (xj - xi) * (y - yi) / (yj - yi) + xi)
+}
+
 /// Ray-casting point-in-polygon test in 2D (even-odd rule).
 pub(crate) fn pt_in_poly_2d(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
     let n = poly.len();
     let mut inside = false;
     let mut j = n.saturating_sub(1);
     for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let cond = (yi > p.1) != (yj > p.1);
-        if cond {
-            let x_int = (xj - xi) * (p.1 - yi) / (yj - yi) + xi;
-            if p.0 < x_int {
-                inside = !inside;
-            }
+        if crossing(p.1, poly[i], poly[j]).is_some_and(|x| p.0 < x) {
+            inside = !inside;
         }
         j = i;
     }
