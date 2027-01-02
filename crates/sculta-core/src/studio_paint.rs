@@ -142,6 +142,16 @@ fn pixel_ray(input: &[u8]) -> Result<serde_json::Value, String> {
 
 fn project(input: &[u8]) -> Result<serde_json::Value, String> {
     let value: serde_json::Value = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+    if value.get("stencil").is_some() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Placement {
+            stencil: crate::model_paint::Stencil,
+        }
+        let request: Placement = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let points = crate::model_paint::stencil_path(request.stencil)?;
+        return Ok(serde_json::json!({"points": points}));
+    }
     if value.get("pixelRay").is_some() || value.get("nativePixelRay").is_some() {
         return pixel_ray(input);
     }
@@ -181,6 +191,11 @@ fn project(input: &[u8]) -> Result<serde_json::Value, String> {
         let request = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let sample = crate::model_paint::sample(request)?;
         return Ok(serde_json::json!({"sample": sample}));
+    }
+    if value.get("scope").is_some() {
+        let request = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let scope = crate::model_paint::paint_scope(request)?;
+        return serde_json::to_value(scope).map_err(|e| e.to_string());
     }
     if value.get("atlas").is_some() {
         let request = serde_json::from_value(value).map_err(|e| e.to_string())?;

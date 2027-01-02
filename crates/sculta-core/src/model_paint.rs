@@ -208,14 +208,51 @@ fn clearance(size: Option<u32>) -> Result<f64, String> {
     }
 }
 
+// The fill mask uses half-open polygon edges. Only an uncut, oppositely
+// directed edge on this same writable surface can be shared. A coincident
+// UV edge alone is never evidence of a shared polygon boundary.
+fn fill_neighbors(a: &Face, b: &Face) -> bool {
+    b.writable
+        && (0..a.vertices.len()).any(|i| {
+            let j = (i + 1) % a.vertices.len();
+            !a.flags.get(i).is_some_and(|mask| mask & 2 != 0)
+                && (0..b.vertices.len()).any(|k| {
+                    let l = (k + 1) % b.vertices.len();
+                    a.vertices[i] == b.vertices[l]
+                        && a.vertices[j] == b.vertices[k]
+                        && a.uv[i] == b.uv[l]
+                        && a.uv[j] == b.uv[k]
+                        && !b.flags.get(k).is_some_and(|mask| mask & 2 != 0)
+                })
+        })
+}
+
 fn project_spans(
     faces: &Atlas<'_>,
     spans: &[Span],
     width: f64,
     clearance: f64,
 ) -> Result<Vec<Projection>, String> {
+    inspect_spans(faces, spans, width, clearance, None)
+}
+
+#[derive(Serialize)]
+struct Conflict {
+    face: String,
+    other: String,
+    kind: &'static str,
+}
+
+fn inspect_spans(
+    faces: &Atlas<'_>,
+    spans: &[Span],
+    width: f64,
+    clearance: f64,
+    mut conflicts: Option<&mut Vec<Conflict>>,
+) -> Result<Vec<Projection>, String> {
     let mut result = Vec::new();
     let mut comparisons = 0;
+    let fill = width == 0. && spans.iter().all(|s| s.weights.is_empty());
     let mut checked = HashSet::new();
     let mut samples_used = 0;
     let mut previous_end = None;
@@ -266,7 +303,9 @@ fn project_spans(
                 }
                 // Validate the fan before making any claim about ownership.
                 outline(other)?;
-                for left in triangles(face) {
+                let adjacent = fill && fill_neighbors(face, other);
+                let mut kind = None;
+                'pair: for left in triangles(face) {
                     for right in triangles(other) {
                         comparisons += 1;
                         if comparisons > 1_000_000 {
@@ -274,20 +313,36 @@ fn project_spans(
                         }
                         use crate::uv::layout::{triangle_contact, Contact};
                         match triangle_contact(left, right)? {
+                            Contact::Touch if adjacent => (),
                             Contact::Gap(d) if d.is_finite() && d > clearance => (),
                             Contact::Overlap => {
-                                return Err(format!(
-                                    "FACE {} overlaps another UV face. Separate the UVs before painting.",
-                                    face.id.escape_debug()
-                                ))
+                                kind = Some("overlap");
+                                break 'pair;
                             }
-                            _ => {
-                                return Err(format!(
-                                    "Leave more than one texel between FACE {} and other UV faces.",
-                                    face.id.escape_debug()
-                                ))
-                            }
+                            _ => kind = Some("clearance"),
                         }
+                    }
+                }
+                if let Some(kind) = kind {
+                    if let Some(rows) = conflicts.as_deref_mut() {
+                        if rows.len() >= 16384 {
+                            return Err("Too many shared UV addresses to preview safely".into());
+                        }
+                        rows.push(Conflict {
+                            face: face.id.clone(),
+                            other: other.id.clone(),
+                            kind,
+                        });
+                    } else if kind == "overlap" {
+                        return Err(format!(
+                            "FACE {} overlaps another UV face. Separate the UVs before painting.",
+                            face.id.escape_debug()
+                        ));
+                    } else {
+                        return Err(format!(
+                            "Leave more than one texel between FACE {} and other UV faces.",
+                            face.id.escape_debug()
+                        ));
                     }
                 }
             }
@@ -410,13 +465,138 @@ pub struct Layer {
 
 /// A linked gesture emits both sides. A detached gesture emits only its
 /// reflected side, with its own immutable input knots and brush settings.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mirror {
     pub axis: usize,
     pub plane: f64,
     pub targets: Vec<String>,
     pub linked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeRequest {
+    binding: String,
+    expected: String,
+    resolution: u32,
+    faces: Vec<Face>,
+    spans: Vec<Span>,
+    width: f64,
+    scope: Option<Symmetry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Symmetry {
+    axis: usize,
+    plane: f64,
+    points: Vec<[f64; 3]>,
+}
+
+#[derive(Serialize)]
+pub struct PaintScope {
+    source: Vec<Projection>,
+    reflected: Vec<Projection>,
+    mirror: Option<Mirror>,
+    conflicts: Vec<Conflict>,
+}
+
+impl Symmetry {
+    fn targets(&self, spans: &[Span], faces: &[Face]) -> Result<Mirror, String> {
+        let position = |v: &u32| {
+            self.points
+                .get(*v as usize)
+                .copied()
+                .map(Vec3::from_array)
+                .ok_or("Missing mirror point")
+        };
+        let mut targets = Vec::new();
+        let mut budget = 1_000_000usize;
+        for span in spans {
+            let origin = span
+                .vertices
+                .iter()
+                .map(position)
+                .collect::<Result<Vec<_>, _>>()?;
+            let reflected = crate::spatial::reflected_points(&origin, self.axis, self.plane)?;
+            let mut found = None;
+            for candidate in faces.iter().filter(|f| f.vertices.len() == origin.len()) {
+                budget = budget
+                    .checked_sub(origin.len())
+                    .ok_or("Reduce mirror search complexity")?;
+                if !reflected.contains(&position(&candidate.vertices[0])?) {
+                    continue;
+                }
+                let dest = candidate
+                    .vertices
+                    .iter()
+                    .map(position)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if reflected_offset(&reflected, &dest)?.is_some()
+                    && found.replace(candidate).is_some()
+                {
+                    return Err(format!("FACE {} has multiple reflected targets", span.face));
+                }
+            }
+            let target =
+                found.ok_or_else(|| format!("FACE {} has no exact reflected target", span.face))?;
+            if !target.writable {
+                return Err(format!("Reflected FACE {} is protected", target.id));
+            }
+            targets.push(target.id.clone());
+        }
+        Ok(Mirror {
+            axis: self.axis,
+            plane: self.plane,
+            targets,
+            linked: true,
+        })
+    }
+}
+
+/// Read-only projection. A conflict list is never a grant to compose a layer.
+pub fn paint_scope(input: ScopeRequest) -> Result<PaintScope, String> {
+    if input.binding.is_empty() || input.binding != input.expected {
+        return Err("Stale paint binding".into());
+    }
+    let fill = input.spans.iter().all(|s| s.weights.is_empty());
+    if !(1..=65536).contains(&input.faces.len())
+        || !(1..=128).contains(&input.spans.len())
+        || (fill && (input.scope.is_some() || input.width != 0.))
+        || (!fill
+            && (!unit(input.width)
+                || input.width == 0.
+                || input.spans.iter().any(|s| s.weights.is_empty())))
+    {
+        return Err("Invalid paint scope".into());
+    }
+    let faces = index_faces(&input.faces)?;
+    let gap = clearance(Some(input.resolution))?;
+    let mut conflicts = Vec::new();
+    let source = inspect_spans(&faces, &input.spans, input.width, gap, Some(&mut conflicts))?;
+    let mut reflected = Vec::new();
+    let mut mirror = None;
+    if let Some(symmetry) = input.scope {
+        let pair = symmetry.targets(&input.spans, &input.faces)?;
+        let copy = reflected_spans(&pair, &symmetry.points, &faces, &input.spans, None)?;
+        reflected = inspect_spans(&faces, &copy, input.width, gap, Some(&mut conflicts))?;
+        if !source
+            .iter()
+            .zip(&reflected)
+            .all(|(a, b)| a.face == b.face && a.path == b.path)
+        {
+            mirror = Some(pair);
+        }
+    }
+    conflicts.sort_by(|a, b| (&a.face, &a.other).cmp(&(&b.face, &b.other)));
+    conflicts.dedup_by(|a, b| a.face == b.face && a.other == b.other);
+    Ok(PaintScope {
+        source,
+        reflected,
+        mirror,
+        conflicts,
+    })
 }
 
 /// A surface-relative strip bounded by the two edges adjoining a directed edge.
@@ -471,6 +651,17 @@ fn clip_projection(
     Ok(())
 }
 
+// Reflection reverses winding. Require exactly one directed match.
+fn reflected_offset(reflected: &[Vec3], dest: &[Vec3]) -> Result<Option<usize>, String> {
+    let n = reflected.len();
+    let mut offsets = (0..n).filter(|&k| (0..n).all(|i| reflected[(k + n - i) % n] == dest[i]));
+    let first = offsets.next();
+    if offsets.next().is_some() {
+        return Err("Ambiguous reflected corners".into());
+    }
+    Ok(first)
+}
+
 fn reflected_spans(
     mirror: &Mirror,
     points: &[[f64; 3]],
@@ -506,14 +697,8 @@ fn reflected_spans(
             .iter()
             .map(position)
             .collect::<Result<Vec<_>, _>>()?;
-        // Reflection reverses winding. Require exactly one directed match.
-        let mut offsets = (0..n).filter(|&k| (0..n).all(|i| reflected[(k + n - i) % n] == dest[i]));
-        let k = offsets
-            .next()
+        let k = reflected_offset(&reflected, &dest)?
             .ok_or("Face is not an exact directed reflection")?;
-        if offsets.next().is_some() {
-            return Err("Ambiguous reflected corners".into());
-        }
         let reflect = |w: &Vec<f64>| (0..n).map(|i| w[(k + n - i) % n]).collect();
         let weights = span.weights.iter().map(reflect).collect();
         // The source clip has already passed knot validation. Its perimeter
@@ -1122,6 +1307,50 @@ pub fn atlas_trace(input: AtlasTrace) -> Result<Vec<Span>, String> {
         return Err("Supply at least two UV samples for a mark".into());
     }
     atlas_picks(input)
+}
+
+// Coordinates in the frozen orthographic paint view, before camera navigation.
+// The caller passes these knots through the same visibility trace as a brush.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stencil {
+    motif: String,
+    version: u32,
+    anchor: Point,
+    x: f64,
+    y: f64,
+    rotation: f64,
+    scale: f64,
+}
+
+pub fn stencil_path(mark: Stencil) -> Result<Vec<Point>, String> {
+    if mark.motif != "stripe" || mark.version != 1 {
+        return Err("Unsupported procedural paint motif".into());
+    }
+    if !mark.anchor.iter().all(|v| (-1.0..=1.0).contains(v))
+        || !(-100.0..=100.0).contains(&mark.x)
+        || !(-100.0..=100.0).contains(&mark.y)
+        || !(-360.0..=360.0).contains(&mark.rotation)
+        || !(1.0..=1000.0).contains(&mark.scale)
+    {
+        return Err("Invalid stencil placement".into());
+    }
+    // At 100% a stripe spans one quarter of the model diagonal. Keep an
+    // even interval count so the center is a visibility sample as well.
+    let (sin, cos) = mark.rotation.to_radians().sin_cos();
+    let x = mark.anchor[0] + mark.x / 100.0;
+    let y = mark.anchor[1] + mark.y / 100.0;
+    let half = mark.scale / 800.0;
+    let mut path = Vec::with_capacity(65);
+    for i in 0..=64 {
+        let t = (f64::from(i) / 32.0 - 1.0) * half;
+        let point = [x + t * cos, y + t * sin];
+        if !point.iter().all(|v| (-1.0..=1.0).contains(v)) {
+            return Err("Move the stripe inside the projection frame".into());
+        }
+        path.push(point);
+    }
+    Ok(path)
 }
 
 pub fn trace(input: Trace) -> Result<Vec<Span>, String> {
