@@ -227,6 +227,18 @@ pub unsafe extern "C" fn propc_sculta_compact_points_v1(
     np: usize, nc: usize, nf: usize, sizes: *const u32, points: *const Point, references: *const u32,
     output: *mut Point, local: *mut u32,
 ) -> i32 {
+    unsafe { propc_sculta_compact_points_v2(np, nc, nf, sizes, points, references, output, local, std::ptr::null_mut()) }
+}
+
+/// Return the original point IDs in the exact order chosen during compaction.
+/// # Safety
+/// Same buffers as v1. A non-null sources buffer must hold min(np,nc) disjoint u32s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn propc_sculta_compact_points_v2(
+    np: usize, nc: usize, nf: usize, sizes: *const u32, points: *const Point, references: *const u32,
+    output: *mut Point, local: *mut u32, sources: *mut u32,
+) -> i32 {
+    if !sources.is_null() && !sources.is_aligned() { return INVALID; }
     use crate::{math::Vec3, PolyMesh};
     if nf == 0 || nf > nc / 3 || sizes.is_null() || !sizes.is_aligned() || np.min(nc) == 0 || np.max(nc) > 4_000_000
         || points.is_null() || references.is_null() || output.is_null() || local.is_null()
@@ -256,6 +268,46 @@ pub unsafe extern "C" fn propc_sculta_compact_points_v1(
         for (dst, &id) in unsafe { slice::from_raw_parts_mut(local, nc) }.iter_mut().zip(mesh.faces.iter().flat_map(|f| &f.verts)) {
             *dst = id as u32;
         }
+        if !sources.is_null() {
+            let original = unsafe { slice::from_raw_parts_mut(sources, mesh.verts.len()) };
+            for (&source, &index) in ids.iter().zip(unsafe { slice::from_raw_parts(local, nc) }) {
+                original[index as usize] = source;
+            }
+        }
         mesh.verts.len() as i32
+    }).unwrap_or(INVALID)
+}
+
+/// Map target corners to source IDs and require a bijection of directed faces.
+/// # Safety
+/// The caller supplies 2*nf face sizes, nc concatenated corner IDs, nv mapped
+/// point IDs and a separate initialized output of nf (donor, rotation) pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn propc_sculta_replay_cycles_v1(
+    nf: usize, nc: usize, nv: usize, sizes: *const u32, corners: *const u32,
+    point_map: *const u32, output: *mut [u32; 2],
+) -> i32 {
+    if nf == 0 || nf > nc / 6 || nc > 1_000_000 || !(1..=1_000_000).contains(&nv)
+        || [sizes, corners, point_map].iter().any(|p| p.is_null() || !p.is_aligned())
+        || output.is_null() || !output.is_aligned()
+    { return INVALID; }
+    catch_unwind(|| {
+        let counts = unsafe { slice::from_raw_parts(sizes, 2 * nf) };
+        let source_len = counts[..nf].iter().map(|&n| u64::from(n)).sum::<u64>();
+        if source_len > nc as u64 { return INVALID; }
+        let mut ids = unsafe { slice::from_raw_parts(corners, nc) }.to_vec();
+        let mapping = unsafe { slice::from_raw_parts(point_map, nv) };
+        for id in &mut ids[source_len as usize..] {
+            let Some(&source) = mapping.get(*id as usize) else { return MISMATCH };
+            *id = source;
+        }
+        // DirectedFaceIndex excludes repeated vertices and ambiguous boundaries.
+        // Taking each donor once makes a complete match bijective.
+        let status = unsafe { mesh::propc_sculta_cycles_v1(nf, nf, nc, sizes, ids.as_ptr(), output) };
+        if status != MATCH { return INVALID; }
+        if unsafe { slice::from_raw_parts(output, nf) }.iter().any(|row| row[0] == u32::MAX) {
+            return MISMATCH;
+        }
+        MATCH
     }).unwrap_or(INVALID)
 }
