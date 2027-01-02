@@ -1716,3 +1716,21 @@ fn test_mcp_root_limits_reads_writes_and_load() {
     assert_eq!(typo.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&typo.stderr).contains("--root"));
 }
+
+#[test]
+fn print_3mf_curves_get_finer_facets_in_any_unit_and_orientation() {
+    let faces = |script: &str, ext: &str, flags: &[&str]| {
+        let (_, bytes) = export_fixture(script, ext, flags);
+        let mesh = sculta_core::import::import_mesh_bytes_with_opts(&bytes, ext, None).unwrap();
+        assert!(sculta_core::MeshInvariants::compute(&mesh).is_valid_solid(), "{script} {flags:?}");
+        mesh.faces.len()
+    };
+    let in_mm = "units(\"mm\")\np=cone(12,4,20)";
+    let in_metres = "p=cone(0.012,0.004,0.02)";
+    let coarse = faces(in_mm, "stl", &[]);
+    let fine = faces(in_mm, "3mf", &[]);
+    assert!(fine > 2 * coarse, "{coarse} -> {fine}");
+    for (script, flags) in [(in_mm, &["--orient"][..]), (in_metres, &[]), (in_metres, &["--orient"])] {
+        assert_eq!(faces(script, "3mf", flags), fine, "{script} {flags:?}");
+    }
+}

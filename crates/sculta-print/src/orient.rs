@@ -157,7 +157,7 @@ fn apply_mat3(r: &[[f64; 3]; 3], v: Vec3) -> Vec3 {
     )
 }
 
-fn transform_and_align_mesh(
+pub(crate) fn transform_and_align_mesh(
     mesh: &PolyMesh,
     rot: &[[f64; 3]; 3],
     orig_bb: &Aabb,

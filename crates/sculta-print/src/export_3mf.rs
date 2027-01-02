@@ -5,10 +5,12 @@ use crate::profiles::{MaterialProfile, PrinterProfile};
 use crate::units::scale_mesh_to_mm;
 use crate::PrintError;
 use sculta_core::math::{Aabb, Vec3};
+use sculta_core::print_facets::refine_curved_facets;
 use sculta_core::render::render_quad_png_bytes;
 use sculta_core::{Material, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt::Write as _;
@@ -837,6 +839,13 @@ fn export_3mf_parts(
         }
     }
 
+    // Slicers print the facets they are given, so follow curved faces more closely.
+    let parts: Vec<(&str, Cow<'_, PolyMesh>)> = parts
+        .iter()
+        .map(|(name, mesh)| (name.as_str(), refine_curved_facets(mesh, 1.0)))
+        .collect();
+    let parts = &parts[..];
+
     // Step 1: Global material deduplication across all parts
     let mut global_mats: Vec<(String, [u8; 4])> = Vec::new();
     let mut mat_lookup: HashMap<(String, [u8; 4]), usize> = HashMap::new();
@@ -1010,7 +1019,7 @@ fn export_3mf_parts(
         let area_mm2: f64 = (0..mesh.faces.len()).map(|fi| mesh.face_area(fi)).sum();
         assemblies.push(AssemblyInfo {
             asm_obj_id,
-            part_name: part_name.clone(),
+            part_name: part_name.to_string(),
             bbox: mesh.aabb(),
             area_mm2,
             submeshes,

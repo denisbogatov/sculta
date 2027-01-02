@@ -1,6 +1,9 @@
 //! CLI and opt-in stdio MCP server for `sculta-fem`.
 
-use sculta_fem::{list_materials, solve_static_fem, BoundaryPlane, FemOptions};
+use sculta_fem::{
+    list_materials, solve_static_fem, BoundaryPlane, FemOptions, DEFAULT_GRID_CELLS,
+    DEFAULT_MIN_GRID_CELLS,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -18,7 +21,7 @@ fn main() {
         "check" => {
             if args.len() < 7 {
                 eprintln!(
-                    "usage: sculta-fem check <mesh.stl|glb|obj> <material> <fixed_plane> <load_plane> <fx> <fy> <fz>"
+                    "usage: sculta-fem check <mesh.stl|glb|obj> <material> <fixed_plane> <load_plane> <fx> <fy> <fz> [displacement_limit_mm]"
                 );
                 std::process::exit(2);
             }
@@ -46,15 +49,22 @@ fn main() {
             let fx: f64 = args[5].parse().unwrap_or(0.0);
             let fy: f64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0.0);
             let fz: f64 = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let displacement_limit_mm = args.get(8).map(|s| {
+                s.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("invalid displacement_limit_mm '{s}'");
+                    std::process::exit(2);
+                })
+            });
             let opts = FemOptions {
                 material: args[2].clone(),
                 fixed,
                 load_face,
                 force_n: [fx, fy, fz],
-                max_grid_cells: 20,
-                min_grid_cells: 2,
+                max_grid_cells: DEFAULT_GRID_CELLS,
+                min_grid_cells: DEFAULT_MIN_GRID_CELLS,
                 scale_to_mm: 1.0,
                 target_safety_factor: 2.0,
+                displacement_limit_mm,
             };
             match solve_static_fem(&mesh, &opts) {
                 Ok(rep) => println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()),
@@ -71,7 +81,7 @@ fn main() {
             }
         }
         _ => {
-            println!("sculta-fem: materials | check <mesh> <mat> <fixed> <load> <fx> <fy> <fz> | mcp");
+            println!("sculta-fem: materials | check <mesh> <mat> <fixed> <load> <fx> <fy> <fz> [displacement_limit_mm] | mcp");
         }
     }
 }
@@ -102,7 +112,7 @@ fn run_mcp_stdio() -> io::Result<()> {
                 "jsonrpc": "2.0", "id": id,
                 "result": { "tools": [
                     { "name": "fem_materials", "description": "List built-in isotropic materials (Young's modulus, Poisson's ratio, yield strength, density).", "inputSchema": { "type": "object", "properties": {} } },
-                    { "name": "fem_check", "description": "Run a static linear-elastic 3D FEM stress/deflection check on a mesh file (.stl/.glb/.obj/.3mf).", "inputSchema": { "type": "object", "properties": { "path": {"type":"string"}, "material": {"type":"string"}, "fixed": {"type":"string"}, "load_face": {"type":"string"}, "force_n": {"type":"array","items":{"type":"number"}}, "max_grid_cells": {"type":"integer"}, "target_safety_factor": {"type":"number"} }, "required": ["path", "material", "fixed", "load_face", "force_n"] } }
+                    { "name": "fem_check", "description": "Run a static linear-elastic 3D FEM stress/deflection check on a mesh file (.stl/.glb/.obj/.3mf). Passes only if the solve converged and both the safety factor and displacement limits are met.", "inputSchema": { "type": "object", "properties": { "path": {"type":"string"}, "material": {"type":"string"}, "fixed": {"type":"string"}, "load_face": {"type":"string"}, "force_n": {"type":"array","items":{"type":"number"}}, "max_grid_cells": {"type":"integer","description":"Cells along the longest side, 4 to 48; default 32."}, "target_safety_factor": {"type":"number"}, "displacement_limit_mm": {"type":"number","description":"Largest displacement that passes; default 1% of the longest side."} }, "required": ["path", "material", "fixed", "load_face", "force_n"] } }
                 ]}
             }),
             "tools/call" => {

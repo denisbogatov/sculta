@@ -1,4 +1,4 @@
-# Multi-stage minimal headless Sculta HTTP microservice (< 5 MB final scratch image)
+# Multi-stage minimal headless Sculta HTTP microservice (~15 MB final scratch image)
 FROM rust:1.83-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src

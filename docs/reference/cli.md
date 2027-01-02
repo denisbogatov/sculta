@@ -61,6 +61,22 @@ The default `quad` shows front, right, top and isometric views. When a projected
   the eye-to-target distance. These frames can be stored in a list for a camera path.
 - WASM: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
 
+#### JPEG previews (optional)
+
+For smaller shaded previews, build the CLI and MCP server with a C11 compiler
+on macOS or Linux (ARM64 or x86-64). The build uses the included
+[fastlibjpeg source](../../crates/sculta-core/vendor/fastlibjpeg/README.md).
+
+```bash
+cargo build --locked --release --features jpeg -p sculta-cli -p sculta-mcp
+echo 'part = sphere(1)' | ./target/release/sculta render --out preview.jpg --view iso
+```
+
+Use `.jpg` or `.jpeg` in CLI preview paths, MCP `eval.out` or MCP `export`.
+MCP returns the same bytes inline as `image/jpeg`. JPEG uses quality 85 and
+4:2:0 chroma subsampling. Choose `.png` for lossless edges and labels.
+Default builds and WebAssembly retain the existing PNG renderer.
+
 ### `draw`
 
 - Native: `sculta draw [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] --out blueprint.svg [file|-]`
@@ -107,6 +123,25 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
 | `1` | Script syntax/evaluation error, export error, or file I/O error. |
 | `2` | Invalid CLI argument, missing required flag value, or unknown subcommand. |
 | `3` | Strict manifold/invariant check failed (`--strict` auto-rollback or `obs.ok == false`, e.g. `WT!=ok`, `NM>0`, self-intersection). |
+
+## Approximate booleans
+
+When a Boolean result depends on shifting the tool, strict evaluation rolls back
+with `SCULTA_BOOLEAN_APPROXIMATE`. The CLI defaults to strict mode, exits with
+code 3 and writes no output for that operation.
+
+Use `--no-strict` or a session with `strict: false` to inspect the result. The
+warning reports the largest measured movement of a tool vertex in model units.
+Output error can be larger. Check `boolean_approximate` in eval or lint JSON,
+or `asset.extras.boolean_approximate` in a GLB. The flag covers the entire
+scene, including exports of unaffected parts. To resume strict evaluation and
+export, undo the shifted operation, restore a clean checkpoint or reset the scene.
+
+HTTP binary responses and the JavaScript one-shot helpers `exportMesh`,
+`renderPng` and `drawSvg` reject known approximations even in permissive mode.
+Request HTTP `format=json` to read the warning. In JavaScript, review the
+observation from `session.eval(code, { strict: false })` before calling
+`session.exportBytes(...)` or `session.exportSceneBytes(...)`.
 
 ## Lint codes
 

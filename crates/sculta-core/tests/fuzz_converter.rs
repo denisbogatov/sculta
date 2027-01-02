@@ -19,6 +19,7 @@ use sculta_core::import::{import_mesh_bytes, read_3mf_parts, read_off_bytes, rea
 use sculta_core::invariants::MeshInvariants;
 use sculta_core::math::Vec3;
 use sculta_core::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+use sculta_core::print_facets::refine_curved_facets;
 use sculta_core::{ExportSettings, Material, Pivot, PolyMesh, Scene, Unit};
 
 struct Rng(u64);
@@ -415,7 +416,14 @@ fn fuzz_250_random_multi_hop_format_chains_preserve_geometry_and_units() {
         let mut cur_unit = start_unit;
         let mut cur_bytes = export_mesh_bytes_with_unit(&mesh, cur_fmt.extension(), cur_unit)
             .unwrap_or_else(|e| panic!("ep {episode} seed {cur_fmt}: {e}"));
-        let phys_vol_m3 = base_inv.volume * start_unit.meters_per_unit().powi(3);
+        // A 3MF seed has finer facets than the mesh, so its volume is closer to the true shape.
+        let seed_volume = if cur_fmt == Format::ThreeMf {
+            let mm_per_unit = start_unit.meters_per_unit() * 1000.0;
+            MeshInvariants::compute(&refine_curved_facets(&mesh, mm_per_unit)).volume
+        } else {
+            base_inv.volume
+        };
+        let phys_vol_m3 = seed_volume * start_unit.meters_per_unit().powi(3);
 
         // Run a 3-hop chain through random formats & units
         for hop in 0..3 {

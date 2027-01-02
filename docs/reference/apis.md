@@ -52,6 +52,21 @@ Zero runtime dependencies and zero top-level `node:*` imports.
 | `getSpec` | `getSpec(opts?: SpecOptions)` | `Promise<string>` |
 | `getSpecTopic` | `getSpecTopic(topic: string, opts?: TopicOptions)` | `Promise<string>` |
 
+### Transparent renders
+
+A session can also render a cutout for compositing:
+
+```js
+import { loadSculta } from "sculta-3d";
+
+const session = (await loadSculta()).createSession();
+session.eval(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`);
+const cutout = session.exportViewPngBytes({ view: "top", transparent: true, labels: false });
+session.free();
+```
+
+`transparent: true` writes RGBA pixels on an empty background. `labels: false` removes the view names and dividers and centres the model. Both work for one part or, with `scene: true`, for the whole scene.
+
 ### Exported TypeScript types (`lib/index.d.ts`)
 
 - `WasmSource`: `WebAssembly.Module | WebAssembly.Instance | ScultaEngine | ArrayBuffer | ArrayBufferView | Response | URL | string` (or a `Promise` resolving to any of those).

@@ -466,7 +466,7 @@ fn push_step_escaped_str(out: &mut String, s: &str) {
 }
 
 /// Maximum legitimate chord sagitta for a `segs >= 16` polyhedral mesh face split by CSG.
-fn surface_validation_tol(surf: &AnalyticSurface, char_len: f64) -> (f64, f64) {
+pub(crate) fn surface_validation_tol(surf: &AnalyticSurface, char_len: f64) -> (f64, f64) {
     let base = 1e-4 * char_len;
     // Chord sagitta of an inscribed 16-gon is R * (1 - cos(pi/16)) ~= 0.0192 * R.
     // A CSG split point on a chord face can sit inward by up to ~0.025 * R (negative signed dist)
@@ -945,7 +945,7 @@ fn build_half_edges_into(
 }
 
 #[inline]
-fn in_surface_band(s: &AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
+pub(crate) fn in_surface_band(s: &AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
     match *s {
         AnalyticSurface::Plane { origin, normal, .. } => {
             let d = (p - origin).dot(normal);
@@ -998,7 +998,7 @@ fn in_surface_band(s: &AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> b
 /// sqrt-free conservative fast path (`0.65^2 = 0.4225`, safe accept `> 0.43`, safe reject `< 0.415`)
 /// with exact fallback near the boundary.
 #[inline]
-fn tri_normal_aligned(
+pub(crate) fn tri_normal_aligned(
     s: &AnalyticSurface,
     same_sense: bool,
     cross: Vec3,

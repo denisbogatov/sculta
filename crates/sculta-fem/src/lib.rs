@@ -1,7 +1,7 @@
 //! `sculta-fem`: Opt-in pure-Rust lightweight static linear-elastic 3D FEM stress and
 //! deflection sanity checker for Sculta parts (#742).
 //!
-//! Uses regular 8-node isoparametric hexahedral (H8) voxel elements with 2x2x2 Gauss quadrature
+//! Uses regular 8-node hexahedral (H8) voxel elements with incompatible bending modes, 2x2x2 Gauss quadrature
 //! and matrix-free Jacobi-preconditioned Conjugate Gradient (PCG) so agents get millisecond
 //! von Mises stress, deflection, and safety-factor feedback with zero external dependencies.
 
@@ -163,10 +163,10 @@ pub struct FemOptions {
     pub load_face: BoundaryPlane,
     /// Total applied force vector in Newtons `[Fx, Fy, Fz]`.
     pub force_n: [f64; 3],
-    /// Grid subdivisions along the longest axis (default 20, clamped to 4..=48).
+    /// Grid subdivisions along the longest axis (default [`DEFAULT_GRID_CELLS`], clamped to 4..=48).
     #[serde(default = "default_resolution")]
     pub max_grid_cells: usize,
-    /// Minimum grid subdivisions along thin axes (default 2, clamped to 2..=8).
+    /// Minimum grid subdivisions along thin axes (default [`DEFAULT_MIN_GRID_CELLS`], clamped to 2..=8).
     #[serde(default = "default_min_cells")]
     pub min_grid_cells: usize,
     /// Scale factor from mesh units to millimetres (default `1.0`).
@@ -175,13 +175,34 @@ pub struct FemOptions {
     /// Minimum required safety factor (`yield_mpa / max_von_mises_mpa`, default `2.0`).
     #[serde(default = "default_sf")]
     pub target_safety_factor: f64,
+    /// Largest displacement that still passes, in millimetres. Defaults to
+    /// [`DEFAULT_DISPLACEMENT_RATIO`] of the part's longest bounding-box side.
+    #[serde(default)]
+    pub displacement_limit_mm: Option<f64>,
 }
 
+/// Default grid cells along the part's longest side.
+pub const DEFAULT_GRID_CELLS: usize = 32;
+
+/// Default minimum grid cells across a thin side. The bending modes make two layers enough; more
+/// layers make thin plates converge much more slowly.
+pub const DEFAULT_MIN_GRID_CELLS: usize = 2;
+
+/// Default displacement limit as a fraction of the part's longest bounding-box side.
+pub const DEFAULT_DISPLACEMENT_RATIO: f64 = 0.01;
+
+/// PCG stops once its recursively updated residual falls below this.
+const PCG_TOLERANCE: f64 = 1e-7;
+
+/// A solve counts as converged when the residual recomputed from the solution is below this.
+/// Looser than [`PCG_TOLERANCE`] to leave room for rounding.
+const CONVERGED_RESIDUAL: f64 = 1e-6;
+
 fn default_resolution() -> usize {
-    20
+    DEFAULT_GRID_CELLS
 }
 fn default_min_cells() -> usize {
-    2
+    DEFAULT_MIN_GRID_CELLS
 }
 fn default_one() -> f64 {
     1.0
@@ -199,13 +220,21 @@ pub struct FemReport {
     pub active_nodes: usize,
     pub dof_count: usize,
     pub pcg_iterations: usize,
+    /// `|f - K u| / |f|`, recomputed from the returned solution.
     pub relative_residual: f64,
+    /// Whether `relative_residual` is small enough to trust the results below.
+    pub converged: bool,
     pub max_displacement_mm: f64,
     pub max_displacement_xyz_mm: [f64; 3],
+    pub displacement_limit_mm: f64,
+    /// Largest von Mises stress at any node, so surface stress is included. At a clamped edge or a
+    /// sharp inside corner the exact stress is unbounded, and this keeps rising on finer grids.
     pub max_von_mises_mpa: f64,
     pub yield_strength_mpa: f64,
     pub safety_factor: f64,
     pub target_safety_factor: f64,
+    /// Converged, `safety_factor >= target_safety_factor`, and
+    /// `max_displacement_mm <= displacement_limit_mm`.
     pub pass: bool,
     pub summary: String,
 }
@@ -235,65 +264,125 @@ fn constitutive_d(e_mpa: f64, nu: f64) -> [[f64; 6]; 6] {
     ]
 }
 
-fn strain_disp_b(xi: f64, eta: f64, zeta: f64, hx: f64, hy: f64, hz: f64) -> [[f64; 24]; 6] {
+/// Fill the strain columns of one shape function from its gradient. The three columns are its
+/// x, y and z displacement; rows are `[xx, yy, zz, xy, yz, zx]`.
+fn set_strain_columns<const N: usize>(b: &mut [[f64; N]; 6], col: usize, [dx, dy, dz]: [f64; 3]) {
+    b[0][col] = dx;
+    b[1][col + 1] = dy;
+    b[2][col + 2] = dz;
+    b[3][col] = dy;
+    b[3][col + 1] = dx;
+    b[4][col + 1] = dz;
+    b[4][col + 2] = dy;
+    b[5][col] = dz;
+    b[5][col + 2] = dx;
+}
+
+/// Strain from the 24 nodal displacements at a point of the reference cube.
+fn strain_disp_b([xi, eta, zeta]: [f64; 3], h: [f64; 3]) -> [[f64; 24]; 6] {
     let mut b = [[0.0_f64; 24]; 6];
-    let inv_x = 2.0 / hx;
-    let inv_y = 2.0 / hy;
-    let inv_z = 2.0 / hz;
     for (i, &(sx, sy, sz)) in HEX_SIGNS.iter().enumerate() {
-        let dnx = 0.125 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta) * inv_x;
-        let dny = 0.125 * (1.0 + sx * xi) * sy * (1.0 + sz * zeta) * inv_y;
-        let dnz = 0.125 * (1.0 + sx * xi) * (1.0 + sy * eta) * sz * inv_z;
-        let col = 3 * i;
-        b[0][col] = dnx;
-        b[1][col + 1] = dny;
-        b[2][col + 2] = dnz;
-        b[3][col] = dny;
-        b[3][col + 1] = dnx;
-        b[4][col + 1] = dnz;
-        b[4][col + 2] = dny;
-        b[5][col] = dnz;
-        b[5][col + 2] = dnx;
+        let grad = [
+            0.25 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta) / h[0],
+            0.25 * (1.0 + sx * xi) * sy * (1.0 + sz * zeta) / h[1],
+            0.25 * (1.0 + sx * xi) * (1.0 + sy * eta) * sz / h[2],
+        ];
+        set_strain_columns(&mut b, 3 * i, grad);
     }
     b
 }
 
-fn hex_element_stiffness(hx: f64, hy: f64, hz: f64, d_mat: &[[f64; 6]; 6]) -> [[f64; 24]; 24] {
-    let mut ke = [[0.0_f64; 24]; 24];
-    let gp = 1.0 / 3.0_f64.sqrt();
-    let coords = [-gp, gp];
-    let det_j = 0.125 * hx * hy * hz;
-    for &xi in &coords {
-        for &eta in &coords {
-            for &zeta in &coords {
-                let b = strain_disp_b(xi, eta, zeta, hx, hy, hz);
-                let mut db = [[0.0_f64; 24]; 6];
-                for r in 0..6 {
-                    for c in 0..24 {
-                        let mut s = 0.0;
-                        for k in 0..6 {
-                            s += d_mat[r][k] * b[k][c];
-                        }
-                        db[r][c] = s;
-                    }
+/// Strain from the 9 internal bending modes `1 - xi^2`, `1 - eta^2`, `1 - zeta^2`.
+fn strain_mode_g(point: [f64; 3], h: [f64; 3]) -> [[f64; 9]; 6] {
+    let mut g = [[0.0_f64; 9]; 6];
+    for axis in 0..3 {
+        let mut grad = [0.0; 3];
+        grad[axis] = -4.0 * point[axis] / h[axis];
+        set_strain_columns(&mut g, 3 * axis, grad);
+    }
+    g
+}
+
+/// Accumulate `weight * a^T D b`.
+fn add_atdb<const R: usize, const C: usize>(
+    out: &mut [[f64; C]; R],
+    a: &[[f64; R]; 6],
+    d_mat: &[[f64; 6]; 6],
+    b: &[[f64; C]; 6],
+    weight: f64,
+) {
+    for c in 0..C {
+        let db: [f64; 6] = std::array::from_fn(|r| (0..6).map(|k| d_mat[r][k] * b[k][c]).sum());
+        for (r, row) in out.iter_mut().enumerate() {
+            row[c] += weight * (0..6).map(|k| a[k][r] * db[k]).sum::<f64>();
+        }
+    }
+}
+
+/// One hexahedral element with incompatible bending modes (Wilson-Taylor).
+///
+/// A plain 8-node brick cannot curve, so it is far too stiff in bending: thin parts come out with
+/// a fraction of their real stress and deflection however many layers they have. The internal
+/// modes let it curve. They are eliminated per element, so the global system does not grow.
+struct HexElement {
+    /// Stiffness with the internal modes eliminated.
+    stiffness: [[f64; 24]; 24],
+    /// Strain at each corner from the nodal displacements, internal modes included.
+    corner_strain: [[[f64; 24]; 6]; 8],
+}
+
+impl HexElement {
+    fn new(h: [f64; 3], d_mat: &[[f64; 6]; 6]) -> Self {
+        let gp = 1.0 / 3.0_f64.sqrt();
+        let weight = 0.125 * h[0] * h[1] * h[2];
+        let mut stiffness = [[0.0_f64; 24]; 24];
+        let mut k_mu = [[0.0_f64; 24]; 9];
+        let mut k_mm = [[0.0_f64; 9]; 9];
+        for (sx, sy, sz) in HEX_SIGNS {
+            let point = [gp * sx, gp * sy, gp * sz];
+            let b = strain_disp_b(point, h);
+            let g = strain_mode_g(point, h);
+            add_atdb(&mut stiffness, &b, d_mat, &b, weight);
+            add_atdb(&mut k_mu, &g, d_mat, &b, weight);
+            add_atdb(&mut k_mm, &g, d_mat, &g, weight);
+        }
+
+        // modes = -k_mm^-1 k_mu * u. `k_mm` is positive definite, so no pivoting is needed.
+        let mut modes = k_mu.map(|row| row.map(|v| -v));
+        for i in 0..9 {
+            let (k_row, m_row) = (k_mm[i], modes[i]);
+            for r in (0..9).filter(|&r| r != i) {
+                let factor = k_mm[r][i] / k_row[i];
+                for c in 0..9 {
+                    k_mm[r][c] -= factor * k_row[c];
                 }
-                for r in 0..24 {
-                    for c in r..24 {
-                        let mut s = 0.0;
-                        for k in 0..6 {
-                            s += b[k][r] * db[k][c];
-                        }
-                        let v = s * det_j;
-                        ke[r][c] += v;
-                        if r != c {
-                            ke[c][r] += v;
-                        }
-                    }
+                for c in 0..24 {
+                    modes[r][c] -= factor * m_row[c];
                 }
             }
         }
+        for i in 0..9 {
+            let pivot = k_mm[i][i];
+            modes[i].iter_mut().for_each(|v| *v /= pivot);
+        }
+
+        for r in 0..24 {
+            for c in 0..24 {
+                stiffness[r][c] += (0..9).map(|m| k_mu[m][r] * modes[m][c]).sum::<f64>();
+            }
+        }
+        let corner_strain = HEX_SIGNS.map(|(sx, sy, sz)| {
+            let mut strain = strain_disp_b([sx, sy, sz], h);
+            let g = strain_mode_g([sx, sy, sz], h);
+            for (row, g_row) in strain.iter_mut().zip(&g) {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v += (0..9).map(|m| g_row[m] * modes[m][c]).sum::<f64>();
+                }
+            }
+            strain
+        });
+        Self { stiffness, corner_strain }
     }
-    ke
 }
 
 fn point_inside_tris(p: Vec3, tris: &[(Vec3, Vec3, Vec3)]) -> bool {
@@ -326,6 +415,14 @@ fn point_inside_tris(p: Vec3, tris: &[(Vec3, Vec3, Vec3)]) -> bool {
     hits % 2 == 1
 }
 
+/// Von Mises stress from `[xx, yy, zz, xy, yz, zx]`.
+fn von_mises([sx, sy, sz, txy, tyz, tzx]: [f64; 6]) -> f64 {
+    (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
+        + 3.0 * (txy * txy + tyz * tyz + tzx * tzx))
+        .max(0.0)
+        .sqrt()
+}
+
 /// Run a static linear-elastic 3D FEM stress and deflection check on `mesh`.
 pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport> {
     if mesh.faces.is_empty() {
@@ -345,6 +442,9 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
     let f_mag = (opts.force_n[0].powi(2) + opts.force_n[1].powi(2) + opts.force_n[2].powi(2)).sqrt();
     if f_mag < 1e-12 {
         return Err(FemError::InvalidParam("applied force cannot be zero".into()));
+    }
+    if opts.displacement_limit_mm.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+        return Err(FemError::InvalidParam("displacement_limit_mm must be > 0".into()));
     }
     let mat = lookup_material(&opts.material)?;
     let bb = mesh.aabb();
@@ -445,7 +545,6 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
 
     let mut fixed_dof = vec![false; n_dof];
     let mut fixed_nodes = 0usize;
-    let mut load_nodes = Vec::new();
     for (nid, &pos) in node_grid_pos.iter().enumerate() {
         if on_plane(pos, opts.fixed) {
             fixed_dof[3 * nid] = true;
@@ -453,33 +552,44 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
             fixed_dof[3 * nid + 2] = true;
             fixed_nodes += 1;
         }
-        if on_plane(pos, opts.load_face) {
-            load_nodes.push(nid);
-        }
     }
     if fixed_nodes == 0 {
         return Err(FemError::Solver(
             "no active mesh nodes found on fixed boundary plane".into(),
         ));
     }
-    if load_nodes.is_empty() {
+
+    // Spread the force evenly over the loaded area. An equal share per node would overload the
+    // edges and corners, which carry less area than the nodes inside the face.
+    let mut load_share = vec![0.0_f64; n_nodes];
+    let mut loaded_faces = 0usize;
+    for el in &elements {
+        let on_face = el.map(|nid| on_plane(node_grid_pos[nid], opts.load_face));
+        if on_face.iter().filter(|&&on| on).count() == 4 {
+            loaded_faces += 1;
+            for (&nid, _) in el.iter().zip(on_face).filter(|(_, on)| *on) {
+                load_share[nid] += 0.25;
+            }
+        }
+    }
+    if loaded_faces == 0 {
         return Err(FemError::Solver(
             "no active mesh nodes found on loaded boundary plane".into(),
         ));
     }
 
     let mut f = vec![0.0_f64; n_dof];
-    let n_load = load_nodes.len() as f64;
-    for &nid in &load_nodes {
+    for (nid, share) in load_share.iter().enumerate() {
         if !fixed_dof[3 * nid] {
-            f[3 * nid] += opts.force_n[0] / n_load;
-            f[3 * nid + 1] += opts.force_n[1] / n_load;
-            f[3 * nid + 2] += opts.force_n[2] / n_load;
+            for (axis, force) in opts.force_n.iter().enumerate() {
+                f[3 * nid + axis] = force * share / loaded_faces as f64;
+            }
         }
     }
 
     let d_mat = constitutive_d(mat.youngs_modulus_mpa, mat.poissons_ratio);
-    let ke = hex_element_stiffness(hx, hy, hz, &d_mat);
+    let element = HexElement::new([hx, hy, hz], &d_mat);
+    let ke = &element.stiffness;
 
     let mut diag = vec![0.0_f64; n_dof];
     for el in &elements {
@@ -535,18 +645,22 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
     let mut p = z.clone();
     let mut ap = vec![0.0_f64; n_dof];
 
-    let f_norm = f.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
+    let f_norm = f.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if f_norm <= 0.0 {
+        return Err(FemError::Solver(
+            "the load acts only on fixed nodes, so there is nothing to solve".into(),
+        ));
+    }
     let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-    let max_iters = (n_dof * 4).clamp(400, 6000);
-    let tol = 1e-7;
+    let max_iters = (n_dof * 4).clamp(400, 20_000);
     let mut iters = 0usize;
-    let mut rel_res = 1.0;
 
     for it in 1..=max_iters {
         iters = it;
         matvec(&p, &mut ap);
         let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if pap <= 1e-24 {
+        // An absolute floor here would stop lightly loaded parts before they converge.
+        if pap.is_nan() || pap <= 0.0 {
             break;
         }
         let alpha = rz / pap;
@@ -556,8 +670,7 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
             r[i] -= alpha * ap[i];
             r_sq += r[i] * r[i];
         }
-        rel_res = r_sq.sqrt() / f_norm;
-        if rel_res < tol {
+        if r_sq.sqrt() / f_norm < PCG_TOLERANCE {
             break;
         }
         let mut rz_new = 0.0;
@@ -565,12 +678,18 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
             z[i] = r[i] * inv_diag[i];
             rz_new += r[i] * z[i];
         }
-        let beta = rz_new / rz.max(1e-30);
+        let beta = rz_new / rz;
         for i in 0..n_dof {
             p[i] = z[i] + beta * p[i];
         }
         rz = rz_new;
     }
+
+    // The residual updated inside PCG drifts from the true one. When the loaded region is not
+    // connected to the support it can even look converged at an enormous displacement.
+    matvec(&u, &mut ap);
+    let rel_res = f.iter().zip(&ap).map(|(fi, ku)| (fi - ku).powi(2)).sum::<f64>().sqrt() / f_norm;
+    let converged = rel_res <= CONVERGED_RESIDUAL;
 
     let mut max_disp = 0.0_f64;
     let mut max_disp_xyz = [0.0_f64; 3];
@@ -585,8 +704,10 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
         }
     }
 
-    let b_center = strain_disp_b(0.0, 0.0, 0.0, hx, hy, hz);
-    let mut max_vm = 0.0_f64;
+    // Bending stress peaks at the surface, so read it at the element corners, not the centres.
+    // Averaging the corners that share a node evens out the jumps between elements.
+    let mut node_stress = vec![[0.0_f64; 6]; n_nodes];
+    let mut node_elements = vec![0.0_f64; n_nodes];
     let mut ue = [0.0_f64; 24];
     for el in &elements {
         for a in 0..8 {
@@ -595,48 +716,54 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
             ue[3 * a + 1] = u[g + 1];
             ue[3 * a + 2] = u[g + 2];
         }
-        let mut strain = [0.0_f64; 6];
-        for r_idx in 0..6 {
-            let mut s_val = 0.0;
-            for c_idx in 0..24 {
-                s_val += b_center[r_idx][c_idx] * ue[c_idx];
+        for (b, &nid) in element.corner_strain.iter().zip(el) {
+            let strain = b.map(|row| row.iter().zip(&ue).map(|(b, u)| b * u).sum::<f64>());
+            for (total, row) in node_stress[nid].iter_mut().zip(&d_mat) {
+                *total += row.iter().zip(&strain).map(|(d, e)| d * e).sum::<f64>();
             }
-            strain[r_idx] = s_val;
+            node_elements[nid] += 1.0;
         }
-        let mut stress = [0.0_f64; 6];
-        for r_idx in 0..6 {
-            let mut s_val = 0.0;
-            for c_idx in 0..6 {
-                s_val += d_mat[r_idx][c_idx] * strain[c_idx];
-            }
-            stress[r_idx] = s_val;
-        }
-        let (sx, sy, sz_s, txy, tyz, tzx) = (
-            stress[0], stress[1], stress[2], stress[3], stress[4], stress[5],
-        );
-        let vm = (0.5 * ((sx - sy).powi(2) + (sy - sz_s).powi(2) + (sz_s - sx).powi(2))
-            + 3.0 * (txy * txy + tyz * tyz + tzx * tzx))
-            .max(0.0)
-            .sqrt();
-        max_vm = max_vm.max(vm);
     }
+    let max_vm = node_stress
+        .iter()
+        .zip(&node_elements)
+        .map(|(total, n)| von_mises(total.map(|v| v / n)))
+        .fold(0.0_f64, f64::max);
 
     let sf = if max_vm > 1e-12 {
         mat.yield_strength_mpa / max_vm
     } else {
         f64::INFINITY
     };
-    let pass = sf >= opts.target_safety_factor;
-    let summary = format!(
-        "{}: max disp={:.4} mm, max von Mises={:.2} MPa (yield {:.0} MPa), SF={:.2} (target {:.2}) -> {}",
-        mat.name,
-        max_disp,
-        max_vm,
-        mat.yield_strength_mpa,
-        sf,
-        opts.target_safety_factor,
-        if pass { "PASS" } else { "FAIL" }
-    );
+    let displacement_limit_mm =
+        opts.displacement_limit_mm.unwrap_or(max_dim * DEFAULT_DISPLACEMENT_RATIO);
+    let strong_enough = sf >= opts.target_safety_factor;
+    let stiff_enough = max_disp <= displacement_limit_mm;
+    let pass = converged && strong_enough && stiff_enough;
+    let summary = if converged {
+        let verdict = match (strong_enough, stiff_enough) {
+            (true, true) => "PASS",
+            (false, true) => "FAIL (safety factor)",
+            (true, false) => "FAIL (displacement)",
+            (false, false) => "FAIL (safety factor, displacement)",
+        };
+        format!(
+            "{}: max disp={:.4} mm (limit {:.4}), max von Mises={:.2} MPa (yield {:.0} MPa), SF={:.2} (target {:.2}) -> {}",
+            mat.name,
+            max_disp,
+            displacement_limit_mm,
+            max_vm,
+            mat.yield_strength_mpa,
+            sf,
+            opts.target_safety_factor,
+            verdict
+        )
+    } else {
+        format!(
+            "{}: solver did not converge (residual {:.1e} after {} iterations), so stress and displacement are not reliable; check that the loaded face is connected to the fixed face, or try a smaller max_grid_cells -> FAIL (not converged)",
+            mat.name, rel_res, iters
+        )
+    };
 
     Ok(FemReport {
         material: mat.id.to_string(),
@@ -646,8 +773,10 @@ pub fn solve_static_fem(mesh: &PolyMesh, opts: &FemOptions) -> Result<FemReport>
         dof_count: n_dof,
         pcg_iterations: iters,
         relative_residual: rel_res,
+        converged,
         max_displacement_mm: max_disp,
         max_displacement_xyz_mm: max_disp_xyz,
+        displacement_limit_mm,
         max_von_mises_mpa: max_vm,
         yield_strength_mpa: mat.yield_strength_mpa,
         safety_factor: sf,

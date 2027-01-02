@@ -1,7 +1,7 @@
 {
   "name": "sculta-3d",
   "version": "0.6.0",
-  "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~0.8 MB WASM library, and MCP server.",
+  "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~3 MB WASM library, and MCP server.",
   "license": "MIT",
   "author": "wrong-nebula",
   "type": "module",

@@ -6,8 +6,10 @@
 use crate::analytic::ortho_ref_dir;
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh, TangentMode, Texture};
+use crate::print_facets::refine_curved_facets;
 use crate::units::Unit;
 use smallvec::{smallvec, SmallVec};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::fs::File;
@@ -4038,11 +4040,13 @@ fn push_3mf_mesh(out: &mut Vec<u8>, mesh: &PolyMesh) {
 }
 
 /// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
-/// The model declares `unit` and keeps its coordinates unscaled.
+/// The model declares `unit` and keeps its coordinates unscaled. Curved faces get finer facets
+/// where they need them (see [`crate::print_facets`]).
 pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to 3MF".into());
     }
+    let mesh = &*refine_curved_facets(mesh, unit.meters_per_unit() * 1000.0);
     let est_tris: usize = mesh
         .faces
         .iter()
@@ -4067,10 +4071,10 @@ pub fn write_scene_3mf_bytes_with_unit(
     parts: &[(&str, &PolyMesh)],
     unit: Unit,
 ) -> Result<Vec<u8>, String> {
-    let non_empty: Vec<(&str, &PolyMesh)> = parts
+    let non_empty: Vec<(&str, Cow<'_, PolyMesh>)> = parts
         .iter()
-        .copied()
         .filter(|(_, m)| !m.verts.is_empty() && !m.faces.is_empty())
+        .map(|&(name, m)| (name, refine_curved_facets(m, unit.meters_per_unit() * 1000.0)))
         .collect();
     if non_empty.is_empty() {
         return Err("cannot export empty scene to 3MF".into());
@@ -4092,7 +4096,7 @@ pub fn write_scene_3mf_bytes_with_unit(
         model.extend_from_slice(
             br#"" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#,
         );
-        for (idx, &(name, mesh)) in non_empty.iter().enumerate() {
+        for (idx, (name, mesh)) in non_empty.iter().enumerate() {
             let oid = idx + 1;
             model.extend_from_slice(br#"<object id=""#);
             push_usize(model, oid);

@@ -70,6 +70,7 @@ These root files are packaged inside the `sculta` npm tarball and tuned for codi
 
 Historical phase reports and verification records remain at their original paths:
 
+- [Benchmarks: all result tables](BENCHMARKS.md)
 - [Extended Benchmark Report (12 models across 10 labs)](EXTENDED_BENCHMARK_REPORT.md)
 - [Independent Automated Verification Report](VERIFICATION_REPORT.md)
 - [Phase 1.1: Blender 5.3 Architecture Audit](PHASE1_ARCHITECTURE_AUDIT.md)

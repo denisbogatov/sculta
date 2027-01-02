@@ -46,6 +46,7 @@ pub mod packed_region;
 pub mod packed_revision;
 pub mod packed_topology;
 pub mod packed_transform;
+pub mod print_facets;
 pub mod quad_refine;
 pub mod quad_ring;
 pub mod unsubdivide;

@@ -4,6 +4,7 @@ use sculta_core::invariants::MeshInvariants;
 use sculta_core::math::Vec3;
 use sculta_core::ops::bevel_edges;
 use sculta_core::primitives::{make_box, make_cylinder};
+use sculta_core::print_facets::refine_curved_facets;
 use sculta_core::selector::EdgeSelector;
 use sculta_core::PolyMesh;
 
@@ -62,7 +63,8 @@ fn props() -> [(&'static str, PolyMesh); 4] {
     ]
 }
 
-/// Every format must hold as many triangles as the invariants count for `mesh`.
+/// Every format must hold as many triangles as the invariants count for `mesh`, or for its
+/// refined version in the case of 3MF.
 fn assert_same_count_in_every_format(mesh: &PolyMesh, what: &str) {
     let solid = MeshInvariants::compute(mesh);
     assert!(solid.is_valid_solid(), "{what}: {}", solid.summary_line("bevelled"));
@@ -70,7 +72,16 @@ fn assert_same_count_in_every_format(mesh: &PolyMesh, what: &str) {
         let file = export_mesh_bytes(mesh, format).unwrap_or_else(|e| panic!("{what}, {format}: {e}"));
         (format, triangles_in(format, &file))
     });
-    assert!(written.iter().all(|(_, count)| *count == solid.tris), "{what}: {written:?}, not {}", solid.tris);
+    // These meshes are in metres.
+    let printed = MeshInvariants::compute(&refine_curved_facets(mesh, 1000.0));
+    assert!(printed.is_valid_solid(), "{what}: {}", printed.summary_line("refined"));
+    let expected = |format| if format == "3mf" { printed.tris } else { solid.tris };
+    assert!(
+        written.iter().all(|&(format, count)| count == expected(format)),
+        "{what}: {written:?}, not {} ({} in 3mf)",
+        solid.tris,
+        printed.tris
+    );
 }
 
 #[test]

@@ -1893,8 +1893,19 @@ impl Scene {
     /// Build a new scene of named meshes by mapping every placed vertex in world space.
     /// Instances become independent parts. Groups and the selected named part are preserved.
     pub fn map_world_vertices(&self, map: impl Fn(Vec3) -> Vec3) -> Self {
+        self.map_world_meshes(|mut mesh| {
+            for point in &mut mesh.verts {
+                *point = map(*point);
+            }
+            mesh
+        })
+    }
+
+    /// Build a new scene of named meshes by mapping every placed mesh in world space.
+    /// Instances become independent parts. Groups and the selected named part are preserved.
+    pub fn map_world_meshes(&self, map: impl Fn(PolyMesh) -> PolyMesh) -> Self {
         let mut out = Self::new();
-        // Coordinate changes preserve face counts. Open meshes must remain available for diagnostics.
+        // The caller decides on face counts. Open meshes must remain available for diagnostics.
         out.strict_manifold = false;
         out.max_faces_per_part = 0;
         out.allow_fs_import = self.allow_fs_import;
@@ -1912,10 +1923,7 @@ impl Scene {
         out.meta.group_frames = Arc::clone(&self.meta.group_frames);
 
         for node in self.placed_nodes() {
-            let mut mesh = node.world_mesh().into_owned();
-            for point in &mut mesh.verts {
-                *point = map(*point);
-            }
+            let mesh = map(node.world_mesh().into_owned());
             // An instance's generated name can coincide with an existing named part.
             let mut name = node.name.to_owned();
             let mut suffix = 2;

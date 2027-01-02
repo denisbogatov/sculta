@@ -233,12 +233,18 @@ fn opt_bool_arg(args: &Value, key: &str, default: bool) -> std::result::Result<b
 
 struct CommonResolved {
     loaded_mm: LoadedInput,
+    /// Geometry to write instead of `loaded_mm` when the output is a `.3mf`.
+    refined_mm: Option<LoadedInput>,
     unit_scale: UnitScale,
     printer: &'static PrinterProfile,
     material: &'static MaterialProfile,
 }
 
-fn resolve_common(args: &Value, roots: &[PathBuf]) -> std::result::Result<CommonResolved, String> {
+fn resolve_common(
+    args: &Value,
+    roots: &[PathBuf],
+    out: Option<&str>,
+) -> std::result::Result<CommonResolved, String> {
     let input = opt_str_arg(args, &["input", "path", "file", "code", "script"])?
         .ok_or_else(|| "missing 'input' string".to_string())?;
     let printer_id = opt_str_arg(args, &["printer", "printer_id", "profile"])?.unwrap_or(DEFAULT_PRINTER_ID);
@@ -262,9 +268,13 @@ fn resolve_common(args: &Value, roots: &[PathBuf]) -> std::result::Result<Common
     let loaded_mm = loaded
         .try_scaled_to_mm(unit_scale.scale_to_mm)
         .map_err(|e| e.to_string())?;
+    let refined_mm = loaded
+        .refined_for_3mf(unit_scale.scale_to_mm, out.map(Path::new))
+        .map_err(|e| e.to_string())?;
 
     Ok(CommonResolved {
         loaded_mm,
+        refined_mm,
         unit_scale,
         printer,
         material,
@@ -332,7 +342,7 @@ fn handle_print_check(
     let nozzle = opt_f64_arg(args, "nozzle")?;
     let spec_contract = load_spec_arg(args, roots)?;
     let calibration = load_calibration_arg(args, roots)?;
-    let resolved = resolve_common(args, roots)?;
+    let resolved = resolve_common(args, roots, None)?;
 
     let dfm_opts = DfmOptions {
         nozzle_mm: nozzle,
@@ -383,7 +393,7 @@ fn handle_print_prep(
     let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?.map(str::to_string);
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
     check_out_paths(roots, &[out_path.as_ref(), heatmap_out.as_ref()])?;
-    let resolved = resolve_common(args, roots)?;
+    let resolved = resolve_common(args, roots, out_path.as_deref())?;
 
     let (oriented, orient_res) = resolved
         .loaded_mm
@@ -398,7 +408,12 @@ fn handle_print_prep(
             scale_to_mm: 1.0,
             ..Default::default()
         };
-        let bytes = oriented
+        let output = resolved.refined_mm.as_ref().map(|r| {
+            r.oriented_like(&orient_res, resolved.printer, &DfmOptions::default())
+        });
+        let bytes = output
+            .as_ref()
+            .unwrap_or(&oriented)
             .export_to_format_bytes(ext, resolved.printer, resolved.material, &opts_3mf)
             .map_err(|e| e.to_string())?;
         std::fs::write(p, &bytes).map_err(|e| format!("failed writing '{path_str}': {e}"))?;
@@ -453,7 +468,7 @@ fn handle_print_export(args: &Value, roots: &[PathBuf]) -> std::result::Result<S
         None => PlacementMode::Fixed,
     };
     let nozzle = opt_f64_arg(args, "nozzle")?;
-    let resolved = resolve_common(args, roots)?;
+    let resolved = resolve_common(args, roots, Some(&out_path))?;
 
     let dfm_opts = DfmOptions {
         nozzle_mm: nozzle,
@@ -461,13 +476,15 @@ fn handle_print_export(args: &Value, roots: &[PathBuf]) -> std::result::Result<S
         ..Default::default()
     };
     let target = if orient {
-        resolved
+        let (oriented, found) = resolved
             .loaded_mm
             .auto_orient_mm(resolved.printer, resolved.material, &dfm_opts)
-            .map_err(|e| e.to_string())?
-            .0
+            .map_err(|e| e.to_string())?;
+        resolved
+            .refined_mm
+            .map_or(oriented, |r| r.oriented_like(&found, resolved.printer, &dfm_opts))
     } else {
-        resolved.loaded_mm
+        resolved.refined_mm.unwrap_or(resolved.loaded_mm)
     };
 
     let bb = target.aabb();

@@ -11,7 +11,7 @@ flowchart LR
   subgraph OptIn["Opt-In Workspace Crates (excluded from default-members)"]
     W["sculta-wasm (wasm32 + wasm-opt)"]
     SRV["sculta-server (HTTP/1.1)"]
-    IMG["FROM scratch (< 5 MB musl)"]
+    IMG["FROM scratch (~15 MB musl)"]
     SRV --> IMG
   end
   subgraph Core["default-members (Core)"]

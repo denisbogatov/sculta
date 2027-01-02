@@ -536,6 +536,7 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let loaded = load_input_path(input_arg)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let refined = loaded.refined_for_3mf(unit.scale_to_mm, out_path.as_deref().map(Path::new))?;
 
     let dfm_opts = DfmOptions {
         layer_height_mm: common.layer_height,
@@ -554,7 +555,9 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
             nozzle_mm: common.nozzle,
             ..Default::default()
         };
-        let bytes = oriented.export_to_format_bytes(ext, printer, material, &opts_3mf)?;
+        let output = refined.map(|r| r.oriented_like(&orient_res, printer, &dfm_opts));
+        let output = output.as_ref().unwrap_or(&oriented);
+        let bytes = output.export_to_format_bytes(ext, printer, material, &opts_3mf)?;
         std::fs::write(p, &bytes).map_err(PrintError::Io)?;
     }
 
@@ -702,6 +705,7 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
     let loaded = load_input_path(input_arg)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let refined = loaded.refined_for_3mf(unit.scale_to_mm, Some(Path::new(out_str)))?;
 
     let dfm_opts = DfmOptions {
         layer_height_mm: common.layer_height,
@@ -710,10 +714,10 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
         ..Default::default()
     };
     let target = if orient {
-        let (oriented, _) = mm_input.auto_orient_mm(printer, material, &dfm_opts)?;
-        oriented
+        let (oriented, found) = mm_input.auto_orient_mm(printer, material, &dfm_opts)?;
+        refined.map_or(oriented, |r| r.oriented_like(&found, printer, &dfm_opts))
     } else {
-        mm_input
+        refined.unwrap_or(mm_input)
     };
 
     let bb = target.aabb();
