@@ -4,6 +4,7 @@ use std::fmt;
 
 /// Length unit of a model's coordinates. Scenes default to metres.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Unit {
     Micrometer,
     Millimeter,

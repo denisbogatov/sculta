@@ -2114,6 +2114,7 @@ impl PolyMesh {
         };
 
         // Area-weighted normal of the valid faces around a vertex, zero without any.
+        let sharp: Vec<_> = self.faces.iter().map(|f| f.has_tag("studio:sharp_cap")).collect();
         let normal_around = |vi: usize| -> Vec3 {
             let mut acc = Vec3::ZERO;
             if vi < nv {
@@ -2173,14 +2174,14 @@ impl PolyMesh {
                 }
                 // Fast path for smooth interior vertices where all incident faces lie within
                 // half the smoothing angle of the first face (spherical triangle inequality).
-                if all_primary && vi < nv && inc.len() >= 2 && inc.len() <= MASK_BITS {
+                if all_primary && !inc.iter().any(|&(f, _)| sharp[f as usize]) && vi < nv && inc.len() >= 2 && inc.len() <= MASK_BITS {
                     if let Some(hc) = half_cos {
                         let f0 = inc[0].0 as usize;
                         let fn0 = face_eff_n[f0];
                         // Check compact 4-byte coplanar group IDs first when shared groups exist:
                         // all interior flat-cap vertices match `g0` without touching 24 B `face_eff_n`
                         // or 8 B `face_eff_area` for the rest of the fan.
-                        if let Some(groups) = &shared_groups {
+                        if let Some(groups) = shared_groups.as_ref().filter(|_| !inc.iter().any(|&(f, _)| sharp[f as usize])) {
                             let g0 = groups[f0];
                             if is_cardinal_unit(fn0)
                                 && inc[1..].iter().all(|&(nfi, _)| groups[nfi as usize] == g0)
@@ -2254,7 +2255,7 @@ impl PolyMesh {
                     if let Some(ct) = ct_opt {
                         let thresh = ct - 1e-6;
                         if fn0_valid && vi < nv {
-                            if let Some(groups) = &shared_groups {
+                            if let Some(groups) = shared_groups.as_ref().filter(|_| !inc.iter().any(|&(f, _)| sharp[f as usize])) {
                                 let gid = groups[fi];
                                 if let Some(&(_, prev)) = cached.iter().find(|&&(g, _)| g == gid) {
                                     // SAFETY: `prev` was written on an earlier iteration of this `inc` loop.
@@ -2271,6 +2272,7 @@ impl PolyMesh {
                                 let mut same_normal = true;
                                 for (i, &(nfi, _)) in inc.iter().enumerate() {
                                     let nfi = nfi as usize;
+                                    if fi != nfi && (sharp[fi] || sharp[nfi]) { continue; }
                                     let n_other = face_eff_n[nfi];
                                     let eligible = if n_other == fn0 {
                                         true
@@ -2322,6 +2324,7 @@ impl PolyMesh {
                                     let mut primary = 0u64;
                                     for (i, &(nfi, _)) in chunk.iter().enumerate() {
                                         let nfi = nfi as usize;
+                                    if fi != nfi && (sharp[fi] || sharp[nfi]) { continue; }
                                         if fn_is_valid(nfi)
                                             && (!has_spans || face_span_id[nfi] == sid_here)
                                             && fn0.dot(face_eff_n[nfi]) >= thresh
@@ -2366,6 +2369,7 @@ impl PolyMesh {
                                 let mut any_hit = false;
                                 for &(nfi, _) in inc {
                                     let nfi = nfi as usize;
+                                    if fi != nfi && (sharp[fi] || sharp[nfi]) { continue; }
                                     if fn_is_valid(nfi)
                                         && (!has_spans || face_span_id[nfi] == sid_here)
                                     {
@@ -2384,6 +2388,7 @@ impl PolyMesh {
                                 } else if any_hit {
                                     for &(nfi, c_idx) in inc {
                                         let nfi = nfi as usize;
+                                    if fi != nfi && (sharp[fi] || sharp[nfi]) { continue; }
                                         if fn_is_valid(nfi)
                                             && (!has_spans || face_span_id[nfi] == sid_here)
                                             && fn0.dot(face_eff_n[nfi]) >= thresh
@@ -5761,3 +5766,6 @@ mod triangulation_tests {
 
 #[cfg(test)]
 mod weld_tests;
+
+#[path = "studio_channels.rs"]
+mod studio_channels;

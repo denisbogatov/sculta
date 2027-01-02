@@ -7,6 +7,10 @@
 //!   call  := ID '(' [arg (',' arg)*] ')'
 //!   arg   := [ID '='] expr
 
+#[path = "sculta_attributes.rs"]
+mod sculta_attributes;
+#[path = "studio_profiles.rs"]
+mod studio_profiles;
 use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
@@ -1043,13 +1047,16 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => 4,
         "repair" => 4,
         "features" | "facts" => 1,
-        "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" | "chord_tol" => 1,
+        "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
         "box" | "torus" | "tube" | "extrude2d" => 3,
         "cyl" | "cylinder" | "prism" | "cone" | "frustum" => 4,
         "sphere" | "icosphere" => 2,
         "ellipsoid" => 5,
         "capsule" => 4,
         "revolve" | "sweep" => 2,
+        "join_meshes" | "make_unique" | "studio_mesh" => 1,
+        "update_instances" => 2,
+        "studio_replace" => 3,
         "arc_tube" => 7,
         "pipe" | "hollow_cyl" | "thread" | "helix" => 5,
         "loft" => 3,
@@ -1239,9 +1246,13 @@ static CALL_NAMES: &[&str] = &[
     "undo",
     "units",
     "unit",
-    "chord_tol",
     "del",
     "remove",
+    "make_unique",
+    "update_instances",
+    "join_meshes",
+    "studio_replace",
+    "studio_mesh",
     "group",
     "inst",
     "instance",
@@ -1492,17 +1503,18 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         }
         "repair" => &["mesh", "part", "weld_tol", "tol", "fill_holes", "fix_winding"],
         "features" | "facts" => &["part", "p"],
-        "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
-        "group" => &["path", "name", "parts", "children", "pivot"],
+        "checkpoint" | "rollback" => &["name", "tag"],
+        "del" | "remove" => &["name", "tag", "scope"],
+        "join_meshes" | "make_unique" | "update_instances" | "studio_replace" | "studio_mesh" => &[],
+        "group" => &["path", "name", "parts", "children", "pivot", "scope"],
         "inst" | "instance" => &[
             "part", "mesh", "proto", "at", "pos", "rot", "rotate", "scale", "group", "parent",
             "name",
         ],
         "units" | "unit" => &["name", "unit"],
-        "chord_tol" => &["tol", "tolerance", "error"],
         "undo" | "range" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
-        "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
+        "cyl" | "cylinder" | "prism" => &["r", "sharp_caps", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "sphere" => &["r", "radius", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "ellipsoid" => &["rx", "ry", "rz", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
@@ -1514,8 +1526,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "scale_end", "taper", "scales", "cap", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "d0", "d1", "y0", "y1", "x0", "x1", "plane", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
-        "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "interp", "interpolation", "steps", "subdivs", "rot", "rotate", "at", "center", "z0"],
-        "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "open", "rot", "rotate", "at", "center", "z0"],
+        "loft" => &["placed", "closed", "caps", "min_segments", "max_edge", "cap_mode", "preserve_quads", "rim", "openings", "path", "cut_mode", "shared_reach", "uv_scale", "sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "interp", "interpolation", "steps", "subdivs", "rot", "rotate", "at", "center", "z0"],
+        "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "nurbs_surface" => &[
             "grid", "points", "pts", "ctrl", "weights", "degree_u", "deg_u", "degree_v", "deg_v",
             "tol", "tolerance", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate",
@@ -1564,7 +1576,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "offset" => &["mesh", "part", "d", "dist", "distance", "offset"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
-        "load" | "import" => &["path", "file", "yup", "union", "rot", "rotate", "at", "center", "z0"],
+        "load" | "import" => &["path", "file", "yup", "union", "studio_from", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
         "flat" => &[],
@@ -3509,6 +3521,8 @@ impl<'a> Parser<'a> {
                                 body_start: mdef.body_start,
                                 body_end: mdef.body_end,
                             }))
+} else if let Some(mesh) = self.scene.resolve_instance_mesh(&id) {
+                            Ok(Val::Mesh(Arc::new(mesh)))
                         } else if matches!(id.as_str(), "x" | "y" | "z") {
                             Ok(Val::BareAxis(id))
                         } else if is_bare_selector_kw(id.as_str()) {
@@ -4913,18 +4927,7 @@ impl<'a> Parser<'a> {
                 self.scene.unit = parsed;
                 return Ok(Val::Bool(true));
             }
-            "chord_tol" => {
-                let tol = pos.first().or(kw.get_any(&["tol", "tolerance", "error"]))
-                    .ok_or(format!("{ctx}: missing chord error budget"))?
-                    .as_num(&ctx)?;
-                if !tol.is_finite() || tol <= 0.0 {
-                    return Err(format!(
-                        "{ctx}: chord_tol requires a positive finite tolerance (got {tol})"
-                    ));
-                }
-                self.scene.set_chord_tol(Some(tol));
-                return Ok(Val::Bool(true));
-            }
+            "chord_tol" => return Err("Chord budgets are unavailable in Studio".into()),
             "undo" => {
                 self.scene.undo().map_err(|e| match e {
                     sculta_core::SceneError::NothingToUndo => format!(
@@ -4943,10 +4946,13 @@ impl<'a> Parser<'a> {
                 let target = pos.first().or(kw.get_any(&["name", "tag"]))
                     .ok_or(format!("{ctx}: missing part name"))?
                     .as_str(&ctx)?;
+                let scope = kw.get("scope").map(|v| v.as_str(&ctx)).transpose()?;
                 self.scene
-                    .remove_part(target)
+                    .remove_scoped(target, scope)
                     .map_err(|e| format!("{ctx}: {e}"))?;
-                self.vars.remove(target);
+                if scope != Some("set") {
+                    self.vars.remove(target);
+                }
                 return Ok(Val::Bool(true));
             }
             // Scene-wide glTF export defaults: `pivot("base")`, `smooth(50)`, `flat()` (no mesh argument).
@@ -4987,11 +4993,12 @@ impl<'a> Parser<'a> {
                     .to_string();
                 let parts_val = kw.get_any(&["parts", "children"]).or(pos.get(1))
                     .ok_or(format!("{ctx}: missing parts list (e.g. [\"a\", \"b\"])"))?;
+                let scope = kw.get("scope").map(|v| v.as_str(&ctx)).transpose()?;
                 let mut count = 0usize;
                 match parts_val {
                     Val::Str(s) | Val::BareAxis(s) => {
                         self.scene
-                            .set_part_group(s, &path)
+                            .group_scoped(s, &path, scope)
                             .map_err(|e| format!("{ctx}: {e}"))?;
                         count += 1;
                     }
@@ -4999,7 +5006,7 @@ impl<'a> Parser<'a> {
                         for it in items {
                             let pname = it.as_str(&ctx)?;
                             self.scene
-                                .set_part_group(pname, &path)
+                                .group_scoped(pname, &path, scope)
                                 .map_err(|e| format!("{ctx}: {e}"))?;
                             count += 1;
                         }
@@ -5017,11 +5024,86 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(Val::Num(count as f64));
             }
+            "join_meshes" => {
+                let mesh = studio_profiles::join_meshes(&pos, self.scene.max_faces_per_part)?;
+                return Ok(Val::Mesh(Arc::new(mesh)));
+            }
+            "studio_mesh" | "studio_replace" => {
+                // Transport exact UTF-8 bytes independent of Pipe identifiers, string
+                // escapes, parser locals and names which also resolve to scalars.
+                let hex = pos.first().ok_or(format!("{ctx}: missing object name"))?.as_str(&ctx)?;
+                if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("{ctx}: invalid hex object name"));
+                }
+                let bytes = (0..hex.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i+2], 16))
+                    .collect::<Result<Vec<_>, _>>().map_err(|e| format!("{ctx}: {e}"))?;
+                let target = String::from_utf8(bytes).map_err(|e| format!("{ctx}: {e}"))?;
+                if name == "studio_mesh" {
+                    let mesh = self.scene.merged_mesh(Some(&target)).map_err(|e| format!("{ctx}: {e}"))?;
+                    return Ok(Val::Mesh(Arc::new(mesh)));
+                }
+                if !self.scene.strict_manifold {
+                    return Err(format!("{ctx}: Studio replacements require strict mode"));
+                }
+                let replacement = pos.get(1).ok_or(format!("{ctx}: missing mesh"))?.as_mesh(&ctx)?;
+                let kind = pos.get(2).ok_or(format!("{ctx}: missing object kind"))?.as_str(&ctx)?;
+                match kind {
+                    "instance" => self.scene.make_unique(&target).map_err(|e| self.map_scene_err(&ctx, e))?,
+                    k if (k == "part" || k == "uv0" || k == "mirror_x" || k == "bevel_count" || k.starts_with("chamfer:") || k.starts_with("bevel_base:") || k.starts_with("array:") || k.starts_with("collapse:") || k.starts_with("divide:")) && self.scene.get_part(&target).is_ok() => (),
+                    _ => return Err(format!("{ctx}: expected an existing {kind} named '{target}'")),
+                }
+                let mesh = if kind == "uv0" {
+                    sculta_attributes::project_uv(self.scene, &target, replacement)?
+                } else if let Some(proof) = kind.strip_prefix("chamfer:") {
+                    sculta_attributes::transfer_chamfer(self.scene, &target, replacement, Some(proof))?
+                } else if let Some(depth) = kind.strip_prefix("bevel_base:") {
+                    sculta_attributes::bevel_base(self.scene, &target, replacement, depth)?
+                } else if kind == "bevel_count" {
+                    sculta_attributes::resegment(self.scene, &target, replacement)?
+                } else if let Some(spec) = kind.strip_prefix("collapse:") {
+                    sculta_attributes::collapse_edge(self.scene, &target, replacement, spec)?
+                } else if let Some(spec) = kind.strip_prefix("divide:") {
+                    sculta_attributes::divide_edges(self.scene, &target, replacement, spec)?
+                } else if kind == "mirror_x" {
+                    sculta_attributes::mirror_pair(self.scene, &target, replacement)?
+                } else if let Some(step) = kind.strip_prefix("array:") {
+                    sculta_attributes::array_copies(self.scene, &target, replacement, step)?
+                } else {
+                    sculta_attributes::transfer(self.scene, &target, replacement)?
+                };
+                self.scene.set_part(&target, mesh).map_err(|e| self.map_scene_err(&ctx, e))?;
+                self.vars.remove(&target);
+                return Ok(Val::Bool(true));
+            }
+            "make_unique" => {
+                let target = pos.first().ok_or(format!("{ctx}: missing instance name"))?.as_str(&ctx)?;
+                self.scene.make_unique(target).map_err(|e| self.map_scene_err(&ctx, e))?;
+                self.vars.remove(target);
+                return Ok(Val::Bool(true));
+            }
+            "update_instances" => {
+                let set = pos.first().ok_or(format!("{ctx}: missing instance set"))?.as_str(&ctx)?;
+                let mesh = pos.get(1).ok_or(format!("{ctx}: missing prototype mesh"))?.as_mesh(&ctx)?;
+                let source = match (arg_names.pos.get(1), pos.get(1)) {
+                    (Some(Some(id)), Some(Val::Mesh(m))) => Some((id.as_str(), m)),
+                    _ => None,
+                };
+                self.scene.update_instances(set, mesh, source).map_err(|e| self.map_scene_err(&ctx, e))?;
+                return Ok(Val::Bool(true));
+            }
             "inst" | "instance" => {
-                let proto = kw.get_any(&["part", "mesh", "proto"]).or(pos.first())
-                    .ok_or(format!("{ctx}: missing prototype mesh"))?
-                    .as_mesh(&ctx)?;
-                let at_val = kw.get_any(&["at", "pos"]).or(pos.get(1))
+                let prototype = kw
+                    .get("part")
+                    .or_else(|| kw.get("mesh"))
+                    .or_else(|| kw.get("proto"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing prototype mesh"))?;
+                let proto = prototype.as_mesh(&ctx)?;
+                let at_val = kw
+                    .get("at")
+                    .or_else(|| kw.get("pos"))
+                    .or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing at=(x,y,z) or at=[(x,y,z), ...]"))?;
                 let positions: Vec<Vec3> = if let Ok(v) = at_val.as_vec3(&ctx) {
                     vec![v]
@@ -5130,9 +5212,17 @@ impl<'a> Parser<'a> {
                         )
                     })
                     .collect();
+                let source = match ["part", "mesh", "proto"].into_iter().find(|k| kw.contains_key(*k)) {
+                    Some(key) => arg_names.kw.get(key).map(String::as_str),
+                    None => arg_names.pos.first().and_then(|id| id.as_deref()),
+                };
+                let source = match (source, prototype) {
+                    (Some(id), Val::Mesh(m)) => Some((id, m)),
+                    _ => None,
+                };
                 let added = self
                     .scene
-                    .add_instances(inst_name, proto, transforms, grp)
+                    .add_named_instances(inst_name, proto, transforms, grp, source)
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
                 return Ok(Val::Num(added as f64));
             }
@@ -5162,130 +5252,7 @@ impl<'a> Parser<'a> {
                 FaceSelector::parse_simple(&sel_str).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Str(sel_str));
             }
-            "include" => {
-                let path = kw.get_any(&["path", "file"]).or(pos.first())
-                    .ok_or_else(|| format!("{ctx}: missing file path (e.g. include(\"lib.sculta\"))"))?
-                    .as_str(&ctx)?
-                    .to_string();
-                if self.include_stack.len() >= MAX_INCLUDE_DEPTH {
-                    return Err(format!(
-                        "{ctx}: include depth exceeds limit ({MAX_INCLUDE_DEPTH})"
-                    ));
-                }
-                let (inc_src, canon_key, next_dir) = self
-                    .scene
-                    .load_include_text(&path, self.current_dir.as_deref())
-                    .map_err(|e| format!("{ctx}: {e}"))?;
-                if self.include_stack.iter().any(|k| k == &canon_key) {
-                    return Err(format!("{ctx}: include cycle detected for '{path}'"));
-                }
-                let inc_toks: Arc<[(Tok, usize)]> = Arc::from(
-                    tokenize(&inc_src).map_err(|e| format!("{ctx}: in '{path}': {e}"))?,
-                );
-                self.include_stack.push(canon_key);
-                let saved_toks = std::mem::replace(&mut self.toks, inc_toks);
-                let saved_pos = std::mem::replace(&mut self.pos, 0);
-                let saved_dir = std::mem::replace(&mut self.current_dir, next_dir);
-                let run_res = self.run_stmts();
-                self.toks = saved_toks;
-                self.pos = saved_pos;
-                self.current_dir = saved_dir;
-                self.include_stack.pop();
-                run_res.map_err(|e| format!("{ctx}: in '{path}': {e}"))?;
-                return Ok(Val::Bool(true));
-            }
-            "load_csv" => {
-                let path = kw
-                    .get_any(&["path", "file"])
-                    .or(pos.first())
-                    .ok_or_else(|| format!("{ctx}: missing CSV path or asset key"))?
-                    .as_str(&ctx)?;
-                let skip_header = kw
-                    .get("header")
-                    .or(pos.get(1))
-                    .map(|v| v.as_bool(&ctx))
-                    .transpose()?
-                    .unwrap_or(false);
-                let sep_str = kw
-                    .get_any(&["sep", "delimiter"])
-                    .or(pos.get(2))
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or(",");
-                let sep = sep_str.chars().next().unwrap_or(',');
-                let bytes = self
-                    .scene
-                    .read_sandboxed_asset_bytes(path)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| format!("{ctx}: '{path}' is not valid UTF-8"))?;
-                let mut rows = Vec::new();
-                let mut skipped = false;
-                for raw_line in text.lines() {
-                    let line_s = raw_line.trim();
-                    if line_s.is_empty() || line_s.starts_with('#') {
-                        continue;
-                    }
-                    if skip_header && !skipped {
-                        skipped = true;
-                        continue;
-                    }
-                    let cells: Vec<Val> = line_s
-                        .split(sep)
-                        .map(|cell| {
-                            let c = cell.trim().trim_matches('"');
-                            if let Ok(n) = c.parse::<f64>() {
-                                if n.is_finite() {
-                                    return Val::Num(n);
-                                }
-                            }
-                            Val::Str(c.to_string())
-                        })
-                        .collect();
-                    rows.push(Val::List(cells));
-                }
-                return Ok(Val::List(rows));
-            }
-            "load_json" => {
-                let path = kw
-                    .get_any(&["path", "file"])
-                    .or(pos.first())
-                    .ok_or_else(|| format!("{ctx}: missing JSON path or asset key"))?
-                    .as_str(&ctx)?;
-                let key_path = kw
-                    .get("key")
-                    .or(pos.get(1))
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?;
-                let bytes = self
-                    .scene
-                    .read_sandboxed_asset_bytes(path)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
-                let root: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("{ctx}: invalid JSON in '{path}': {e}"))?;
-                let mut cur = &root;
-                if let Some(kp) = key_path {
-                    for seg in kp.split('.').filter(|s| !s.is_empty()) {
-                        if let Some(obj) = cur.as_object() {
-                            cur = obj.get(seg).ok_or_else(|| {
-                                format!("{ctx}: key '{seg}' not found in JSON path '{kp}'")
-                            })?;
-                        } else if let Some(arr) = cur.as_array() {
-                            let idx = seg.parse::<usize>().map_err(|_| {
-                                format!("{ctx}: expected array index for '{seg}' in '{kp}'")
-                            })?;
-                            cur = arr.get(idx).ok_or_else(|| {
-                                format!("{ctx}: index {idx} out of bounds in '{kp}'")
-                            })?;
-                        } else {
-                            return Err(format!(
-                                "{ctx}: cannot traverse '{seg}' into non-container JSON value"
-                            ));
-                        }
-                    }
-                }
-                return json_to_val(cur, &ctx);
-            }
+            "include" | "load_csv" | "load_json" => return Err("File includes are unavailable in Studio".into()),
             "decal_anchor" | "anchor" if !matches!(pos.first(), Some(Val::Mesh(_))) => {
                 let part_opt = kw.get("part").map(|v| v.as_str(&ctx)).transpose()?;
                 let target_mesh = match part_opt {
@@ -5365,6 +5332,9 @@ impl<'a> Parser<'a> {
                     get_num_any(2, &["segs", "segments", "sides"], Some(32.0))?,
                     &ctx,
                 )?;
+                if matches!(kw.get("sharp_caps"), Some(Val::Bool(true))) && !(3..=128).contains(&segs_req) {
+                    return Err(format!("{ctx}: sharp_caps requires 3..=128 sides (got {segs_req})"));
+                }
                 let segs = resolve_circular_segs(self.scene, "cyl", r, segs_req, 3, 128);
                 let max_segs = if self.scene.chord_tol().is_some() {
                     sculta_core::primitives::MAX_CHORD_SEGS
@@ -5374,6 +5344,7 @@ impl<'a> Parser<'a> {
                 let mut m = sculta_core::primitives::make_cylinder_with_max_segs(
                     r, h, segs, max_segs, op_id,
                 );
+                studio_profiles::sharp_caps(&mut m, kw.get("sharp_caps"))?;
                 let axis_arg = kw.get("axis").or(pos.get(3));
                 orient_along_axis(&mut m, axis_arg, &ctx)?;
                 if axis_arg.is_none() {
@@ -5583,6 +5554,7 @@ impl<'a> Parser<'a> {
                 orient_along_axis(&mut m, kw.get("axis").or(pos.get(4)), &ctx)?;
                 m
             }
+            "loft" if studio_profiles::requested(&kw) => studio_profiles::loft(&pos, &kw, op_id, &ctx)?,
             "loft" => {
                 let secs_val = kw.get_any(&["sections", "profiles"]).or(pos.first())
                     .ok_or(format!("{ctx}: missing sections [(z, [(x,y),...]), ...]"))?;
@@ -6257,7 +6229,11 @@ impl<'a> Parser<'a> {
                     mesh = sculta_core::boolean::union_components(&mesh, op_id)
                         .map_err(|e| format!("{ctx}: union failed: {e}"))?;
                 }
-                mesh
+                                if let Some(from) = kw.get("studio_from") {
+                    sculta_attributes::transfer(self.scene, from.as_str(&ctx)?, mesh)?
+                } else {
+                    mesh
+                }
             }
             _ => {
                 // Some names are both a call and a pipe op (group, anchor): list each once.

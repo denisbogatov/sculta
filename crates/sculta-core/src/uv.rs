@@ -2973,7 +2973,7 @@ fn order_descending<const N: usize>(sizes: &[(f64, f64)], keys: impl Fn(f64, f64
 
 /// Multi-strategy MaxRects packer: tries the policy's predicted `(sort, heuristic)` first,
 /// then falls back across 6 sort orders × 4 fast heuristics + ContactPoint + 2-opt swaps.
-fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
+pub(crate) fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
     let n = sizes.len();
     let mut scratch = PackScratch::new(n);
     // `UvPolicy::primary_sort` is an index into this list.

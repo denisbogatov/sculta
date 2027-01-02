@@ -5415,7 +5415,7 @@ fn stand_in_format(ext: &str) -> Option<&'static str> {
     match ext {
         "vrml" => Some("wrl"),
         "usd" => Some("usda"),
-        "blend" | "fbx" | "3ds" => Some("glb"),
+        "fbx" | "3ds" => Some("glb"),
         _ => None,
     }
 }
@@ -5428,7 +5428,7 @@ pub(crate) fn unsupported_export_extension(kind: &str, ext: &str, supported: &[&
     if let Some(closest) = closest_export_extension(&ext, supported) {
         msg.push_str(&format!(". Closest supported format is .{closest}."));
         if ext == "fbx" {
-            msg.push_str(" For FBX, export .glb and convert it in Blender or another DCC tool.");
+            msg.push_str(" Use Studio delivery to export the chosen revision as FBX.");
         }
     }
     msg
@@ -5561,151 +5561,8 @@ pub fn export_mesh_bytes_with_unit(
 /// Locates Blender via `BLENDER_BIN`, then `blender` on `PATH`, and on macOS falls back to
 /// `/Applications/Blender.app/Contents/MacOS/Blender`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let abs_out = if out.is_absolute() {
-        out.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir: {e}"))?
-            .join(out)
-    };
-    if let Some(parent) = abs_out.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
-        }
-    }
-
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_glb = std::env::temp_dir().join(format!(
-        "sculta_blend_bridge_{}_{}.glb",
-        std::process::id(),
-        seq
-    ));
-    std::fs::write(&tmp_glb, glb_bytes)
-        .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
-
-    let py = format!(
-        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-         bpy.ops.import_scene.gltf(filepath={:?}); \
-         bpy.ops.wm.save_as_mainfile(filepath={:?})",
-        tmp_glb.to_string_lossy(),
-        abs_out.to_string_lossy()
-    );
-
-    let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
-        Ok(v) if !v.trim().is_empty() => vec![v],
-        _ => {
-            #[cfg(target_os = "macos")]
-            {
-                vec![
-                    "blender".to_string(),
-                    "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
-                ]
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                vec!["blender".to_string()]
-            }
-        }
-    };
-
-    let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60)
-        .clamp(5, 600);
-    let timeout = std::time::Duration::from_secs(timeout_secs);
-
-    let mut last_not_found = false;
-    let mut result = None;
-    for bin in &candidates {
-        match Command::new(bin)
-            .args([
-                "--background",
-                "--factory-startup",
-                "--python-exit-code",
-                "1",
-                "--python-expr",
-                &py,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let start = std::time::Instant::now();
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            let output = child.wait_with_output().map_err(|e| {
-                                let _ = std::fs::remove_file(&tmp_glb);
-                                format!("failed to read Blender bridge output ({bin}): {e}")
-                            })?;
-                            result = Some((bin.as_str(), output));
-                            break;
-                        }
-                        Ok(None) => {
-                            if start.elapsed() >= timeout {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                let _ = std::fs::remove_file(&tmp_glb);
-                                return Err(format!(
-                                    "Blender .blend export timed out after {timeout_secs}s ({bin})"
-                                ));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                        Err(e) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            let _ = std::fs::remove_file(&tmp_glb);
-                            return Err(format!("failed waiting on Blender bridge ({bin}): {e}"));
-                        }
-                    }
-                }
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                last_not_found = true;
-                continue;
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_glb);
-                return Err(format!("failed to invoke Blender bridge ({bin}): {e}"));
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp_glb);
-
-    let Some((bin, output)) = result else {
-        let tried = candidates.join(", ");
-        let hint = if last_not_found {
-            "install Blender or set BLENDER_BIN=/path/to/blender"
-        } else {
-            "set BLENDER_BIN=/path/to/blender"
-        };
-        return Err(format!(
-            "Blender executable not found for .blend export (tried: {tried}; {hint})"
-        ));
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(format!("Blender .blend export failed ({bin}): {detail}"));
-    }
-    Ok(())
+pub fn write_blend_from_glb_bytes(_: &[u8], _: &Path) -> Result<(), String> {
+    Err("Unsupported Studio export format".into())
 }
 
 /// Export a PolyMesh to a Blender `.blend` file via the optional Blender CLI bridge.
@@ -5727,187 +5584,12 @@ pub(crate) fn write_named_blend_with_unit(
 
 /// Run a Python snippet inside headless local Blender (`BLENDER_BIN` or `blender` on `PATH`).
 #[cfg(not(target_arch = "wasm32"))]
-fn run_blender_python(py: &str, action_label: &str) -> Result<(), String> {
-    use std::process::Command;
-
-    let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
-        Ok(v) if !v.trim().is_empty() => vec![v],
-        _ => {
-            #[cfg(target_os = "macos")]
-            {
-                vec![
-                    "blender".to_string(),
-                    "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
-                ]
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                vec!["blender".to_string()]
-            }
-        }
-    };
-
-    let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60)
-        .clamp(5, 600);
-    let timeout = std::time::Duration::from_secs(timeout_secs);
-
-    let mut last_not_found = false;
-    let mut result = None;
-    for bin in &candidates {
-        match Command::new(bin)
-            .args([
-                "--background",
-                "--factory-startup",
-                "--python-exit-code",
-                "1",
-                "--python-expr",
-                py,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let start = std::time::Instant::now();
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            let output = child.wait_with_output().map_err(|e| {
-                                format!("failed to read Blender bridge output ({bin}): {e}")
-                            })?;
-                            result = Some((bin.as_str(), output));
-                            break;
-                        }
-                        Ok(None) => {
-                            if start.elapsed() >= timeout {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return Err(format!(
-                                    "Blender {action_label} timed out after {timeout_secs}s ({bin})"
-                                ));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                        Err(e) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(format!("failed waiting on Blender bridge ({bin}): {e}"));
-                        }
-                    }
-                }
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                last_not_found = true;
-                continue;
-            }
-            Err(e) => {
-                return Err(format!("failed to invoke Blender bridge ({bin}): {e}"));
-            }
-        }
-    }
-
-    let Some((bin, output)) = result else {
-        let tried = candidates.join(", ");
-        let hint = if last_not_found {
-            "install Blender or set BLENDER_BIN=/path/to/blender"
-        } else {
-            "set BLENDER_BIN=/path/to/blender"
-        };
-        return Err(format!(
-            "Blender executable not found for {action_label} (tried: {tried}; {hint})"
-        ));
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(format!("Blender {action_label} failed ({bin}): {detail}"));
-    }
-    Ok(())
+pub fn write_fbx_from_glb_bytes(_: &[u8], _: &Path) -> Result<(), String> {
+    Err("Unsupported Studio export format".into())
 }
-
-/// Convert glTF 2.0 binary (`.glb`) bytes into an Autodesk `.fbx` file via local Blender CLI.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn write_fbx_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let abs_out = if out.is_absolute() {
-        out.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir: {e}"))?
-            .join(out)
-    };
-    if let Some(parent) = abs_out.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
-        }
-    }
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_glb = std::env::temp_dir().join(format!(
-        "sculta_fbx_bridge_{}_{}.glb",
-        std::process::id(),
-        seq
-    ));
-    std::fs::write(&tmp_glb, glb_bytes)
-        .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
-    let py = format!(
-        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-         bpy.ops.import_scene.gltf(filepath={:?}); \
-         bpy.ops.export_scene.fbx(filepath={:?})",
-        tmp_glb.to_string_lossy(),
-        abs_out.to_string_lossy()
-    );
-    let res = run_blender_python(&py, ".fbx export");
-    let _ = std::fs::remove_file(&tmp_glb);
-    res
-}
-
-/// Convert an existing Blender `.blend` file into `.glb` bytes via local Blender CLI.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_blend_to_glb_bytes(blend_path: &Path) -> Result<Vec<u8>, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let abs_in = if blend_path.is_absolute() {
-        blend_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current dir: {e}"))?
-            .join(blend_path)
-    };
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_glb = std::env::temp_dir().join(format!(
-        "sculta_blend_import_{}_{}.glb",
-        std::process::id(),
-        seq
-    ));
-    let py = format!(
-        "import bpy; bpy.ops.wm.open_mainfile(filepath={:?}); \
-         bpy.ops.export_scene.gltf(filepath={:?}, export_format='GLB')",
-        abs_in.to_string_lossy(),
-        tmp_glb.to_string_lossy()
-    );
-    let res = run_blender_python(&py, ".blend import");
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp_glb);
-        return Err(e);
-    }
-    let bytes = std::fs::read(&tmp_glb)
-        .map_err(|e| format!("read Blender exported glb {}: {e}", tmp_glb.display()));
-    let _ = std::fs::remove_file(&tmp_glb);
-    bytes
+pub fn read_blend_to_glb_bytes(_: &Path) -> Result<Vec<u8>, String> {
+    Err("Unsupported Studio import format".into())
 }
 
 const MESH_FILE_FORMATS: &[&str] = &[

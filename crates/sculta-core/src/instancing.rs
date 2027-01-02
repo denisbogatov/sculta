@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 /// glTF-ready Translation / Rotation (unit quaternion `[x,y,z,w]`) / Scale transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Trs {
     pub translation: [f64; 3],
     /// Unit quaternion `[x, y, z, w]` (glTF 2.0 order).

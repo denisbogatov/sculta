@@ -160,7 +160,34 @@ fn eval_script_core(
 ) -> Result<Observation, LangError> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
-    let (_, prev) = scene.with_transaction_observe(|sc| {
+    let prev = scene.invariants_map();
+    run_transaction(scene, dialect, src, unit)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let ms = 0.0;
+    let obs = scene.observe(ms, Some(&prev));
+    scene.take_notes();
+    scene.take_warnings();
+    Ok(obs)
+}
+
+/// Execute one verified Studio replacement group without producing an unused
+/// observation. Keep all normal transaction, invariant and undo semantics.
+pub fn studio_replay(scene: &mut Scene, src: &str) -> Result<(), LangError> {
+    run_transaction(scene, Dialect::Pipe, src, None)?;
+    scene.take_notes();
+    scene.take_warnings();
+    Ok(())
+}
+
+fn run_transaction(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<sculta_core::Unit>,
+) -> Result<(), LangError> {
+    scene.with_transaction(|sc| {
         if let Some(unit) = unit {
             sc.unit = unit;
         }
@@ -186,15 +213,7 @@ fn eval_script_core(
         sc.accept_boolean_nudges("eval: nested Boolean", "scene", &events)
             .map_err(|e| LangError::from_scene("eval", e))?;
         Ok::<(), LangError>(())
-    })?;
-    #[cfg(not(target_arch = "wasm32"))]
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    #[cfg(target_arch = "wasm32")]
-    let ms = 0.0;
-    let obs = scene.observe_with_pre_snapshot(ms, &prev);
-    scene.take_notes();
-    scene.take_warnings();
-    Ok(obs)
+    })
 }
 
 /// Returns true when an `eval_script` error string originated from a strict manifold/invariant

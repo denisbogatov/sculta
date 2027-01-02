@@ -53,6 +53,7 @@ pub mod unsubdivide;
 pub mod bridge;
 pub mod remesh;
 pub mod render;
+pub mod studio_preview;
 pub mod repair;
 pub mod scene;
 pub mod sdf_blend;
@@ -102,3 +103,34 @@ pub use spatial::{
     SweepClearanceReport,
 };
 pub use units::Unit;
+
+mod studio_draw_cache;
+
+mod studio_weld;
+pub mod studio_deform;
+
+pub const STUDIO_INWARD_CORNER: bool = true;
+
+pub const STUDIO_SQUARE_CORNER: bool = true;
+
+pub const STUDIO_CONCAVE_BEVEL: bool = true;
+
+pub const STUDIO_EDGE_SEGMENT_MAX: usize = 1000;
+
+pub use studio_operations::studio_vertex_grid;
+
+mod studio_operations;
+pub use studio_operations::studio_chamfer_replay;
+mod studio_fill;
+pub use studio_fill::studio_cap_indices;
+mod studio_edge_split;
+mod studio_fill_mesh;
+mod studio_footprint;
+mod studio_solidify;
+mod studio_winding;
+mod studio_walls;
+pub mod studio_rim;
+mod studio_outline;
+mod studio_quad_fill;
+mod studio_uv;
+mod studio_paint;

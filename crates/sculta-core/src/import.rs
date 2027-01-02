@@ -175,7 +175,7 @@ impl OpenFacet {
 
 /// Fast exact check matching `MeshInvariants::compute`: only flips when `boundary_edges == 0`
 /// and `signed_volume < 0.0`, short-circuiting the edge pass whenever `signed_volume >= 0.0`.
-fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
+pub(crate) fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let verts = mesh.verts.len();
     if verts == 0 || mesh.faces.is_empty() {
         return;
@@ -3233,6 +3233,7 @@ pub fn import_mesh_bytes_with_opts(
 ) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => read_glb_bytes_with_opts(bytes, yup),
+        "spm" => studio_binary::decode(bytes),
         "gltf" => read_gltf_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes_with_opts(bytes, yup),
         "stl" => read_stl_bytes(bytes),
@@ -3287,6 +3288,14 @@ pub fn import_mesh_bytes(bytes: &[u8], ext: &str) -> Result<PolyMesh, String> {
 /// for `.glb`/`.gltf`/`.x3d`/`.wrl`.
 pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh, String> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("spm") {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(studio_binary::LIMIT as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        return studio_binary::decode(&bytes);
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if ext.eq_ignore_ascii_case("gltf") {
         return read_gltf_with_warnings(
@@ -3372,3 +3381,6 @@ mod p24_import_tests {
         }
     }
 }
+
+#[path = "sculta_binary.rs"]
+pub(crate) mod studio_binary;

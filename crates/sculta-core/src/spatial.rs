@@ -415,7 +415,7 @@ impl CornerColorField {
 
 /// Closest pair of points between segments `(p1, q1)` and `(p2, q2)`.
 #[inline]
-fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     let d1 = q1 - p1;
     let d2 = q2 - p2;
     let r = p1 - p2;
@@ -26239,3 +26239,5 @@ pub(crate) fn classify_contact_with_accel(
         (ContactKind::FlushContact, 0.0)
     }
 }
+#[path = "studio_spatial.rs"]
+mod studio_spatial;

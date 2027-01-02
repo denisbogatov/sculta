@@ -336,7 +336,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": format!("Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/{previews} (inline=false skips image embed)."),
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.png (inline=false skips PNG embed).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -435,15 +435,18 @@ fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
     opt_arg(args, key, "a boolean", Value::as_bool)
 }
 
-/// A non-empty trimmed string, or `None`.
+/// A non-empty string (part names are exact, other fields trimmed), or `None`.
 fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     Ok(opt_arg(args, key, "a string", Value::as_str)?
-        .map(str::trim)
+        .map(|s| if key == "part" { s } else { s.trim() })
         .filter(|s| !s.is_empty()))
 }
 
 // Validate even fused export options before eval can change the scene.
 fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions<'a>, String> {
+    if paths.iter().any(|p| p.to_ascii_lowercase().ends_with(".blend")) {
+        return Err("Unsupported Studio export format".into());
+    }
     let part = opt_str(args, "part")?;
     let is_scene = opt_bool(args, "scene")?.unwrap_or(false);
     let inline = opt_bool(args, "inline")?.unwrap_or(true);
@@ -511,7 +514,13 @@ fn export_single_path(
             unit_label: Some(scene.unit.symbol()),
             ..Default::default()
         };
-        let bytes = if is_scene {
+        let bytes = if format == PreviewFormat::Png && mode == sculta_core::RenderMode::Shaded {
+            // Saved Studio views depend on the original lighting and framing.
+            let mesh = if is_scene { scene.scene_mesh_view() } else { scene.mesh_view(part) }
+                .map_err(|e| format!("ERR: {e}"))?;
+            sculta_core::studio_preview::render_view_png_with_options(&mesh, size, view, opts)
+                .map_err(|e| format!("ERR: {e}"))?
+        } else if is_scene {
             scene
                 .render_scene_preview(size, view, opts, format)
                 .map_err(|e| format!("ERR: {e}"))?
@@ -707,7 +716,7 @@ fn export_paths(
 /// The argument names of each tool, as in `tools_schema()` (a test keeps the two equal).
 const TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
     ("eval", &["code", "inline", "mode", "out", "part", "scene", "size", "strict", "view"]),
-    ("inspect", &["lint", "part", "topic"]),
+    ("inspect", &["lint", "part", "topic", "studioLint", "studioChannels", "studioMeasure", "studioExport"]),
     ("tx", &["action", "tag"]),
     ("export", &["inline", "mode", "part", "path", "paths", "scene", "size", "view"]),
 ];
@@ -756,6 +765,38 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
             export_paths(scene, &out_paths, options, lines)
         }
         "inspect" => {
+            if let Some(query) = args.get("studioMeasure") {
+                let name = query.get("part").and_then(Value::as_str).ok_or("Missing measurement part")?;
+                let mesh = scene.merged_mesh(Some(name)).map_err(|e| e.to_string())?;
+                let report = match query.get("kind").and_then(Value::as_str) {
+                    Some("section") => {
+                        let z = query.get("height").and_then(Value::as_f64)
+                            .filter(|v| v.is_finite()).ok_or("Expected a finite section height")?;
+                        serde_json::to_value(sculta_core::spatial::section_z(&mesh, z))
+                    }
+                    Some("clearance") => {
+                        let other = query.get("other").and_then(Value::as_str)
+                            .filter(|v| *v != name).ok_or("Expected a different target part")?;
+                        let target = scene.merged_mesh(Some(other)).map_err(|e| e.to_string())?;
+                        serde_json::to_value(sculta_core::spatial::clearance(&mesh, &target))
+                    }
+                    _ => return Err("Unknown Studio measurement".into()),
+                }.map_err(|e| e.to_string())?;
+                return Ok(ToolOk::text(report.to_string()));
+            }
+            if let Some(mode @ (1 | 2)) = args.get("studioExport").and_then(Value::as_u64) {
+                return Ok(ToolOk::text(scene.studio_export(mode == 2)?.to_string()));
+            }
+            if args.get("studioChannels").and_then(Value::as_u64) == Some(1) {
+                let mut records = serde_json::Map::new();
+                for entry in scene.placed_nodes() {
+                    if records.len() >= 128 {
+                        return Err("Studio supports up to 128 named parts and instances".into());
+                    }
+                    records.insert(entry.name.into(), entry.mesh.studio_channels(entry.group)?);
+                }
+                return Ok(ToolOk::text(Value::Object(records).to_string()));
+            }
             let topic = opt_str(args, "topic")?;
             let lint = opt_bool(args, "lint")?.unwrap_or(false);
             let part = opt_str(args, "part")?;
@@ -765,6 +806,12 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                     .map_err(|e| format!("ERR: {e}"))
             } else if lint {
                 let rep = scene.lint(sculta_core::LintOptions::default());
+                if args.get("studioLint").and_then(Value::as_u64) == Some(1) {
+                    let complete = !rep.findings.iter().any(|f| f.code.ends_with("_INCOMPLETE"));
+                    return Ok(ToolOk::text(json!({
+                        "schema": 1, "complete": complete, "report": rep,
+                    }).to_string()));
+                }
                 Ok(ToolOk::text(rep.full_text()))
             } else if let Some(part) = part {
                 let mut text = scene.observe_part(part).map_err(|e| format!("ERR: {e}"))?;
@@ -775,6 +822,36 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                 Ok(ToolOk::text(text))
             } else {
                 let mut text = scene.observe(0.0, None).text;
+                // Keep the compact upstream eval response. Studio reads the authoritative
+                // member list only on inspect, within its 128-object editing budget.
+                let parts = scene.part_names();
+                if parts.len() <= 128 {
+                    text.push_str("\n@parts ");
+                    text.push_str(&json!(parts).to_string());
+                }
+                if scene.total_instance_count() <= 128 {
+                    for (set, member) in scene.instance_members() {
+                        // A variable may have been reassigned or deleted. Name equality
+                        // alone cannot establish that its current value is the prototype.
+                        let source_part = member.source.as_deref().filter(|id| {
+                            scene.get_scalar(id).is_none() && scene.get_part(id).is_ok_and(|current| {
+                                std::sync::Arc::as_ptr(current) == member.captured.as_ptr()
+                            })
+                        });
+                        text.push_str("\n@instance ");
+                        text.push_str(&json!({
+                            "name": member.name,
+                            "set": set,
+                            "source": member.source.as_deref(),
+                            "sourcePart": source_part,
+                            "setCollision": scene.set_collision(set),
+                            "group": member.group,
+                            "translation": member.trs.translation,
+                            "rotation": member.trs.rotation,
+                            "scale": member.trs.scale,
+                        }).to_string());
+                    }
+                }
                 if !text.contains("\nsync: ") {
                     if let Some(sync) = scene.sync_status(false) {
                         text.push('\n');
@@ -1092,6 +1169,10 @@ fn main() {
     let mut rec_seq: u64 = 0;
     let mut journal_warning_shown = false;
     let mut prev_call_failed = false;
+    // One scoped preview per exclusively leased Studio process. Never evict
+    // the original, even if a candidate resets its own scene and history.
+    let mut original: Option<Scene> = None;
+    let mut fork_id: u64 = 0;
 
     loop {
         // Lock stdin per frame: no stdin/stdout lock is held across handle_tool_call.
@@ -1135,23 +1216,90 @@ fn main() {
         };
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
-        let outcome = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
-                "serverInfo": { "name": "sculta-mcp", "version": env!("CARGO_PKG_VERSION") }
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools_schema() })),
-            "prompts/list" | "prompts/get" | "resources/list" | "resources/read" => {
-                guidance(method, req.get("params").unwrap_or(&Value::Null))
-                    .map_err(|problem| (INVALID_PARAMS, problem))
+        let resp = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "sculta-mcp", "studioOverlay": 1, "studioLint": 1, "studioBinary": 1, "studioShared": cfg!(windows) as u8, "studioOutput": cfg!(windows) as u8, "studioChannels": 1, "studioInstances": 1, "studioMeasure": 1, "studioSnapshot": 1, "studioReplay": 1, "version": env!("CARGO_PKG_VERSION"), "studioForks": 1 }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "studio/replay" => {
+                let result = (|| -> Result<usize, String> {
+                    let steps = req["params"]["steps"].as_array().ok_or("Missing replacement groups")?;
+                    if !(1..=96).contains(&steps.len()) {
+                        return Err("Invalid replacement group count".into());
+                    }
+                    // One atomic publication, one native history frame per original edit.
+                    let mut next = scene.clone();
+                    next.strict_manifold = true;
+                    for (i, step) in steps.iter().enumerate() {
+                        next.studio_history = Some(Vec::new());
+                        sculta_lang::studio_replay(&mut next, step.as_str().ok_or("Expected Pipe source")?)
+                            .map_err(|e| format!("Replacement group {}: {e}", i + 1))?;
+                        let trace = next.studio_history.take().unwrap_or_default();
+                        if trace.len() != 1 || trace[0].0 != "push" {
+                            return Err(format!("Replacement group {} did not commit one edit", i + 1));
+                        }
+                    }
+                    scene = next;
+                    Ok(steps.len())
+                })();
+                match result {
+                    Ok(n) => {
+                        if original.is_none() { rec_seq += n as u64; }
+                        json!({"jsonrpc":"2.0","id":id,"result":{"committed":n}})
+                    }
+                    Err(e) => json!({"jsonrpc":"2.0","id":id,"result":{"error":e}}),
+                }
             }
+            "studio/snapshot" if original.is_none() => {
+                let path = "studio-state.json";
+                let result = match req["params"]["action"].as_str() {
+                    Some("save") => scene.studio_save().and_then(|bytes|
+                        std::fs::write(path, bytes).map_err(|e| e.to_string())),
+                    Some("open") if rec_seq == 0 => std::fs::read(path)
+                        .map_err(|e| e.to_string()).and_then(|bytes| scene.studio_open(&bytes)),
+                    _ => Err("Invalid snapshot action or non-empty session".to_string()),
+                };
+                json!({"jsonrpc":"2.0","id":id,"result":{"error":result.err()}})
+            }
+            "studio/fork" if original.is_none() => {
+                let preview = scene.clone();
+                original = Some(std::mem::replace(&mut scene, preview));
+                fork_id += 1;
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "token": fork_id } })
+            }
+            "studio/restore" if original.is_some()
+                && req["params"]["token"].as_u64() == Some(fork_id) => {
+                scene = original.take().unwrap();
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "restored": fork_id } })
+            }
+            "studio/fork" | "studio/restore" => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32602, "message": "Out-of-order Studio preview" }
+            }),
+            "prompts/list" | "prompts/get" | "resources/list" | "resources/read" => {
+                let result = guidance(method, req.get("params").unwrap_or(&Value::Null))
+                    .map_err(|problem| (INVALID_PARAMS, problem));
+                rpc_reply(&id, result)
+            }
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools_schema() }
+            }),
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                rec_seq += 1;
+                if original.is_none() {
+                    rec_seq += 1;
+                }
+                scene.studio_history = (name == "eval").then(Vec::new);
                 let t0 = Instant::now();
                 // Neither stdin nor stdout lock is held across handle_tool_call (avoids lock-order
                 // deadlock with scoped worker threads in boolean.rs), and panics are isolated.
@@ -1169,8 +1317,8 @@ fn main() {
                     }
                 };
                 let is_retry = prev_call_failed && !call_res.is_error;
-                prev_call_failed = call_res.is_error;
-                if let Some(ref lp) = log_path {
+                if original.is_none() { prev_call_failed = call_res.is_error; }
+                if let Some(lp) = log_path.as_ref().filter(|_| original.is_none()) {
                     if let Err(err) = append_journal_record(
                         lp,
                         &JournalEntry {
@@ -1194,12 +1342,23 @@ fn main() {
                     }
                 }
                 let (content, is_err) = tool_call_content(call_res);
-                Ok(json!({ "content": content, "isError": is_err }))
+                let mut reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": content,
+                        "isError": is_err
+                    }
+                });
+                if let Some(trace) = scene.studio_history.take().filter(|_| !is_err) {
+                    reply["result"]["_meta"]["studioHistory"] = json!(trace);
+                }
+                reply
             }
-            _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
+            _ => rpc_reply(&id, Err((METHOD_NOT_FOUND, format!("method not found: {method}")))),
         };
 
-        if !write_line(&stdout, &rpc_reply(&id, outcome)) {
+        if !write_line(&stdout, &resp) {
             break;
         }
     }

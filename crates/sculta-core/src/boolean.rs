@@ -10566,7 +10566,9 @@ fn union_connected_faces(mesh: &PolyMesh, scratch: &mut ConnScratch) -> usize {
     let nv = mesh.verts.len();
     let total_corners: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
 
-    if nv <= (1 << 24) && total_corners < u32::MAX as usize && n_faces <= u32::MAX as usize {
+    // Topology-only patches have face indices but no vertex coordinates.
+    // Use sorted edge keys instead of indexing the empty vertex table.
+    if nv != 0 && nv <= (1 << 24) && total_corners < u32::MAX as usize && n_faces <= u32::MAX as usize {
         if scratch.head.len() < nv {
             scratch.head.resize(nv, u32::MAX);
         }

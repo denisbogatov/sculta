@@ -179,6 +179,10 @@ impl CachedPart {
 /// Lightweight scene-graph instance sharing an immutable `Arc<PolyMesh>` prototype with a TRS transform.
 #[derive(Debug, Clone)]
 pub struct SceneInstance {
+    /// Pipe identifier at capture time. The shared mesh is a snapshot, not a live reference.
+    pub source: Option<Arc<str>>,
+    pub captured: std::sync::Weak<PolyMesh>,
+    original_count: usize,
     pub name: String,
     pub mesh: Arc<PolyMesh>,
     pub trs: Trs,
@@ -240,7 +244,7 @@ impl PartObserveSnap {
 }
 
 /// Scene camera exported as a glTF 2.0 perspective camera node (#472).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SceneCamera {
     pub name: String,
     pub eye: Vec3,
@@ -252,7 +256,7 @@ pub struct SceneCamera {
 }
 
 /// Kind of punctual light exported via glTF `KHR_lights_punctual` (#472).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SceneLightKind {
     Directional,
     Point,
@@ -270,7 +274,7 @@ impl SceneLightKind {
 }
 
 /// Scene light exported via glTF 2.0 `KHR_lights_punctual` (#472).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SceneLight {
     pub name: String,
     pub kind: SceneLightKind,
@@ -415,6 +419,8 @@ pub struct Scene {
     pub subsurf_seam_warnings: Vec<String>,
     /// Shared with clones and [`Self::fresh_with_same_cache`]. `None` unless enabled.
     op_cache: Option<Arc<Mutex<OpCache>>>,
+    /// Optional per-call trace for Studio. Only successful Studio MCP evals publish it.
+    pub studio_history: Option<Vec<(&'static str, String)>>,
 }
 
 impl Default for Scene {
@@ -460,6 +466,7 @@ impl Scene {
             eval_warnings: Vec::new(),
             subsurf_seam_warnings: Vec::new(),
             op_cache: None,
+            studio_history: None,
         }
     }
 
@@ -679,7 +686,11 @@ impl Scene {
         yup: Option<bool>,
         warnings: &mut GlbImportWarnings,
     ) -> Result<PolyMesh, String> {
-        let ext = Path::new(path_or_key).extension().and_then(|e| e.to_str());
+        #[cfg(windows)]
+        if path_or_key.starts_with("studio-spm-") {
+            return crate::import::studio_binary::load_shared(path_or_key);
+        }
+        let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
         let is_glb = ext.map_or(self.assets.contains_key(path_or_key), |e| {
             e.eq_ignore_ascii_case("glb")
         });
@@ -1963,6 +1974,9 @@ impl Scene {
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
         self.require_unperturbed_session()?;
         match ext.trim_start_matches('.').to_lowercase().as_str() {
+            "spm" => crate::import::studio_binary::encode(
+                self.placed_nodes().map(|node| (node.name, node.world_mesh())),
+            ).map_err(SceneError::OpFailed),
             "glb" => self.export_scene_glb_bytes(true),
             "gltf" => {
                 let glb = self.export_scene_glb_bytes(true)?;
@@ -2136,6 +2150,11 @@ impl Scene {
                     .map(|m| m.len() as usize)
                     .unwrap_or(0);
                 Ok(len)
+            }
+            "spm" => {
+                let bytes = self.export_scene_bytes(&ext)?;
+                crate::import::studio_binary::write(path, &bytes).map_err(SceneError::OpFailed)?;
+                Ok(bytes.len())
             }
             "glb" | "gltf" | "obj" | "3mf" | "stl" | "ply" | "off" | "usda" | "usdz" | "dae"
             | "amf" | "x3d" | "wrl" | "vox" | "dxf" | "step" | "stp" | "png" | "svg" => {
@@ -2377,6 +2396,9 @@ impl Scene {
             // Commit the whole eval as one edit, even when history was at capacity.
             self.history.undo_stack = tx.history.undo_stack;
             self.history.undo_stack.push(tx.pre_snapshot);
+            if let Some(trace) = &mut self.studio_history {
+                trace.push(("push", String::new()));
+            }
             if self.history.undo_stack.len() > 64 {
                 self.history.undo_stack.remove(0);
             }
@@ -2422,6 +2444,9 @@ impl Scene {
             + 1;
         let snap = Arc::new(self.capture_snapshot_raw(next_seq));
         self.history.snapshots.insert(name.to_string(), snap);
+        if let Some(trace) = &mut self.studio_history {
+            trace.push(("checkpoint", name.to_owned()));
+        }
     }
 
     /// Tag of the most recently saved checkpoint, if any.
@@ -2454,6 +2479,9 @@ impl Scene {
             SceneError::UnknownCheckpoint(name.to_string(), avail)
         })?;
         self.push_undo();
+        if let Some(trace) = &mut self.studio_history {
+            trace.push(("rollback", name.to_owned()));
+        }
         self.restore_snapshot(snap);
         self.revision += 1;
         self.query_notes.clear();
@@ -2469,6 +2497,9 @@ impl Scene {
             .undo_stack
             .pop()
             .ok_or(SceneError::NothingToUndo)?;
+        if let Some(trace) = &mut self.studio_history {
+            trace.push(("undo", String::new()));
+        }
         self.restore_snapshot(snap);
         self.revision += 1;
         self.query_notes.clear();
@@ -2647,21 +2678,49 @@ impl Scene {
         ))
     }
 
-    /// The instance set that already exports a node called `name`: a one-member set is
-    /// named `set`, a larger one `set_0`, `set_1`, ...
-    fn instance_set_with_node<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        if self
-            .instances
-            .get(name)
-            .is_some_and(|members| members.len() == 1)
-        {
-            return Some(name);
+    pub fn instance_members(&self) -> impl Iterator<Item = (&str, &SceneInstance)> {
+        self.instances.iter().flat_map(|(set, members)| {
+            members.iter().map(move |member| (set.as_str(), member))
+        })
+    }
+
+    // Removing a member never renumbers its siblings, even when only one remains.
+    fn instance_position(&self, name: &str) -> Option<(&str, usize)> {
+        if let Some((set, members)) = self.instances.get_key_value(name) {
+            if members.first().is_some_and(|m| m.name == name) {
+                return Some((set, 0));
+            }
         }
-        let (set, index) = name.rsplit_once('_')?;
-        let index: usize = index.parse().ok()?;
+        let (set, suffix) = name.rsplit_once('_')?;
+        let index: usize = suffix.parse().ok()?;
         let (set, members) = self.instances.get_key_value(set)?;
-        // Parsing the suffix narrows the search, but peg_00 is distinct from peg_0.
-        (members.get(index)?.name == name).then_some(set.as_str())
+        let slot = members.binary_search_by_key(&Some(index), |member| {
+            member.name.rsplit_once('_').and_then(|(_, n)| n.parse::<usize>().ok())
+        }).ok()?;
+        (members[slot].name == name).then_some((set.as_str(), slot))
+    }
+
+    fn instance_set_with_node(&self, name: &str) -> Option<&str> {
+        self.instance_position(name).map(|(set, _)| set)
+    }
+
+    pub fn make_unique(&mut self, name: &str) -> Result<(), SceneError> {
+        self.require_unperturbed_session()?;
+        let (set, slot) = self.instance_position(name)
+            .ok_or_else(|| SceneError::OpFailed(format!("unknown instance '{name}'")))?;
+        let set = set.to_owned();
+        let member = self.instances.get_mut(&set).expect("located instance").remove(slot);
+        if let Err(err) = self.set_part(name, member.trs.transform_mesh(&member.mesh)) {
+            self.instances.get_mut(&set).expect("retained set").insert(slot, member);
+            return Err(err);
+        }
+        if self.instances[&set].is_empty() {
+            self.instances.remove(&set);
+        }
+        if let Some(group) = member.group {
+            self.meta.part_groups.insert(name.to_owned(), group);
+        }
+        Ok(())
     }
 
     pub fn set_part(
@@ -2807,7 +2866,10 @@ impl Scene {
         // One fingerprint pass (or zero when `known_certs` is supplied) answers both certificates.
         let (mut si_ok, mut manifold_ok) = known_certs.unwrap_or_else(|| mesh.certificates());
         let mut inv = MeshInvariants::compute_known(&mesh, manifold_ok);
-        if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        // Consume the SPI1 edit intent once. Solid validation and ordinary loads
+        // still orient a closed mesh outwards.
+        let authored = mesh.intents.remove("studio:reverse-winding") && !self.strict_manifold;
+        if !authored && inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             mesh.flip_winding();
             flipped = true;
             certs_stamped = false;
@@ -2996,10 +3058,33 @@ impl Scene {
     }
 
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
-        let removed_part = self.parts.remove(name).is_some();
-        let removed_inst = self.instances.remove(name).is_some();
-        self.meta.part_groups.remove(name);
-        self.meta.consumed_operands.remove(name);
+        self.remove_scoped(name, None)
+    }
+
+    pub fn set_collision(&self, name: &str) -> bool {
+        self.instances.contains_key(name)
+            && (self.parts.contains_key(name) || self.instance_set_with_node(name).is_some_and(|set| set != name))
+    }
+
+    fn check_scope(&mut self, name: &str, scope: Option<&str>) -> Result<(), SceneError> {
+        match scope {
+            None if self.set_collision(name) => self.push_warning(format!(
+                "'{name}' is also an instance set. Unscoped del/group affects the entire set and any same-named part"
+            )),
+            None | Some("part" | "set") => (),
+            _ => return Err(SceneError::OpFailed("scope must be part or set".into())),
+        }
+        Ok(())
+    }
+
+    pub fn remove_scoped(&mut self, name: &str, scope: Option<&str>) -> Result<(), SceneError> {
+        self.check_scope(name, scope)?;
+        let removed_part = scope != Some("set") && self.parts.remove(name).is_some();
+        let removed_inst = scope != Some("part") && self.instances.remove(name).is_some();
+        if removed_part {
+            self.meta.part_groups.remove(name);
+            self.meta.consumed_operands.remove(name);
+        }
         if removed_part || removed_inst {
             if removed_part {
                 self.part_order.retain(|part| part != name);
@@ -3135,12 +3220,14 @@ impl Scene {
     /// Assign a hierarchical slash-separated group path (e.g. `"pavilion/drum"`) to an existing part
     /// or instance set. Used by glTF scene export to build clean parent/child node hierarchies.
     pub fn set_part_group(&mut self, name: &str, group: impl AsRef<str>) -> Result<(), SceneError> {
-        self.set_clean_part_group(name, Self::group_path(group.as_ref()))
+        self.group_scoped(name, group.as_ref(), None)
     }
 
-    fn set_clean_part_group(&mut self, name: &str, clean: String) -> Result<(), SceneError> {
+    pub fn group_scoped(&mut self, name: &str, group: &str, scope: Option<&str>) -> Result<(), SceneError> {
+        self.check_scope(name, scope)?;
+        let clean = Self::group_path(group);
         let mut found = false;
-        if self.parts.contains_key(name) {
+        if scope != Some("set") && self.parts.contains_key(name) {
             self.meta.consumed_operands.remove(name);
             if clean.is_empty() {
                 self.meta.part_groups.remove(name);
@@ -3149,7 +3236,7 @@ impl Scene {
             }
             found = true;
         }
-        if let Some(list) = self.instances.get_mut(name) {
+        if let Some(list) = self.instances.get_mut(name).filter(|_| scope != Some("part")) {
             let grp_opt = if clean.is_empty() { None } else { Some(clean) };
             for inst in list.iter_mut() {
                 inst.group = grp_opt.clone();
@@ -3180,22 +3267,10 @@ impl Scene {
         transforms: Vec<Trs>,
         group: Option<String>,
     ) -> Result<usize, SceneError> {
-        self.add_named_instances(name.into(), proto, transforms, group)
+        self.add_named_instances(name, proto, transforms, group, None)
     }
 
-    fn add_named_instances(
-        &mut self,
-        name: String,
-        mut proto: PolyMesh,
-        transforms: Vec<Trs>,
-        group: Option<String>,
-    ) -> Result<usize, SceneError> {
-        self.require_unperturbed_session()?;
-        if transforms.is_empty() {
-            return Err(SceneError::OpFailed(format!(
-                "inst '{name}' requires at least 1 transform"
-            )));
-        }
+    fn instance_prototype(&self, name: &str, mut proto: PolyMesh) -> Result<Arc<PolyMesh>, SceneError> {
         if self.max_faces_per_part > 0 && proto.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
                 "instance prototype '{name}' has {} faces, exceeding safety budget ({}). Lower prototype segs/subsurf levels or decimate() before inst()",
@@ -3210,7 +3285,7 @@ impl Scene {
         }
         if self.strict_manifold {
             let _ = Self::validate_strict_solid(
-                &name,
+                name,
                 "instance prototype",
                 &proto,
                 &inv,
@@ -3218,6 +3293,48 @@ impl Scene {
                 (None, None),
             )?;
         }
+        Ok(Arc::new(proto))
+    }
+
+    pub fn update_instances(
+        &mut self,
+        name: &str,
+        proto: PolyMesh,
+        source: Option<(&str, &Arc<PolyMesh>)>,
+    ) -> Result<(), SceneError> {
+        self.require_unperturbed_session()?;
+        let mesh = self.instance_prototype(name, proto)?;
+        let captured = source.map(|(_, mesh)| Arc::downgrade(mesh)).unwrap_or_default();
+        let source = source.map(|(id, _)| Arc::<str>::from(id));
+        let members = self.instances.get_mut(name)
+            .ok_or_else(|| SceneError::OpFailed(format!("unknown instance set '{name}'")))?;
+        for member in members {
+            member.mesh = Arc::clone(&mesh);
+            member.source = source.clone();
+            member.captured = captured.clone();
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn add_named_instances(
+        &mut self,
+        name: impl Into<String>,
+        proto: PolyMesh,
+        transforms: Vec<Trs>,
+        group: Option<String>,
+        source: Option<(&str, &Arc<PolyMesh>)>,
+    ) -> Result<usize, SceneError> {
+        self.require_unperturbed_session()?;
+        let name = name.into();
+        if transforms.is_empty() {
+            return Err(SceneError::OpFailed(format!(
+                "inst '{name}' requires at least 1 transform"
+            )));
+        }
+        let arc_proto = self.instance_prototype(&name, proto)?;
+        let captured = source.map(|(_, mesh)| Arc::downgrade(mesh)).unwrap_or_default();
+        let source = source.map(|(id, _)| Arc::<str>::from(id));
         let clean_group = group.and_then(|g| {
             let s = Self::group_path(&g);
             if s.is_empty() {
@@ -3226,12 +3343,14 @@ impl Scene {
                 Some(s)
             }
         });
-        let arc_proto = Arc::new(proto);
         let count = transforms.len();
-        let entries: Vec<SceneInstance> = transforms
+        let mut entries: Vec<SceneInstance> = transforms
             .into_iter()
             .enumerate()
             .map(|(i, trs)| SceneInstance {
+                source: source.clone(),
+                captured: captured.clone(),
+                original_count: count,
                 name: if count == 1 {
                     name.clone()
                 } else {
@@ -3242,6 +3361,14 @@ impl Scene {
                 group: clean_group.clone(),
             })
             .collect();
+        // Re-running the same placement after make_unique must neither take back an
+        // edited slot nor compact the transform indices of the remaining siblings.
+        if self.instances.get(&name).is_some_and(|members| {
+            members.first().is_some_and(|m| m.original_count == count && members.len() < count)
+        }) {
+            entries.retain(|member| !self.parts.contains_key(&member.name));
+        }
+        let count = entries.len();
         // Check the actual generated names before replacing any existing set.
         for member in &entries {
             let node = &member.name;
@@ -3259,6 +3386,9 @@ impl Scene {
                     "inst '{name}' would export a node '{node}' already in instance set '{owner}'"
                 )));
             }
+        }
+        if self.parts.contains_key(&name) || self.instance_set_with_node(&name).is_some_and(|s| s != name) {
+            self.push_warning(format!("instance set '{name}' also names an object. Use scope=\"set\" for del/group on the set alone"));
         }
         self.instances.insert(name, entries);
         self.revision += 1;
@@ -5162,3 +5292,9 @@ mod tests {
         );
     }
 }
+
+#[path = "studio_snapshot.rs"]
+mod studio_snapshot;
+
+#[path = "studio_export.rs"]
+mod studio_export;

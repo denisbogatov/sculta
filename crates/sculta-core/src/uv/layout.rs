@@ -3183,11 +3183,42 @@ pub struct Unfold<'a> {
     pub clearance: f64,
 }
 
-struct PinSelection {
+struct ShellDomain {
     indices: Vec<usize>,
     domain: PolyMesh,
     original: Vec<[f32; 2]>,
-    slots: [usize; 2],
+    // Directed address -> (original corner slot, local uncut fan).
+    addresses: HashMap<[u64; 2], (usize, usize)>,
+}
+
+impl ShellDomain {
+    fn anchors(&self, pins: [[u64; 2]; 2]) -> Result<[(usize, usize); 2], String> {
+        let locate = |key| {
+            self.addresses
+                .get(&key)
+                .copied()
+                .ok_or_else(|| format!("anchor {key:?} is not a selected polygon corner"))
+        };
+        let pair = [locate(pins[0])?, locate(pins[1])?];
+        if self.original[pair[0].1] == self.original[pair[1].1] {
+            return Err(format!(
+                "select two distinct pin positions: {pins:?} coincide"
+            ));
+        }
+        Ok(pair)
+    }
+
+    fn triangles(&self) -> (Vec<[usize; 3]>, f64) {
+        let mut tris = Vec::new();
+        let mut surface = 0.;
+        for (i, face) in self.domain.faces.iter().enumerate() {
+            surface += self.domain.face_area(i);
+            for tri in self.domain.triangulate_face_corners(i) {
+                tris.push(tri.map(|j| face.verts[j]));
+            }
+        }
+        (tris, surface)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3277,7 +3308,7 @@ impl Atlas {
         Ok(classes)
     }
 
-    fn pin_selection(
+    fn shell_domain(
         &self,
         mesh: &PolyMesh,
         uv: &[[f32; 2]],
@@ -3285,8 +3316,7 @@ impl Atlas {
         keys: &[u64],
         ids: &[Vec<u64>],
         targets: &[u64],
-        anchors: [[u64; 2]; 2],
-    ) -> Result<PinSelection, String> {
+    ) -> Result<ShellDomain, String> {
         let (charts, _) = self.chart_selection(keys, targets)?;
         let mut selected = charts.iter().map(|&c| &self.groups[c]);
         let first = selected.next().ok_or("select one UV island")?;
@@ -3316,27 +3346,20 @@ impl Atlas {
                     original.push(uv[k]);
                     domain.add_vert(mesh.verts[v])
                 }));
-                addresses.insert([keys[i], ids[i][j]], k);
+                if addresses
+                    .insert([keys[i], ids[i][j]], (k, ring[j]))
+                    .is_some()
+                {
+                    return Err(format!("ambiguous UV corner on polygon {}", keys[i]));
+                }
             }
             domain.add_face(ring, 0, None);
         }
-        let locate = |key| {
-            addresses
-                .get(&key)
-                .copied()
-                .ok_or_else(|| format!("anchor {key:?} is not a selected polygon corner"))
-        };
-        let [a, b] = [locate(anchors[0])?, locate(anchors[1])?];
-        if uv[a] == uv[b] {
-            return Err(format!(
-                "select two distinct pin positions: {anchors:?} coincide"
-            ));
-        }
-        Ok(PinSelection {
+        Ok(ShellDomain {
             indices,
             domain,
             original,
-            slots: [a, b],
+            addresses,
         })
     }
 
@@ -3351,8 +3374,152 @@ impl Atlas {
         targets: &[u64],
         anchors: [[u64; 2]; 2],
     ) -> Result<[[f32; 2]; 2], String> {
-        let selected = self.pin_selection(mesh, uv, seams, keys, ids, targets, anchors)?;
-        Ok(selected.slots.map(|k| uv[k]))
+        let selected = self.shell_domain(mesh, uv, seams, keys, ids, targets)?;
+        Ok(selected.anchors(anchors)?.map(|(k, _)| uv[k]))
+    }
+
+    /// Improve an existing chart in place. Never replace its parameterization
+    /// with a fresh unwrap. A fold-safe ARAP step alone is not an improvement.
+    pub fn optimize(
+        &self,
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        ids: &[Vec<u64>],
+        pixels: u32,
+        targets: &[u64],
+        pins: Option<[[u64; 2]; 2]>,
+        clearance: f64,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
+        let shell = self.shell_domain(mesh, uv, seams, keys, ids, targets)?;
+        let anchors = pins.map(|pair| shell.anchors(pair)).transpose()?;
+        let indices = &shell.indices;
+        for face in self.inspect(mesh, uv, seams, keys, ids, indices, usize::MAX)? {
+            if face.signed_area <= 0. || face.folded || face.degenerate {
+                return Err(format!("cannot optimize invalid polygon {}", face.polygon));
+            }
+        }
+        let (tris, surface) = shell.triangles();
+        if tris.is_empty() || tris.len() > 8000 || !surface.is_finite() || surface <= 1e-12 {
+            return Err("select a measurable UV shell of at most 8000 triangles".into());
+        }
+        let vertices: Vec<_> = (0..shell.original.len()).collect();
+        let score = |points: &[[f64; 2]]| {
+            super::chart_uv_distortion(&shell.domain, &vertices, &tris, points)
+        };
+        let original: Vec<_> = shell.original.iter().map(|p| p.map(f64::from)).collect();
+        let (stretch, cv) = score(&original);
+        let unchanged = || {
+            Self::checked_solution(
+                mesh,
+                uv,
+                seams,
+                keys,
+                ids,
+                pixels,
+                indices,
+                clearance,
+                uv.to_vec(),
+            )
+        };
+        if cv <= 0.08 && stretch <= 1.004 {
+            return unchanged();
+        }
+        let mut solved = original.clone();
+        if !super::relax_chart_arap(&shell.domain, &vertices, &tris, &mut solved, surface, 5) {
+            return Err("no fold-safe optimization step on this UV shell".into());
+        }
+        // ARAP normalizes to model area. Restore the UV placement with a
+        // positive similarity, using the directed pair when it is present.
+        use crate::math::Vec3;
+        let point = |[x, y]: [f64; 2]| Vec3::new(x, y, 0.);
+        let (origin, target, angle, scale) = if let Some([(_, a), (_, b)]) = anchors {
+            let axis = point(original[b]) - point(original[a]);
+            let base = point(solved[b]) - point(solved[a]);
+            if base.len() == 0. {
+                return Err("optimization collapsed the pinned axis".into());
+            }
+            (
+                point(solved[a]),
+                point(original[a]),
+                base.cross(axis).z.atan2(base.dot(axis)),
+                axis.len() / base.len(),
+            )
+        } else {
+            let center = |p: &[[f64; 2]]| {
+                p.iter()
+                    .fold(Vec3::new(0., 0., 0.), |sum, &v| sum + point(v))
+                    * (1. / p.len() as f64)
+            };
+            let (origin, target) = (center(&solved), center(&original));
+            let (mut dot, mut cross) = (0., 0.);
+            for (&p, &q) in solved.iter().zip(&original) {
+                let (x, y) = (point(p) - origin, point(q) - target);
+                dot += x.dot(y);
+                cross += x.cross(y).z;
+            }
+            let area = |p: &[[f64; 2]]| {
+                tris.iter()
+                    .map(|&[a, b, c]| {
+                        (point(p[b]) - point(p[a]))
+                            .cross(point(p[c]) - point(p[a]))
+                            .z
+                            .abs()
+                    })
+                    .sum::<f64>()
+            };
+            if dot == 0. && cross == 0. {
+                return Err("ambiguous UV orientation after optimization".into());
+            }
+            (
+                origin,
+                target,
+                cross.atan2(dot),
+                (area(&original) / area(&solved)).sqrt(),
+            )
+        };
+        if !scale.is_finite() || scale <= 0. || !angle.is_finite() {
+            return Err("invalid UV scale or orientation after optimization".into());
+        }
+        let mut final_uv: Vec<_> = solved
+            .iter()
+            .map(|&v| {
+                let p = target + (point(v) - origin).rotate_z(angle) * scale;
+                [p.x as f32, p.y as f32]
+            })
+            .collect();
+        if let Some(pair) = anchors {
+            for (slot, fan) in pair {
+                final_uv[fan] = uv[slot];
+            }
+        }
+        let mut result = uv.to_vec();
+        for (&i, face) in indices.iter().zip(&shell.domain.faces) {
+            for (k, &v) in self.rings[i].clone().zip(&face.verts) {
+                result[k] = final_uv[v];
+            }
+        }
+        let checked = Self::checked_solution(
+            mesh, uv, seams, keys, ids, pixels, indices, clearance, result,
+        )?;
+        // Score the stored result. On a uniformly scaled quad, rounding each
+        // corner to f32 can make equal triangle densities slightly different.
+        // Only classify this as roundoff if the unquantized solve is uniform
+        // too. The upstream CV uses sqrt(E[x²] - E[x]²), hence sqrt(epsilon)
+        // at zero variance. Never credit this noise as a density improvement.
+        let stored: Vec<_> = final_uv.iter().map(|p| p.map(f64::from)).collect();
+        let (new_stretch, new_cv) = score(&stored);
+        let resolution = f64::from(f32::EPSILON);
+        let density_preserved = new_cv <= cv
+            || (new_cv <= resolution && score(&solved).1 <= 2. * f64::EPSILON.sqrt());
+        if (cv > resolution && new_cv < cv * 0.95 && new_stretch <= stretch + 0.004)
+            || (new_stretch < stretch - 0.004 && density_preserved)
+        {
+            Ok(checked)
+        } else {
+            unchanged()
+        }
     }
 
     pub fn unfold(
@@ -3366,25 +3533,20 @@ impl Atlas {
         edit: Unfold<'_>,
     ) -> Result<(Vec<[f32; 2]>, Self), String> {
         use crate::math::Vec3;
-        let PinSelection {
+        let shell = self.shell_domain(mesh, uv, seams, keys, ids, edit.targets)?;
+        let [(a, _), (b, _)] = shell.anchors(edit.anchors)?;
+        let ShellDomain {
             indices,
             domain,
             original,
-            slots: [a, b],
-        } = self.pin_selection(mesh, uv, seams, keys, ids, edit.targets, edit.anchors)?;
+            ..
+        } = &shell;
         let mut solved = vec![[0.; 2]; uv.len()];
         if edit.relax {
             let verts: Vec<_> = (0..domain.verts.len()).collect();
-            let mut tris = Vec::new();
-            let mut surface = 0.;
-            for (i, face) in domain.faces.iter().enumerate() {
-                surface += domain.face_area(i);
-                for tri in domain.triangulate_face_corners(i) {
-                    tris.push(tri.map(|j| face.verts[j]));
-                }
-            }
+            let (tris, surface) = shell.triangles();
             let mut values: Vec<_> = original.iter().map(|uv| uv.map(f64::from)).collect();
-            if !super::relax_chart_arap(&domain, &verts, &tris, &mut values, surface, 5) {
+            if !super::relax_chart_arap(domain, &verts, &tris, &mut values, surface, 5) {
                 return Err(format!(
                     "no fold-safe relaxation step for pins {:?}",
                     edit.anchors
@@ -3397,7 +3559,7 @@ impl Atlas {
             }
         } else {
             let faces: Vec<_> = (0..indices.len()).collect();
-            let result = super::solve_chart_lscm(&domain, &super::UvMeshPrep::new(&domain), &faces);
+            let result = super::solve_chart_lscm(domain, &super::UvMeshPrep::new(domain), &faces);
             if result.bad_tris != 0 {
                 return Err(format!(
                     "unfold produced {} inverted or collapsed triangles for pins {:?}",
@@ -3421,7 +3583,7 @@ impl Atlas {
         let angle = base.cross(axis).z.atan2(base.dot(axis));
         let ratio = axis.len() / base.len();
         let mut result = uv.to_vec();
-        for &i in &indices {
+        for &i in indices {
             for k in self.rings[i].clone() {
                 let p = first + (point(solved[k]) - origin).rotate_z(angle) * ratio;
                 result[k] = if solved[k] == solved[a] {
@@ -3433,17 +3595,41 @@ impl Atlas {
                 };
             }
         }
+        Self::checked_solution(
+            mesh,
+            uv,
+            seams,
+            keys,
+            ids,
+            pixels,
+            indices,
+            edit.clearance,
+            result,
+        )
+    }
+
+    fn checked_solution(
+        mesh: &PolyMesh,
+        uv: &[[f32; 2]],
+        seams: &[bool],
+        keys: &[u64],
+        ids: &[Vec<u64>],
+        pixels: u32,
+        indices: &[usize],
+        clearance: f64,
+        result: Vec<[f32; 2]>,
+    ) -> Result<(Vec<[f32; 2]>, Self), String> {
         let after = Self::analyze(mesh, &result, seams, pixels)?;
         if cut_signature(uv, seams, keys, ids)? != cut_signature(&result, seams, keys, ids)? {
-            return Err("unfold changed the directed cuts".into());
+            return Err("UV solve changed the directed cuts".into());
         }
-        for f in after.inspect(mesh, &result, seams, keys, ids, &indices, usize::MAX)? {
+        for f in after.inspect(mesh, &result, seams, keys, ids, indices, usize::MAX)? {
             if f.signed_area <= 0. || f.folded || f.degenerate {
-                return Err(format!("invalid unfolding of polygon {}", f.polygon));
+                return Err(format!("invalid UV solution on polygon {}", f.polygon));
             }
         }
         verify_physical_change(uv, &result, keys, ids, None)?;
-        after.validate_edit(mesh, &result, keys, pixels, edit.clearance, &[], None)?;
+        after.validate_edit(mesh, &result, keys, pixels, clearance, &[], None)?;
         Ok((result, after))
     }
 }

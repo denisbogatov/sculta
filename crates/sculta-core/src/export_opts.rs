@@ -17,6 +17,7 @@ use crate::units::Unit;
 /// Scene-wide glTF export defaults, set from scripts (`pivot("base")`, `smooth(50)`) or the
 /// CLI (`--pivot base`, `--smooth 50`). The defaults leave the writers' output as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExportSettings {
     /// Pivot for parts that did not set their own with `| pivot(...)`.
     pub pivot: Pivot,
@@ -384,6 +385,12 @@ pub fn export_mesh_with_options_named(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
+        "spm" => {
+            let bytes = crate::import::studio_binary::encode(
+                std::iter::once((name, std::borrow::Cow::Borrowed(mesh))),
+            )?;
+            crate::import::studio_binary::write(path, &bytes)
+        }
         "glb" => {
             let bytes = write_glb_bytes_opts_named(mesh, opts, name)?;
             std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))

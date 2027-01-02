@@ -353,7 +353,9 @@ pub fn inset_faces(
         }
     }
     out.compact_unused_verts();
-    out.ensure_outward_winding();
+    if out.signed_volume() < 0.0 {
+        crate::import::ensure_outward_winding_if_closed(&mut out);
+    }
     Ok(out)
 }
 

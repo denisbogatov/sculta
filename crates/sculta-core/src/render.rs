@@ -195,7 +195,9 @@ impl PbrMat {
             (rig.fill_dir, 0.48f32),
             (rig.rim_dir, 0.85f32),
         ];
-        for (l, rad) in lights {
+        for (i, (l, rad)) in lights.into_iter().enumerate() {
+            // Studio illuminates either side with the key light.
+            let l = if i == 0 && dot3(n, l) < 0.0 { l.map(|v| -v) } else { l };
             let ndotl = dot3(n, l);
             if ndotl <= 0.0 {
                 continue;
